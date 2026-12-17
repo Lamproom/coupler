@@ -32,10 +32,11 @@ install = [
   "git clone https://github.com/Lamproom/coupler.git ~/Sites/coupler",
   "cd ~/Sites/coupler && cargo build --release",
   "install -Dm755 target/release/coupler target/release/coupler-board -t ~/.local/bin/",
-  "systemctl --user daemon-reload && systemctl --user enable --now coupler.service",
 ]
-# Run after installing (and stowing) to check the setup.
+# Run after installing and stowing (the stow brings the user unit): start it,
+# then check the setup.
 check = [
+  "systemctl --user daemon-reload && systemctl --user enable --now coupler.service",
   "coupler status",
   "coupler devices",
 ]
