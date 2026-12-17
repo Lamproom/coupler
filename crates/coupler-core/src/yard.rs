@@ -1,0 +1,688 @@
+//! The yard: every source's view of the desk merged into one list of
+//! devices. Sources (BlueZ, UPower, the headset's base station, the key
+//! lights) report into it; [`Yard::refresh`] says which devices changed.
+//! No I/O here, so every rule about what a device is has a test.
+//!
+//! - A Bluetooth device shows while it is paired or connected. Its battery
+//!   comes from UPower when UPower knows it (UPower files a Bluetooth device
+//!   under its address as the serial, and says when it charges), else from
+//!   BlueZ's Battery1.
+//! - A UPower battery that no Bluetooth device claims shows on its own (a
+//!   receiver dongle, a USB controller), and stays, disconnected, once
+//!   UPower drops it.
+//! - The headset shows once its base station has been seen, and is
+//!   connected while the base says it is linked.
+//! - Each configured key light shows, connected while it answers.
+//! - A device that disconnects keeps its place but loses its battery: a
+//!   percent nobody can read is not shown as if it were current.
+
+use crate::config::{Config, LightConfig};
+use crate::headset::Reading;
+use crate::model::{Device, Kind, Level, LightState, Lights, PresetInfo, Snapshot, Via};
+use crate::sources::{BtDevice, Props, UpDevice};
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct HeadsetSource {
+    name: String,
+    /// The base station is plugged in.
+    present: bool,
+    reading: Option<Reading>,
+}
+
+/// What changed for one device in a [`Yard::refresh`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Change {
+    pub device: Device,
+    /// It connected or disconnected (or appeared).
+    pub connection: bool,
+    /// Its battery or charging changed.
+    pub battery: bool,
+    /// The first time this run sees it: not a connect or disconnect.
+    pub first: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Yard {
+    /// By address.
+    bt: BTreeMap<String, BtDevice>,
+    /// By object path.
+    up: BTreeMap<String, UpDevice>,
+    headset: Option<HeadsetSource>,
+    lights: Vec<(LightConfig, Option<LightState>)>,
+    cfg: Config,
+    bluetooth: Option<bool>,
+    /// Devices as of the last refresh, by id, in order.
+    last: Vec<Device>,
+    /// UPower-only devices seen this run, kept when UPower drops them.
+    ghosts: BTreeMap<String, Device>,
+    since: HashMap<String, u64>,
+}
+
+impl Yard {
+    pub fn new(cfg: Config) -> Yard {
+        let mut y = Yard::default();
+        y.set_config(cfg);
+        y
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// A new config: the light list follows it, keeping what is known about
+    /// lights that stay.
+    pub fn set_config(&mut self, cfg: Config) {
+        let old = std::mem::take(&mut self.lights);
+        self.lights = cfg
+            .light
+            .iter()
+            .map(|l| {
+                let known = old
+                    .iter()
+                    .find(|(o, _)| o.name == l.name && o.address == l.address)
+                    .and_then(|(_, s)| *s);
+                (l.clone(), known)
+            })
+            .collect();
+        self.cfg = cfg;
+    }
+
+    // ---- BlueZ
+
+    /// Everything BlueZ has, after a (re)start.
+    pub fn bluez_reset(&mut self, devices: Vec<BtDevice>, powered: Option<bool>) {
+        self.bt = devices
+            .into_iter()
+            .map(|d| (d.address.clone(), d))
+            .collect();
+        self.bluetooth = powered;
+    }
+
+    /// BlueZ went away.
+    pub fn bluez_gone(&mut self) {
+        for d in self.bt.values_mut() {
+            d.connected = false;
+            d.battery = None;
+        }
+        self.bluetooth = None;
+    }
+
+    pub fn bluez_device(&mut self, d: BtDevice) {
+        self.bt.insert(d.address.clone(), d);
+    }
+
+    pub fn bluez_changed(&mut self, path: &str, changed: &Props) {
+        if let Some(d) = self.bt.values_mut().find(|d| d.path == path) {
+            d.update(changed);
+            if !d.connected {
+                d.battery = None;
+            }
+        }
+    }
+
+    pub fn bluez_battery(&mut self, path: &str, percent: Option<u8>) {
+        if let Some(d) = self.bt.values_mut().find(|d| d.path == path) {
+            d.battery = percent;
+        }
+    }
+
+    /// The device was removed (forgotten, or it was never paired and went).
+    pub fn bluez_removed(&mut self, path: &str) {
+        self.bt.retain(|_, d| d.path != path);
+    }
+
+    pub fn adapter_powered(&mut self, on: bool) {
+        self.bluetooth = Some(on);
+    }
+
+    pub fn bt_path(&self, address: &str) -> Option<&str> {
+        self.bt
+            .get(&address.to_ascii_uppercase())
+            .map(|d| d.path.as_str())
+    }
+
+    // ---- UPower
+
+    pub fn upower_reset(&mut self, devices: Vec<UpDevice>) {
+        self.up = devices.into_iter().map(|d| (d.path.clone(), d)).collect();
+    }
+
+    pub fn upower_device(&mut self, d: UpDevice) {
+        self.up.insert(d.path.clone(), d);
+    }
+
+    pub fn upower_changed(&mut self, path: &str, changed: &Props) {
+        if let Some(d) = self.up.get_mut(path) {
+            d.update(changed);
+        }
+    }
+
+    pub fn upower_removed(&mut self, path: &str) {
+        self.up.remove(path);
+    }
+
+    // ---- the headset
+
+    /// The base station was plugged in (`Some(name)`) or unplugged.
+    pub fn base_station(&mut self, name: Option<&str>) {
+        match name {
+            Some(n) => {
+                let h = self.headset.get_or_insert_with(HeadsetSource::default);
+                h.name = n.to_string();
+                h.present = true;
+            }
+            None => {
+                if let Some(h) = &mut self.headset {
+                    h.present = false;
+                    h.reading = None;
+                }
+            }
+        }
+    }
+
+    pub fn headset(&mut self, r: Reading) {
+        if let Some(h) = &mut self.headset {
+            h.reading = Some(r);
+        }
+    }
+
+    // ---- the lights
+
+    pub fn light(&mut self, name: &str, state: Option<LightState>) {
+        if let Some((_, s)) = self.lights.iter_mut().find(|(l, _)| l.name == name) {
+            *s = state;
+        }
+    }
+
+    pub fn light_states(&self) -> Vec<(String, Option<LightState>)> {
+        self.lights
+            .iter()
+            .map(|(l, s)| (l.name.clone(), *s))
+            .collect()
+    }
+
+    // ---- the merge
+
+    fn merged(&self) -> Vec<Device> {
+        let mut out = vec![];
+        let mut claimed = std::collections::HashSet::new();
+        for d in self.bt.values() {
+            if !d.paired && !d.connected {
+                continue;
+            }
+            let up = self
+                .up
+                .values()
+                .find(|u| u.bt_address().as_deref() == Some(d.address.as_str()));
+            if let Some(u) = up {
+                claimed.insert(u.path.clone());
+            }
+            let (battery, charging) = match (d.connected, up) {
+                (false, _) => (None, None),
+                (true, Some(u)) if u.percent.is_some() => (u.percent, Some(u.charging())),
+                (true, _) => (d.battery, None),
+            };
+            let kind = match (d.kind(), up) {
+                (Kind::Other, Some(u)) => u.device_kind(),
+                (k, _) => k,
+            };
+            out.push(Device {
+                id: format!("bt:{}", d.address.to_ascii_lowercase()),
+                kind,
+                name: d.name.clone(),
+                connected: d.connected,
+                battery_percent: battery,
+                charging,
+                via: Via::Bluetooth,
+                address: Some(d.address.clone()),
+                ..Default::default()
+            });
+        }
+        for u in self.up.values() {
+            if claimed.contains(&u.path) || !u.is_peripheral() {
+                continue;
+            }
+            out.push(Device {
+                id: u.id(),
+                kind: u.device_kind(),
+                name: u.name(),
+                connected: u.present,
+                battery_percent: u.percent.filter(|_| u.present),
+                charging: u.present.then(|| u.charging()),
+                via: Via::Upower,
+                ..Default::default()
+            });
+        }
+        for g in self.ghosts.values() {
+            if !out.iter().any(|d| d.id == g.id) {
+                out.push(Device {
+                    connected: false,
+                    battery_percent: None,
+                    charging: None,
+                    ..g.clone()
+                });
+            }
+        }
+        if let Some(h) = &self.headset {
+            let r = h.reading.filter(|_| h.present);
+            let linked = r.is_some_and(|r| r.linked);
+            out.push(Device {
+                id: crate::headset::device_id(),
+                kind: Kind::Headset,
+                name: h.name.clone(),
+                connected: linked,
+                battery_percent: r.and_then(|r| r.battery).filter(|_| linked),
+                charging: linked.then(|| r.is_some_and(|r| r.charging)),
+                via: Via::BaseStation,
+                ..Default::default()
+            });
+        }
+        out.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then(kind_rank(a.kind).cmp(&kind_rank(b.kind)))
+                .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        for (l, s) in &self.lights {
+            out.push(Device {
+                id: format!("light:{}", l.name),
+                kind: Kind::Lights,
+                name: light_name(l),
+                connected: s.is_some(),
+                battery_percent: None,
+                charging: None,
+                via: Via::Network,
+                light: *s,
+                role: l.role.clone(),
+                ..Default::default()
+            });
+        }
+        out
+    }
+
+    /// Works out the devices now and says which changed since the last
+    /// refresh.
+    pub fn refresh(&mut self, now: u64) -> Vec<Change> {
+        let mut devices = self.merged();
+        let mut changes = vec![];
+        for d in &mut devices {
+            let before = self.last.iter().find(|o| o.id == d.id);
+            let connection = before.is_none_or(|o| o.connected != d.connected);
+            if connection {
+                self.since.insert(d.id.clone(), now);
+            }
+            d.since = self.since.get(&d.id).copied().unwrap_or(now);
+            let battery = before.is_some_and(|o| {
+                o.battery_percent != d.battery_percent || o.charging != d.charging
+            });
+            let other = before.is_some_and(|o| o.name != d.name || o.light != d.light);
+            if connection || battery || other {
+                changes.push(Change {
+                    device: d.clone(),
+                    connection,
+                    battery,
+                    first: before.is_none(),
+                });
+            }
+            if d.via == Via::Upower {
+                self.ghosts.insert(d.id.clone(), d.clone());
+            }
+        }
+        // A device that left the list (a Bluetooth device forgotten) is
+        // reported once, disconnected.
+        for o in &self.last {
+            if o.connected && !devices.iter().any(|d| d.id == o.id) {
+                changes.push(Change {
+                    device: Device {
+                        connected: false,
+                        battery_percent: None,
+                        charging: None,
+                        ..o.clone()
+                    },
+                    connection: true,
+                    battery: false,
+                    first: false,
+                });
+            }
+        }
+        self.last = devices;
+        changes
+    }
+
+    pub fn devices(&self) -> &[Device] {
+        &self.last
+    }
+
+    pub fn lights(&self) -> Lights {
+        let states = self.light_states();
+        let presets = self
+            .cfg
+            .preset
+            .iter()
+            .map(|p| PresetInfo {
+                name: p.name.clone(),
+                summary: p.summary(),
+            })
+            .collect();
+        Lights {
+            configured: self.lights.len(),
+            reachable: states.iter().filter(|(_, s)| s.is_some()).count(),
+            on: states.iter().any(|(_, s)| s.is_some_and(|s| s.on)),
+            preset: crate::elgato::matching_preset(&self.cfg, &states).map(|p| p.name.clone()),
+            presets,
+            default_preset: self.cfg.default_preset().map(|p| p.name.clone()),
+        }
+    }
+
+    /// The snapshot as of the last refresh.
+    pub fn snapshot(&self) -> Snapshot {
+        let t = self.cfg.thresholds();
+        let devices = self.last.clone();
+        let level = devices
+            .iter()
+            .map(|d| d.level(&t))
+            .max()
+            .unwrap_or(Level::Quiet);
+        Snapshot {
+            lamp: lamp_device(&devices).map(|d| d.id.clone()),
+            devices,
+            lights: self.lights(),
+            level,
+            thresholds: t,
+            bluetooth: self.bluetooth,
+        }
+    }
+}
+
+fn kind_rank(k: Kind) -> u8 {
+    match k {
+        Kind::Mouse => 0,
+        Kind::Keyboard => 1,
+        Kind::Headset => 2,
+        Kind::Controller => 3,
+        Kind::Other => 4,
+        Kind::Lights => 5,
+    }
+}
+
+/// `Left light`.
+fn light_name(l: &LightConfig) -> String {
+    let mut c = l.name.chars();
+    let name = match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    };
+    format!("{name} light")
+}
+
+/// The device the lamp shows: the connected battery that is lowest, those
+/// not charging first.
+pub fn lamp_device(devices: &[Device]) -> Option<&Device> {
+    devices
+        .iter()
+        .filter(|d| d.connected && d.battery_percent.is_some())
+        .min_by_key(|d| (d.charging == Some(true), d.battery_percent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sources::Value;
+
+    fn mouse_bt(connected: bool) -> BtDevice {
+        BtDevice {
+            path: "/org/bluez/hci0/dev_DF_53_2C_74_9A_18".into(),
+            address: "DF:53:2C:74:9A:18".into(),
+            name: "MX Master 3S".into(),
+            icon: Some("input-mouse".into()),
+            paired: true,
+            trusted: true,
+            connected,
+            battery: Some(85),
+        }
+    }
+
+    fn mouse_up(percent: u8, state: u32) -> UpDevice {
+        UpDevice {
+            path: "/org/freedesktop/UPower/devices/battery_hidpp_battery_1".into(),
+            native: "hidpp_battery_1".into(),
+            serial: "df:53:2c:74:9a:18".into(),
+            model: "MX Master 3S".into(),
+            vendor: "Logitech".into(),
+            kind: 5,
+            percent: Some(percent),
+            state,
+            present: true,
+            power_supply: false,
+        }
+    }
+
+    fn yard() -> Yard {
+        Yard::new(Config::parse(include_str!("../../../packaging/examples/config.toml")).unwrap())
+    }
+
+    #[test]
+    fn one_mouse_from_two_sources() {
+        let mut y = yard();
+        y.bluez_reset(vec![mouse_bt(true)], Some(true));
+        y.upower_reset(vec![mouse_up(80, 2)]);
+        y.refresh(1);
+        let s = y.snapshot();
+        let mice: Vec<&Device> = s.devices.iter().filter(|d| d.kind == Kind::Mouse).collect();
+        assert_eq!(mice.len(), 1);
+        let m = mice[0];
+        assert_eq!(m.id, "bt:df:53:2c:74:9a:18");
+        // UPower's reading wins, and it knows about charging.
+        assert_eq!(m.battery_percent, Some(80));
+        assert_eq!(m.charging, Some(false));
+        assert_eq!(s.lamp.as_deref(), Some(m.id.as_str()));
+        assert_eq!(s.bluetooth, Some(true));
+    }
+
+    #[test]
+    fn a_new_sysfs_index_is_the_same_mouse() {
+        let mut y = yard();
+        y.bluez_reset(vec![mouse_bt(true)], Some(true));
+        y.upower_reset(vec![mouse_up(80, 2)]);
+        y.refresh(1);
+        y.upower_removed("/org/freedesktop/UPower/devices/battery_hidpp_battery_1");
+        let mut again = mouse_up(80, 2);
+        again.path = "/org/freedesktop/UPower/devices/battery_hidpp_battery_2".into();
+        again.native = "hidpp_battery_2".into();
+        y.upower_device(again);
+        let ch = y.refresh(2);
+        assert!(ch.is_empty(), "{ch:?}");
+        assert_eq!(
+            y.devices().iter().filter(|d| d.kind == Kind::Mouse).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn bluez_alone_and_disconnects() {
+        let mut y = yard();
+        y.bluez_reset(vec![mouse_bt(true)], Some(true));
+        let ch = y.refresh(1);
+        assert!(ch.iter().all(|c| c.first));
+        let m = &y.devices()[0];
+        assert_eq!(m.battery_percent, Some(85));
+        assert_eq!(m.charging, None);
+        let path = mouse_bt(true).path;
+        let mut off = Props::new();
+        off.insert("Connected".into(), Value::Bool(false));
+        y.bluez_changed(&path, &off);
+        let ch = y.refresh(5);
+        assert_eq!(ch.len(), 1);
+        assert!(ch[0].connection);
+        assert!(!ch[0].first);
+        let m = &ch[0].device;
+        assert!(!m.connected);
+        assert_eq!(m.battery_percent, None);
+        assert_eq!(m.since, 5);
+        // Still listed: it is paired.
+        assert!(y.devices().iter().any(|d| d.id == m.id));
+    }
+
+    #[test]
+    fn forgotten_devices_leave() {
+        let mut y = yard();
+        y.bluez_reset(vec![mouse_bt(true)], Some(true));
+        y.refresh(1);
+        y.bluez_removed(&mouse_bt(true).path);
+        let ch = y.refresh(2);
+        assert_eq!(ch.len(), 1);
+        assert!(!ch[0].device.connected);
+        assert!(!y.devices().iter().any(|d| d.kind == Kind::Mouse));
+    }
+
+    #[test]
+    fn unpaired_strangers_stay_out() {
+        let mut y = yard();
+        let mut stranger = mouse_bt(false);
+        stranger.paired = false;
+        y.bluez_reset(vec![stranger], Some(true));
+        y.refresh(1);
+        assert!(!y.devices().iter().any(|d| d.kind == Kind::Mouse));
+    }
+
+    #[test]
+    fn dongle_devices_stay_once_seen() {
+        let mut y = yard();
+        let mut kb = mouse_up(40, 1);
+        kb.path = "/k".into();
+        kb.serial = "4082-1234".into();
+        kb.model = "K850".into();
+        kb.kind = 6;
+        y.upower_reset(vec![kb]);
+        y.refresh(1);
+        let k = y
+            .devices()
+            .iter()
+            .find(|d| d.kind == Kind::Keyboard)
+            .unwrap();
+        assert_eq!(k.charging, Some(true));
+        assert_eq!(k.via, Via::Upower);
+        y.upower_removed("/k");
+        let ch = y.refresh(2);
+        assert_eq!(ch.len(), 1);
+        let k = &ch[0].device;
+        assert!(!k.connected);
+        assert_eq!(k.battery_percent, None);
+        assert!(y.devices().iter().any(|d| d.id == "upower:4082-1234"));
+    }
+
+    #[test]
+    fn the_headset_follows_its_base() {
+        let mut y = yard();
+        y.refresh(0);
+        assert!(!y.devices().iter().any(|d| d.kind == Kind::Headset));
+        y.base_station(Some("Arctis Nova Pro"));
+        y.headset(Reading {
+            linked: false,
+            battery: None,
+            charging: false,
+        });
+        let ch = y.refresh(1);
+        let h = &ch
+            .iter()
+            .find(|c| c.device.kind == Kind::Headset)
+            .unwrap()
+            .device;
+        assert_eq!(h.id, "hid:1038:12e0");
+        assert!(!h.connected);
+        assert_eq!(h.charging, None);
+        y.headset(Reading {
+            linked: true,
+            battery: Some(75),
+            charging: false,
+        });
+        let ch = y.refresh(2);
+        assert_eq!(ch.len(), 1);
+        assert!(ch[0].connection);
+        assert_eq!(ch[0].device.battery_percent, Some(75));
+        assert_eq!(ch[0].device.charging, Some(false));
+        // The same reading again changes nothing.
+        y.headset(Reading {
+            linked: true,
+            battery: Some(75),
+            charging: false,
+        });
+        assert!(y.refresh(3).is_empty());
+        y.base_station(None);
+        let ch = y.refresh(4);
+        assert!(!ch[0].device.connected);
+        assert!(y.devices().iter().any(|d| d.kind == Kind::Headset));
+    }
+
+    #[test]
+    fn the_lamp_shows_the_lowest_battery() {
+        let mut y = yard();
+        y.bluez_reset(vec![mouse_bt(true)], Some(true));
+        y.upower_reset(vec![mouse_up(20, 2)]);
+        y.base_station(Some("Arctis Nova Pro"));
+        y.headset(Reading {
+            linked: true,
+            battery: Some(13),
+            charging: true,
+        });
+        y.refresh(1);
+        let s = y.snapshot();
+        // The headset is lower but charging, so the mouse shows.
+        assert_eq!(s.lamp.as_deref(), Some("bt:df:53:2c:74:9a:18"));
+        assert_eq!(s.level, Level::Amber);
+        assert_eq!(s.low(), 1);
+    }
+
+    #[test]
+    fn lights_and_their_preset() {
+        let mut y = yard();
+        y.refresh(0);
+        let s = y.snapshot();
+        let lights: Vec<&Device> = s
+            .devices
+            .iter()
+            .filter(|d| d.kind == Kind::Lights)
+            .collect();
+        assert_eq!(lights.len(), 2);
+        assert_eq!(lights[0].name, "Left light");
+        assert!(!lights[0].connected);
+        assert_eq!(s.lights.reachable, 0);
+        assert_eq!(s.lights.default_preset.as_deref(), Some("camera"));
+        let on = |b| {
+            Some(LightState {
+                on: true,
+                brightness: b,
+                mireds: 312,
+            })
+        };
+        y.light("left", on(36));
+        y.light("right", on(11));
+        let ch = y.refresh(1);
+        assert_eq!(ch.len(), 2);
+        let s = y.snapshot();
+        assert!(s.lights.on);
+        assert_eq!(s.lights.preset.as_deref(), Some("camera"));
+        // The lights sort last, after everything with a battery.
+        assert_eq!(s.devices.last().unwrap().kind, Kind::Lights);
+        // A brightness change outside Coupler is a change.
+        y.light("left", on(52));
+        assert_eq!(y.refresh(2).len(), 1);
+        assert_eq!(y.snapshot().lights.preset, None);
+    }
+
+    #[test]
+    fn config_changes_keep_what_is_known() {
+        let mut y = yard();
+        let st = Some(LightState {
+            on: true,
+            brightness: 36,
+            mireds: 312,
+        });
+        y.light("left", st);
+        let mut cfg = y.config().clone();
+        cfg.light.truncate(1);
+        y.set_config(cfg);
+        assert_eq!(y.light_states(), vec![("left".to_string(), st)]);
+    }
+}

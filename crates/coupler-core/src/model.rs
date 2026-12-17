@@ -1,0 +1,319 @@
+//! What Coupler knows about the devices on the desk: one [`Device`] per
+//! thing that runs on a battery, connects over Bluetooth or casts light,
+//! whichever source it came from, and the [`Snapshot`] the bar, the drawer
+//! and the CLI read.
+
+use serde::{Deserialize, Serialize};
+
+/// What kind of device it is. The names are part of the public JSON
+/// (`coupler devices --json`), so they never change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Mouse,
+    Headset,
+    Keyboard,
+    Controller,
+    Lights,
+    #[default]
+    Other,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 6] = [
+        Kind::Mouse,
+        Kind::Headset,
+        Kind::Keyboard,
+        Kind::Controller,
+        Kind::Lights,
+        Kind::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Mouse => "mouse",
+            Kind::Headset => "headset",
+            Kind::Keyboard => "keyboard",
+            Kind::Controller => "controller",
+            Kind::Lights => "lights",
+            Kind::Other => "other",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// A Nerd Font glyph for the bar and the drawer.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Kind::Mouse => "\u{f037d}",
+            Kind::Headset => "\u{f02ce}",
+            Kind::Keyboard => "\u{f030c}",
+            Kind::Controller => "\u{f0eb5}",
+            Kind::Lights => "\u{f0335}",
+            Kind::Other => "\u{f00af}",
+        }
+    }
+}
+
+/// How Coupler reaches a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Via {
+    /// BlueZ, with its battery from UPower when UPower knows it.
+    Bluetooth,
+    /// The headset's USB base station, read over hidraw.
+    BaseStation,
+    /// UPower alone: a receiver dongle, a USB controller.
+    Upower,
+    /// A key light on the network.
+    Network,
+    #[default]
+    Unknown,
+}
+
+impl Via {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Via::Bluetooth => "bluetooth",
+            Via::BaseStation => "base-station",
+            Via::Upower => "upower",
+            Via::Network => "network",
+            Via::Unknown => "unknown",
+        }
+    }
+}
+
+/// One key light as it last answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LightState {
+    pub on: bool,
+    /// 0 to 100.
+    pub brightness: u8,
+    /// Colour temperature in mireds (143 to 344 on a Key Light).
+    pub mireds: u16,
+}
+
+/// A device as the drawer and the CLI see it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Device {
+    /// Stable across reconnects: `bt:<address>`, `hid:<vendor>:<product>`,
+    /// `upower:<serial or path>` or `light:<name>`.
+    pub id: String,
+    pub kind: Kind,
+    pub name: String,
+    pub connected: bool,
+    pub battery_percent: Option<u8>,
+    /// `None` when the device does not say.
+    pub charging: Option<bool>,
+    pub via: Via,
+    /// Its Bluetooth address, for connect and disconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// A light's state, for `kind: lights`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<LightState>,
+    /// A light's role in the presets (`key`, `fill`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// When its connection last changed, in Unix milliseconds.
+    #[serde(default)]
+    pub since: u64,
+}
+
+impl Device {
+    /// Its level for the lamp.
+    pub fn level(&self, t: &Thresholds) -> Level {
+        if !self.connected {
+            return Level::Quiet;
+        }
+        let Some(p) = self.battery_percent else {
+            return Level::Quiet;
+        };
+        if self.charging == Some(true) {
+            return Level::Frost;
+        }
+        if p <= t.red {
+            Level::Red
+        } else if p <= t.amber {
+            Level::Amber
+        } else {
+            Level::Quiet
+        }
+    }
+
+    /// The fields the public JSON carries (`coupler devices --json` and
+    /// `coupler watch --json`): the contract other programs read.
+    pub fn public(&self) -> Public {
+        Public {
+            id: self.id.clone(),
+            kind: self.kind,
+            name: self.name.clone(),
+            connected: self.connected,
+            battery_percent: self.battery_percent,
+            charging: self.charging,
+        }
+    }
+}
+
+/// The public shape of a device. Other programs depend on it: add fields,
+/// never rename or remove one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Public {
+    pub id: String,
+    pub kind: Kind,
+    pub name: String,
+    pub connected: bool,
+    pub battery_percent: Option<u8>,
+    pub charging: Option<bool>,
+}
+
+/// Battery percentages at or under which the lamp turns amber and red.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thresholds {
+    pub amber: u8,
+    pub red: u8,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Thresholds { amber: 25, red: 10 }
+    }
+}
+
+/// The lamp's color, least to most urgent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    #[default]
+    Quiet,
+    /// Charging.
+    Frost,
+    /// Low: charge it soon.
+    Amber,
+    /// Nearly empty.
+    Red,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Quiet => "quiet",
+            Level::Frost => "frost",
+            Level::Amber => "amber",
+            Level::Red => "red",
+        }
+    }
+}
+
+/// A preset as the drawer offers it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PresetInfo {
+    pub name: String,
+    /// What it sets, for a tooltip: `key 36 · fill 11 · 3200K`.
+    pub summary: String,
+}
+
+/// The key lights together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Lights {
+    /// How many lights the config names.
+    pub configured: usize,
+    /// How many answered last time they were asked.
+    pub reachable: usize,
+    /// Any light is on.
+    pub on: bool,
+    /// The preset every reachable light matches, if one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    pub presets: Vec<PresetInfo>,
+    /// The preset `coupler light on` and the toggle use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_preset: Option<String>,
+}
+
+/// Everything the bar, the drawer and the CLI read from the daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Snapshot {
+    /// Batteries and Bluetooth first, sorted by kind then name; the lights
+    /// last.
+    pub devices: Vec<Device>,
+    pub lights: Lights,
+    pub level: Level,
+    /// The device the lamp shows: the lowest battery that is connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lamp: Option<String>,
+    pub thresholds: Thresholds,
+    /// Bluetooth is there and powered. `None` when BlueZ is not running.
+    #[serde(default)]
+    pub bluetooth: Option<bool>,
+}
+
+impl Snapshot {
+    pub fn device(&self, id: &str) -> Option<&Device> {
+        self.devices.iter().find(|d| d.id == id)
+    }
+
+    /// The devices that need a charge: amber or red.
+    pub fn low(&self) -> usize {
+        self.devices
+            .iter()
+            .filter(|d| d.level(&self.thresholds) >= Level::Amber)
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mouse(p: u8, charging: Option<bool>) -> Device {
+        Device {
+            id: "bt:aa".into(),
+            kind: Kind::Mouse,
+            name: "Mouse".into(),
+            connected: true,
+            battery_percent: Some(p),
+            charging,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn levels() {
+        let t = Thresholds::default();
+        assert_eq!(mouse(85, Some(false)).level(&t), Level::Quiet);
+        assert_eq!(mouse(25, None).level(&t), Level::Amber);
+        assert_eq!(mouse(10, Some(false)).level(&t), Level::Red);
+        assert_eq!(mouse(5, Some(true)).level(&t), Level::Frost);
+        let mut off = mouse(3, None);
+        off.connected = false;
+        assert_eq!(off.level(&t), Level::Quiet);
+    }
+
+    /// The public JSON is a contract: exactly these fields, these names.
+    #[test]
+    fn public_shape() {
+        let d = mouse(85, None);
+        let v = serde_json::to_value(d.public()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "id": "bt:aa",
+                "kind": "mouse",
+                "name": "Mouse",
+                "connected": true,
+                "battery_percent": 85,
+                "charging": null
+            })
+        );
+        for k in Kind::ALL {
+            assert_eq!(Kind::parse(k.as_str()), Some(k));
+            assert_eq!(
+                serde_json::to_value(k).unwrap(),
+                serde_json::json!(k.as_str())
+            );
+        }
+    }
+}

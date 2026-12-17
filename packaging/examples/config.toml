@@ -1,0 +1,50 @@
+# ~/.config/coupler/config.toml. Every key is optional. Coupler rereads it
+# when it changes.
+
+[battery]
+# At or under these percents the lamp turns amber, then red.
+amber = 25
+red = 10
+
+[headset]
+# Read an Arctis Nova Pro base station over hidraw.
+enabled = true
+# Seconds between status requests: the longest the headset's `connected`
+# lags its power switch.
+poll_seconds = 2
+
+[lights]
+# The preset `coupler light on` and a click on the lights lamp use.
+default = "camera"
+# Ask the lights this often, to catch changes from the Elgato app.
+poll_seconds = 60
+
+# Each Elgato Key Light, at a fixed address (a DHCP reservation), so no mDNS
+# is involved. The role says which level of a preset it takes.
+[[light]]
+name = "left"
+address = "192.168.1.90"
+role = "key"     # off to the side
+
+[[light]]
+name = "right"
+address = "192.168.1.91"
+role = "fill"    # near the camera axis: as a key it lights the face flat
+
+# A preset sets a brightness per role (1 to 100) and one colour temperature
+# in mireds (143 is 7000K, 344 is 2900K).
+[[preset]]
+name = "camera"
+key = 36
+fill = 11
+mireds = 312     # 3200K; 344 turned skin orange
+
+[[preset]]
+name = "evening"
+key = 14
+fill = 8
+mireds = 344
+
+[history]
+# Days of battery readings and connection changes to keep.
+keep_days = 400
