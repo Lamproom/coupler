@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Writes a sample snapshot for `coupler-board --shot`: a mouse, a headset
+running low, a soundbar that is not connected and two key lights on their
+camera preset, with a few log lines. No daemon involved.
+
+    python3 tools/sample.py > /tmp/snap.json
+    coupler-board --shot out.png /tmp/snap.json devices
+"""
+
+import json
+import time
+
+now = int(time.time() * 1000)
+hour = 3_600_000
+
+
+def dev(id, kind, name, connected, pct=None, charging=None, via="bluetooth", **extra):
+    d = {
+        "id": id, "kind": kind, "name": name, "connected": connected,
+        "battery_percent": pct, "charging": charging, "via": via,
+        "since": now - 2 * hour,
+    }
+    d.update(extra)
+    return d
+
+
+light = lambda on, b: {"on": on, "brightness": b, "mireds": 312}
+snap = {
+    "devices": [
+        dev("bt:df:53:2c:74:9a:18", "mouse", "MX Master 3S", True, 85, False, address="DF:53:2C:74:9A:18"),
+        dev("hid:1038:12e0", "headset", "Arctis Nova Pro", True, 25, False, via="base-station"),
+        dev("bt:7c:96:d2:1d:71:d0", "other", "Razer Leviathan", False, address="7C:96:D2:1D:71:D0"),
+        dev("light:left", "lights", "Left light", True, via="network", light=light(True, 36), role="key"),
+        dev("light:right", "lights", "Right light", True, via="network", light=light(True, 11), role="fill"),
+    ],
+    "lights": {
+        "configured": 2, "reachable": 2, "on": True, "preset": "camera",
+        "presets": [
+            {"name": "camera", "summary": "key 36 \u00b7 fill 11 \u00b7 3205K"},
+            {"name": "evening", "summary": "key 14 \u00b7 fill 8 \u00b7 2905K"},
+        ],
+        "default_preset": "camera",
+    },
+    "level": "amber",
+    "lamp": "hid:1038:12e0",
+    "thresholds": {"amber": 25, "red": 10},
+    "bluetooth": True,
+    "log": [
+        {"id": "hid:1038:12e0", "name": "Arctis Nova Pro", "at": now - hour, "what": "connected"},
+        {"id": "bt:df:53:2c:74:9a:18", "name": "MX Master 3S", "at": now - 6 * hour, "what": "connected"},
+        {"id": "bt:df:53:2c:74:9a:18", "name": "MX Master 3S", "at": now - 7 * hour, "what": "disconnected"},
+    ],
+}
+print(json.dumps(snap, indent=1))

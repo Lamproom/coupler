@@ -1,0 +1,193 @@
+#!/bin/bash
+# End to end on a private bus: a fake BlueZ, UPower and two fake key lights
+# (tools/fake-desk.py) against a real `coupler daemon`, then the CLI and the
+# bar. Touches nothing of the desktop's: its own bus standing in for the
+# system bus, its own directories, no drawer, and the headset reader off so
+# it never opens a real hidraw node.
+#
+#   tools/e2e.sh [path/to/coupler]
+set -euo pipefail
+
+if [ -z "${COUPLER_E2E_INNER:-}" ]; then
+    root=$(mktemp -d "${TMPDIR:-/tmp}/coupler-e2e.XXXXXX")
+    trap 'rm -rf "$root"' EXIT
+    cat > "$root/bus.conf" <<CONF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:dir=$root</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+CONF
+    COUPLER_E2E_INNER="$root" exec dbus-run-session --config-file="$root/bus.conf" -- "$0" "$@"
+fi
+
+root=$COUPLER_E2E_INNER
+here=$(cd "$(dirname "$0")" && pwd)
+bin=${1:-$here/../target/debug/coupler}
+# The private bus stands in for the system bus.
+export DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS
+export COUPLER_CONFIG_DIR=$root/config COUPLER_STATE_DIR=$root/state
+export COUPLER_RUNTIME_DIR=$root/run COUPLER_NO_BOARD=1
+unset WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK NIRI_SOCKET
+
+fail() { echo "e2e: $*" >&2; exit 1; }
+check() { printf '  %-62s' "$1"; }
+ok() { echo ok; }
+# Waits up to 3 seconds for a command to succeed.
+until_ok() {
+    for _ in $(seq 30); do
+        if "$@" >/dev/null 2>&1; then return 0; fi
+        sleep 0.1
+    done
+    "$@"
+}
+# The first line a bar module prints.
+bar_line() { timeout 2 "$bin" bar "$@" | head -1 || true; }
+test_call() {
+    busctl --address="$DBUS_SESSION_BUS_ADDRESS" call org.bluez /test org.coupler.Test "$@"
+}
+
+left=$((20000 + RANDOM % 20000))
+right=$((left + 1))
+mkdir -p "$COUPLER_CONFIG_DIR"
+cat > "$COUPLER_CONFIG_DIR/config.toml" <<CONF
+[headset]
+enabled = false
+
+[lights]
+default = "camera"
+
+[[light]]
+name = "left"
+address = "127.0.0.1"
+port = $left
+role = "key"
+
+[[light]]
+name = "right"
+address = "127.0.0.1"
+port = $right
+role = "fill"
+
+[[preset]]
+name = "camera"
+key = 36
+fill = 11
+mireds = 312
+CONF
+
+python3 "$here/fake-desk.py" --lights "$left" "$right" >"$root/desk.log" 2>&1 &
+desk=$!
+trap 'kill $desk $daemon ${watcher:-} 2>/dev/null || true' EXIT
+until_ok grep -q ready "$root/desk.log" || fail "the fake desk did not start: $(cat "$root/desk.log")"
+
+"$bin" daemon >"$root/daemon.log" 2>&1 &
+daemon=$!
+until_ok "$bin" status || fail "the daemon did not start: $(cat "$root/daemon.log")"
+
+check "the mouse is one device, with UPower's battery"
+until_ok sh -c "'$bin' devices --json | grep -q '\"battery_percent\": 80'" \
+    || fail "$("$bin" devices --json)"
+[ "$("$bin" devices --json | grep -c '"kind": "mouse"')" = 1 ] || fail "two mice"
+"$bin" devices --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+keys = {"id", "kind", "name", "connected", "battery_percent", "charging"}
+assert all(set(x) == keys for x in d), d
+m = next(x for x in d if x["kind"] == "mouse")
+assert m == {"id": "bt:df:53:2c:74:9a:18", "kind": "mouse", "name": "MX Master 3S",
+             "connected": True, "battery_percent": 80, "charging": False}, m
+' || fail "the public JSON"
+ok
+
+check "devices --kind lists one kind"
+"$bin" devices --kind lights | grep -q "Left light" || fail "$("$bin" devices --kind lights)"
+"$bin" devices --kind lights | grep -q "MX Master" && fail "the mouse is not a light"
+ok
+
+check "the bar shows the mouse"
+line=$(bar_line)
+echo "$line" | grep -q '80%' || fail "$line"
+echo "$line" | grep -q '"quiet"' || fail "$line"
+ok
+
+watch_out=$root/watch.out
+"$bin" watch --json >"$watch_out" 2>&1 &
+watcher=$!
+until_ok grep -q Leviathan "$watch_out" || fail "watch printed nothing: $(cat "$watch_out")"
+
+check "a UPower change reaches the bar and watch, amber when low"
+test_call SetBattery du 20 2
+until_ok sh -c "timeout 2 '$bin' bar | head -1 | grep -q '\"amber\"'" \
+    || fail "$(bar_line)"
+until_ok grep -q '"battery_percent":20' "$watch_out" || fail "$(cat "$watch_out")"
+test_call SetBattery du 21 1
+until_ok sh -c "timeout 2 '$bin' bar | head -1 | grep -q charging" \
+    || fail "$(bar_line)"
+ok
+
+check "connect and disconnect through BlueZ"
+"$bin" connect leviathan | grep -q "Razer Leviathan connected" || fail "connect"
+until_ok grep -q '"name":"Razer Leviathan","connected":true' "$watch_out" \
+    || fail "$(cat "$watch_out")"
+"$bin" disconnect bt:7c:96:d2:1d:71:d0 >/dev/null || fail "disconnect"
+"$bin" devices | grep "Razer" | grep -q "not connected" || fail "$("$bin" devices)"
+out=$("$bin" connect "Left light" 2>&1 || true)
+echo "$out" | grep -q "no Bluetooth device" || fail "a light is not Bluetooth: $out"
+ok
+
+check "the log has the connect and the disconnect"
+until_ok sh -c "'$bin' log | grep -q disconnected"
+"$bin" log --json | grep -q '"what": "connected"' || fail "$("$bin" log --json)"
+ok
+
+check "the lights answer, off"
+until_ok sh -c "'$bin' light | grep -q 'lights off'" || fail "$("$bin" light)"
+[ "$(bar_line --lights on | python3 -c 'import json,sys; print(json.load(sys.stdin)["text"])')" = "" ] \
+    || fail "the lit lamp shows while off"
+ok
+
+check "toggle sets the camera preset on each light by role"
+"$bin" light toggle | grep -q "lights camera" || fail "toggle"
+curl -s "http://127.0.0.1:$left/elgato/lights" | grep -q '"brightness": 36' || fail "left"
+curl -s "http://127.0.0.1:$right/elgato/lights" | grep -q '"brightness": 11' || fail "right"
+curl -s "http://127.0.0.1:$right/elgato/lights" | grep -q '"temperature": 312' || fail "mireds"
+"$bin" light | grep -q "lights on (camera)" || fail "$("$bin" light)"
+bar_line --lights on | grep -q '"on"' || fail "the lit lamp: $(bar_line --lights on)"
+ok
+
+check "off, and an unknown preset is an error"
+"$bin" light toggle | grep -q "lights off" || fail "toggle off"
+curl -s "http://127.0.0.1:$left/elgato/lights" | grep -q '"on": 0' || fail "left still on"
+out=$("$bin" light nosuch 2>&1 || true)
+echo "$out" | grep -q "no preset called nosuch" || fail "unknown preset: $out"
+ok
+
+check "forgetting a device takes it away"
+test_call Forget s 7C:96:D2:1D:71:D0
+until_ok sh -c "! '$bin' devices | grep -q Leviathan" || fail "$("$bin" devices)"
+ok
+
+check "a config change is picked up"
+sed -i 's/^key = 36/key = 40/' "$COUPLER_CONFIG_DIR/config.toml"
+until_ok sh -c "'$bin' light | grep -q 'key 40'" || fail "$("$bin" light)"
+ok
+
+check "restart replaces the daemon"
+kill "$watcher" 2>/dev/null || true
+COUPLER_E2E_OLD=$daemon
+"$bin" restart >/dev/null || fail "restart"
+until_ok "$bin" status || fail "no daemon after restart"
+! kill -0 "$COUPLER_E2E_OLD" 2>/dev/null || fail "the old daemon is still running"
+python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"{\"cmd\":\"quit\"}\n"); s.recv(64)' \
+    "$COUPLER_RUNTIME_DIR/coupler.sock"
+ok
+
+echo "e2e: all good"
