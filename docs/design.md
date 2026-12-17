@@ -1,0 +1,205 @@
+# Coupler design
+
+The spec. The README is the tour; this is what the code promises. Change it
+in the same commit as the behavior.
+
+## Pieces
+
+- `coupler daemon` reads every source below, merges them into one list of
+  devices (the **yard**), keeps the history and serves a Unix socket,
+  `$XDG_RUNTIME_DIR/coupler/coupler.sock`, to everything else. A second
+  daemon finds the lock (`daemon.lock`, flock) held and exits 75, which the
+  systemd unit treats as success.
+- `coupler-board` is one GTK4 layer-shell process holding the drawer
+  (namespace `coupler`), anchored at the lamp you clicked by
+  `bar_anchor::drawer`. The daemon starts it when the drawer is asked for
+  and no board is listening.
+- `coupler bar` is the waybar module: it subscribes to the socket and
+  prints the daemon's lines. It starts the daemon if none is running.
+- The CLI talks to the socket, except `coupler log`, which reads the
+  history read-only and works with no daemon.
+
+`coupler-core` has the model, the yard (the merge), the source parsers,
+the headset report parser, the Elgato wire format, the store, the bar line,
+config and the socket protocol. It does no I/O of its own beyond the store's
+file and the Elgato request helper, so every rule below has a test there.
+
+## Sources
+
+| Source | How Coupler hears it | Cost |
+| --- | --- | --- |
+| BlueZ (`org.bluez`, system bus) | `GetManagedObjects` at start, then `InterfacesAdded`, `InterfacesRemoved` and `PropertiesChanged` under `/org/bluez` | Nothing while nothing changes |
+| UPower (`org.freedesktop.UPower`) | `EnumerateDevices` and `GetAll`, then `DeviceAdded`, `DeviceRemoved` and `PropertiesChanged` | Nothing while nothing changes |
+| Arctis Nova Pro base station | hidraw, `/dev/hidraw*` with HID id `0003:00001038:000012E0` (or `12E5`), interface `input4` | One status request every `[headset] poll_seconds` (2) |
+| Elgato Key Lights | HTTP, `GET` and `PUT /elgato/lights` on port 9123 | One request per light every `[lights] poll_seconds` (60), and right after any change Coupler makes |
+
+Signals are matched by the sender's unique name, and `NameOwnerChanged`
+for `org.bluez` or `org.freedesktop.UPower` reloads that source, so a
+restarted bluetoothd or upowerd is picked up without restarting Coupler.
+When the system bus is unreachable the daemon retries every 5 seconds.
+
+### Bluetooth
+
+From `org.bluez.Device1` Coupler reads `Address`, `Alias` (else `Name`),
+`Icon`, `Paired` (or `Bonded`), `Connected` and `Trusted`; from `org.bluez.Battery1`,
+`Percentage`. Only paired devices are listed. The kind comes from `Icon`:
+`input-mouse` and `input-tablet` are a mouse, `audio-headset` and `audio-headphones` a headset,
+`input-keyboard` a keyboard, `input-gaming` a controller, anything else
+other. `Adapter1.Powered` is the lamp's Bluetooth on or off.
+
+Connect and Disconnect call `Device1.Connect` and `Device1.Disconnect` on
+their own connection with a 30 second timeout, off the daemon's lock, and
+the drawer shows the tile busy until BlueZ reports the result. Errors come
+back in plain words ("it did not answer; is it on and in range?", "Bluetooth
+is off") with BlueZ's own error after them.
+
+### UPower
+
+Only peripherals count: line power, the machine's own batteries and UPS,
+the `DisplayDevice` aggregate and any device whose `PowerSupply` is true
+are skipped. `State` 1 (charging) or 5 (pending charge) is charging. A
+UPower device whose `Serial` is a Bluetooth address merges into that BlueZ
+device; any other is listed as `upower:<serial>` (else its model, else its
+native path).
+
+### Merging
+
+One physical device is one entry. For a Bluetooth device that UPower also
+reports, the battery and charging come from UPower (it reads HID++ and
+knows when it charges) and everything else from BlueZ. A disconnected
+device has no battery: the old percent is history, not state. A UPower
+device that vanishes (the mouse asleep) stays listed as not connected for
+the rest of the session.
+
+The list is ordered connected first, then by kind (mouse, keyboard,
+headset, controller, other, lights), then by name. Each device carries
+`since`: when it last connected or disconnected.
+
+### The headset
+
+The base station's interface `input4` takes a 2-byte request, `06 b0`, and
+answers with a 64-byte report starting `06 b0`. Byte 15 is the headset's
+status (`01` off or out of range, `02` charging on the cable, `08` on and
+linked) and byte 6 the battery in eighths (0 to 8, shown as 0 to 100%).
+Any report from the base counts: every reader of the node sees every
+report, so another program's requests (headset-autoswitch, Points) answer
+for Coupler too, and Coupler only asks when nothing came for
+`poll_seconds`. A reading that changes `connected` is confirmed with a
+second request 150 ms later before it is published, so one odd report
+never flips the lamp.
+
+No base station: the reader waits on inotify for `/dev` and starts when
+one appears. A read error (the base unplugged) closes the node and goes
+back to waiting. The headset is listed as `hid:1038:12e0` once a base has
+been seen.
+
+### Key lights
+
+Each `[[light]]` is asked `GET /elgato/lights` at start, every
+`poll_seconds`, and right after Coupler changes it. All lights are asked
+in parallel with a 1.5 second timeout each. A light that does not answer is
+listed as not connected and the bulb gets the `unreachable` class.
+
+A preset sets each light to the level its role names (`key`, `fill`,
+`back`) and the preset's mireds, and turns it on; a light whose role the preset does not name takes the
+preset's `brightness`, or keeps its own level. Off sends `{"on":0}` only, so a light keeps
+its levels for the next on. Toggle is off when any light is on, else the
+default preset. The lights' `preset` in the snapshot is the first preset whose
+levels and mireds match every lit light exactly, or none.
+
+## Socket protocol
+
+Newline-delimited JSON over the socket, one request per connection except
+`subscribe`. Requests carry `cmd`; replies carry `ok` and, on failure or
+when there is something to say, `message`:
+
+| `cmd` | Fields | Answer |
+| --- | --- | --- |
+| `ping` | | `ok` and the daemon's version |
+| `snapshot` | | the whole snapshot |
+| `subscribe` | `kind` (`board`, `bar`, `watch`), `lamp` for `bar` (`devices`, `lights`, `lights-on`, `lights-off`), `version` | a stream of lines |
+| `toggle`, `show` | `anchor`, `session` | `ok` |
+| `hide` | | `ok` |
+| `light` | `action`: `on`, `off`, `toggle` or `{"preset":"NAME"}` | `ok` and a `message` |
+| `connect`, `disconnect` | `id` (`bt:...`) | `ok` and a `message` once BlueZ answers |
+| `quit` | | `ok`, then the daemon exits |
+
+A `bar` subscriber gets its waybar line at once and again only when it
+changes. A `watch` subscriber gets each device's public JSON (the README's
+contract) once, then one line per change. A `board` subscriber gets the
+snapshot at once and after every change, plus `show`, `toggle`, `hide` and
+`quit` events.
+
+The public JSON (`coupler devices --json`, `coupler watch --json`) has
+exactly `id`, `kind`, `name`, `connected`, `battery_percent` and
+`charging`; `Device::public` and the `public_shape` test hold it to that.
+Fields may be added, never renamed or removed.
+
+## The lamp
+
+The devices lamp shows the connected device with the lowest battery that
+is not charging; with none, the one that is charging; with none at all, the
+Bluetooth glyph (crossed out while the adapter is off). Its level:
+
+| Level | When |
+| --- | --- |
+| `quiet` | every battery above `[battery] amber` |
+| `frost` | the lamp's device is charging |
+| `amber` | a connected device at or under `amber` (25) |
+| `red` | a connected device at or under `red` (10) |
+
+Any device at amber or red colors the lamp, even when the lamp shows
+another. The tooltip lists each connected device and its battery; it never
+holds anything but device names and numbers.
+
+The lights lamp is a bulb, on or off. `--lights on` and `--lights off`
+print empty text (waybar hides the module) unless the lights are in that
+state, and every variant prints nothing when no light is configured.
+
+## Store
+
+SQLite in WAL mode at `~/.local/state/coupler/history.db`, migrated by
+`user_version`:
+
+- `devices`: id, kind, name, source, first and last seen.
+- `readings`: a battery percent and charging, written when either changes
+  and on each connect.
+- `events`: `connected` or `disconnected`, written on each change except
+  the first sight of a device after the daemon starts.
+
+Lights are not recorded. Rows older than `[history] keep_days` (400) are
+pruned at start and once a day. The store has its own thread; the daemon
+never waits on the disk.
+
+## Config
+
+`~/.config/coupler/config.toml` (`packaging/examples/config.toml` lists
+every key). The daemon watches the file (and the directory a symlinked file
+lives in) with inotify and applies a change at once. A file that does not
+parse or validate is not applied: the daemon logs why and keeps the config
+it had, and the drawer shows the problem. Validation: light and preset
+names unique, roles `key`, `fill` or `back`, levels 1 to 100, mireds 143 to
+344, `[lights] default` names a preset, `red` at most `amber`.
+
+## Drawer
+
+Tabs Devices, Lights and Log. Keys: `j`/`k` and the arrows move, `Enter`
+activates the selected row (Connect or Disconnect a Bluetooth device,
+apply a preset), `l` toggles the lights, `Tab` and `1` to `3` switch tabs,
+`Esc` closes. The Log tab reads the store directly, off the GTK thread: the
+last 14 days, at most 200 rows.
+
+## Later releases
+
+0.1 records the history the next releases read.
+
+- **0.2:** time left and a charge-by date from each device's own drain,
+  fit over weeks; the lights following Logbook (on air) and Layover (away,
+  dark); batteries checked against Timetable's next long call; one
+  Telegraph alert per discharge, re-armed after a charge; the Lights tab's
+  key to fill ratio and sliders that save a preset; catching a light
+  changed outside Coupler and asking which one wins.
+- **0.3:** a Pair tab with Coupler's own BlueZ agent (a passkey to confirm
+  is the only red it shows); controllers through `power_supply` and the
+  Steam Deck through its Switchyard link; a wear report that files a
+  Waybill task; one base-station reader shared with Points.

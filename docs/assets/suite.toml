@@ -1,0 +1,41 @@
+# What dot-files needs to know about Coupler. Its README is built from
+# this file (docs/bar/build.py in NathanielInman/dotfiles reads it beside
+# the hero), so a change here reaches that README on its next build.
+
+name = "Coupler"
+repo = "https://github.com/Lamproom/coupler"
+language = "Rust"
+# Its module in packages/waybar/.config/waybar/config.jsonc.
+module = "custom/coupler"
+# "Coupler for <purpose>" in the README's list of the suite.
+purpose = "batteries, Bluetooth and key lights"
+# The "In the bar" cell of the suite table.
+lamp = "The battery that runs out first, amber when it needs a charge; a bulb for the key lights"
+# Scripts and programs it replaced. dot-files' build fails if a doc still
+# mentions one outside a sentence that says it was replaced.
+retired = [
+  "mouse-battery.sh",
+  "keylights.sh",
+  "keylights-toggle.sh",
+  "blueman-applet",
+]
+# Where it builds and is checked today: the pre-push hook and CI hold it to
+# this list. BlueZ, UPower and hidraw are Linux: there is no Windows or
+# macOS port to plan.
+platforms = ["linux"]
+planned = []
+# Its stow package in dot-files: the config and the user unit.
+stow = "coupler"
+# Install from a clean Arch machine, run in order.
+install = [
+  "sudo pacman -S --needed gtk4 gtk4-layer-shell bluez upower",
+  "git clone https://github.com/Lamproom/coupler.git ~/Sites/coupler",
+  "cd ~/Sites/coupler && cargo build --release",
+  "install -Dm755 target/release/coupler target/release/coupler-board -t ~/.local/bin/",
+  "systemctl --user daemon-reload && systemctl --user enable --now coupler.service",
+]
+# Run after installing (and stowing) to check the setup.
+check = [
+  "coupler status",
+  "coupler devices",
+]

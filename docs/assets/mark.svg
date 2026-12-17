@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <clipPath id="coupler-join"><rect x="50" y="56" width="40" height="24"/></clipPath>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="30" fill="#1b1d20" stroke="#4c566a" stroke-width="4"/>
+  <rect x="19" y="38" width="56" height="30" rx="15" fill="none" stroke="#88c0d0" stroke-width="9"/>
+  <rect x="53" y="38" width="56" height="30" rx="15" fill="none" stroke="#d8dee9" stroke-width="9"/>
+  <rect x="19" y="38" width="56" height="30" rx="15" fill="none" stroke="#88c0d0" stroke-width="9" clip-path="url(#coupler-join)"/>
+  <rect x="30" y="86" width="20" height="12" rx="5" fill="#a3be8c"/>
+  <rect x="54" y="86" width="20" height="12" rx="5" fill="#a3be8c"/>
+  <rect x="78" y="86" width="20" height="12" rx="5" fill="#4c566a"/>
+</svg>
