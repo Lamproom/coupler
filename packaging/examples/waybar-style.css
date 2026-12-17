@@ -9,7 +9,7 @@
 #custom-coupler.red { color: #ea858e; }
 #custom-coupler.bluetooth-off,
 #custom-coupler.offline { color: #4c566a; }
-#custom-coupler-lights { color: #9ea6b2; }
-#custom-coupler-lights.on { color: #ebcb8b; }
-#custom-coupler-lights.unreachable,
-#custom-coupler-lights.offline { color: #4c566a; }
+/* waybar names custom/coupler#lights custom-coupler too, with a `lights`
+   class; only the bulb ever takes `on` and `unreachable`. */
+#custom-coupler.on { color: #ebcb8b; }
+#custom-coupler.unreachable { color: #4c566a; }
