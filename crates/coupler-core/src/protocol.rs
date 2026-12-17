@@ -183,6 +183,23 @@ pub enum Event {
     Quit,
 }
 
+/// How long the daemon gives BlueZ to connect or disconnect a device. A
+/// sleeping mouse connects only once it advertises again.
+pub const BLUETOOTH_WAIT: Duration = Duration::from_secs(30);
+
+impl Request {
+    /// How long a client waits for the reply: past BlueZ's own wait for a
+    /// connect, a few seconds for everything else.
+    pub fn reply_within(&self) -> Duration {
+        match self {
+            Request::Connect { .. } | Request::Disconnect { .. } => {
+                BLUETOOTH_WAIT + Duration::from_secs(5)
+            }
+            _ => Duration::from_secs(5),
+        }
+    }
+}
+
 /// Sends one request and reads one reply, waiting at most `timeout`.
 pub fn request_within(req: &Request, timeout: Duration) -> Result<Reply> {
     let path = crate::paths::socket_path();
@@ -193,7 +210,7 @@ pub fn request_within(req: &Request, timeout: Duration) -> Result<Reply> {
 /// daemon is not running.
 pub fn request(req: &Request) -> Result<Reply> {
     let s = crate::transport::connect()?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    s.set_read_timeout(Some(req.reply_within()))?;
     s.set_write_timeout(Some(Duration::from_secs(5)))?;
     exchange(s, req)
 }
@@ -238,6 +255,14 @@ pub fn subscribe_raw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bluetooth_replies_outwait_bluez() {
+        let c = Request::Connect { id: "bt:aa".into() };
+        assert!(c.reply_within() > BLUETOOTH_WAIT);
+        assert!(Request::Disconnect { id: "bt:aa".into() }.reply_within() > BLUETOOTH_WAIT);
+        assert!(Request::Ping.reply_within() < BLUETOOTH_WAIT);
+    }
 
     #[test]
     fn request_shapes() {

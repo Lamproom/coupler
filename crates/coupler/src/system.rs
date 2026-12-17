@@ -210,7 +210,7 @@ pub fn run(d: Shared) {
 /// Connects or disconnects a Bluetooth device by its object path. Its own
 /// connection, so a slow connect holds up nothing else.
 pub fn connect(path: &str, on: bool) -> Result<()> {
-    let conn = dbus::system(Duration::from_secs(30))?;
+    let conn = dbus::system(coupler_core::protocol::BLUETOOTH_WAIT)?;
     let method = if on { "Connect" } else { "Disconnect" };
     dbus::device_call(&conn, path, method).map_err(|e| {
         let text = format!("{e:#}");
