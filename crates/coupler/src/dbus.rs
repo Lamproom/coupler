@@ -1,0 +1,225 @@
+//! The system bus: BlueZ and UPower. zbus is async; every function here
+//! drives its call to the end on the calling thread (`zbus::block_on`), and
+//! signal streams are plain blocking iterators ([`Signals`]) for the
+//! watcher threads. Values become `coupler_core::sources::Value`s here, so
+//! everything after this file is testable without a bus.
+
+use anyhow::Result;
+use coupler_core::sources::{Props, Value};
+use futures_core::Stream;
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::pin::Pin;
+use std::time::Duration;
+use zbus::{
+    Connection, DynamicType, MatchRule, Message, MessageStream, OwnedObjectPath, OwnedVariant,
+    Variant,
+};
+
+pub const BLUEZ: &str = "org.bluez";
+pub const DEVICE1: &str = "org.bluez.Device1";
+pub const BATTERY1: &str = "org.bluez.Battery1";
+pub const ADAPTER1: &str = "org.bluez.Adapter1";
+pub const UPOWER: &str = "org.freedesktop.UPower";
+pub const UPOWER_PATH: &str = "/org/freedesktop/UPower";
+pub const UPOWER_DEVICE: &str = "org.freedesktop.UPower.Device";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
+
+/// A system-bus connection whose method calls give up after `timeout`.
+pub fn system(timeout: Duration) -> Result<Connection> {
+    Ok(zbus::block_on(
+        zbus::connection::Builder::system()
+            .method_timeout(timeout)
+            .build(),
+    )?)
+}
+
+fn call<B>(
+    conn: &Connection,
+    bus: &str,
+    path: &str,
+    iface: &str,
+    method: &str,
+    body: &B,
+) -> zbus::Result<Message>
+where
+    B: serde::ser::Serialize + DynamicType,
+{
+    zbus::block_on(conn.call_method(Some(bus), path, Some(iface), method, body))
+}
+
+/// The signals a match rule selects, as a blocking iterator. Ends when the
+/// connection does.
+pub struct Signals(MessageStream);
+
+impl Iterator for Signals {
+    type Item = zbus::Result<Message>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let stream = &mut self.0;
+        zbus::block_on(std::future::poll_fn(|cx| {
+            Pin::new(&mut *stream).poll_next(cx)
+        }))
+    }
+}
+
+pub fn signals(conn: &Connection, rule: MatchRule<'static>) -> Result<Signals> {
+    Ok(Signals(zbus::block_on(MessageStream::for_match_rule(
+        rule,
+        conn,
+        NonZeroUsize::new(256),
+    ))?))
+}
+
+/// The rules the watcher follows: properties under BlueZ's and UPower's
+/// trees, BlueZ's object manager, UPower's device list, and both names
+/// coming and going.
+pub fn rules() -> Result<Vec<MatchRule<'static>>> {
+    use zbus::message::Type;
+    let sig = || MatchRule::builder().msg_type(Type::Signal);
+    Ok(vec![
+        sig()
+            .interface(PROPERTIES)
+            .member("PropertiesChanged")
+            .path_namespace("/org/bluez")
+            .build()?,
+        sig()
+            .interface(PROPERTIES)
+            .member("PropertiesChanged")
+            .path_namespace("/org/freedesktop/UPower/devices")
+            .build()?,
+        sig().interface(OBJECT_MANAGER).path("/").build()?,
+        sig().interface(UPOWER).path(UPOWER_PATH).build()?,
+        sig()
+            .sender("org.freedesktop.DBus")
+            .member("NameOwnerChanged")
+            .build()?,
+    ])
+}
+
+/// A D-Bus value as a [`Value`].
+pub fn value(v: &Variant) -> Value {
+    match v {
+        Variant::Bool(b) => Value::Bool(*b),
+        Variant::U8(x) => Value::UInt(*x as u64),
+        Variant::U16(x) => Value::UInt(*x as u64),
+        Variant::U32(x) => Value::UInt(*x as u64),
+        Variant::U64(x) => Value::UInt(*x),
+        Variant::I16(x) => Value::Int(*x as i64),
+        Variant::I32(x) => Value::Int(*x as i64),
+        Variant::I64(x) => Value::Int(*x),
+        Variant::F64(x) => Value::Float(*x),
+        Variant::Str(s) => Value::Str(s.to_string()),
+        Variant::ObjectPath(p) => Value::Str(p.to_string()),
+        Variant::Variant(inner) => value(inner),
+        _ => Value::Other,
+    }
+}
+
+pub fn props(map: &HashMap<String, OwnedVariant>) -> Props {
+    map.iter().map(|(k, v)| (k.clone(), value(v))).collect()
+}
+
+/// Each object's interfaces and their properties.
+pub type Objects = HashMap<String, HashMap<String, Props>>;
+
+fn objects(
+    raw: HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>,
+) -> Objects {
+    raw.into_iter()
+        .map(|(p, ifaces)| {
+            (
+                p.to_string(),
+                ifaces.into_iter().map(|(i, m)| (i, props(&m))).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Everything BlueZ has.
+pub fn managed_objects(conn: &Connection) -> Result<Objects> {
+    let reply = call(conn, BLUEZ, "/", OBJECT_MANAGER, "GetManagedObjects", &())?;
+    let raw: HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>> =
+        reply.body().deserialize()?;
+    Ok(objects(raw))
+}
+
+/// The unique name that owns `name` now, or `None`.
+pub fn owner(conn: &Connection, name: &str) -> Option<String> {
+    call(
+        conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "GetNameOwner",
+        &(name,),
+    )
+    .ok()
+    .and_then(|r| r.body().deserialize::<String>().ok())
+}
+
+pub fn get_all(conn: &Connection, bus: &str, path: &str, iface: &str) -> Result<Props> {
+    let reply = call(conn, bus, path, PROPERTIES, "GetAll", &(iface,))?;
+    let map: HashMap<String, OwnedVariant> = reply.body().deserialize()?;
+    Ok(props(&map))
+}
+
+/// UPower's devices: each one's path and properties.
+pub fn upower_devices(conn: &Connection) -> Result<Vec<(String, Props)>> {
+    let reply = call(conn, UPOWER, UPOWER_PATH, UPOWER, "EnumerateDevices", &())?;
+    let paths: Vec<OwnedObjectPath> = reply.body().deserialize()?;
+    let mut out = vec![];
+    for p in paths {
+        let p = p.to_string();
+        if let Ok(props) = get_all(conn, UPOWER, &p, UPOWER_DEVICE) {
+            out.push((p, props));
+        }
+    }
+    Ok(out)
+}
+
+/// `Connect` or `Disconnect` on a Bluetooth device. Connecting waits for
+/// the device, up to the connection's method timeout.
+pub fn device_call(conn: &Connection, path: &str, method: &str) -> Result<()> {
+    call(conn, BLUEZ, path, DEVICE1, method, &())?;
+    Ok(())
+}
+
+/// A PropertiesChanged signal: its interface and what changed.
+pub fn properties_changed(m: &Message) -> Option<(String, Props)> {
+    let (iface, changed, _invalidated): (String, HashMap<String, OwnedVariant>, Vec<String>) =
+        m.body().deserialize().ok()?;
+    Some((iface, props(&changed)))
+}
+
+/// InterfacesAdded: the object and its new interfaces.
+pub fn interfaces_added(m: &Message) -> Option<(String, HashMap<String, Props>)> {
+    let (path, ifaces): (
+        OwnedObjectPath,
+        HashMap<String, HashMap<String, OwnedVariant>>,
+    ) = m.body().deserialize().ok()?;
+    Some((
+        path.to_string(),
+        ifaces.into_iter().map(|(i, m)| (i, props(&m))).collect(),
+    ))
+}
+
+/// InterfacesRemoved: the object and the interfaces it lost.
+pub fn interfaces_removed(m: &Message) -> Option<(String, Vec<String>)> {
+    let (path, ifaces): (OwnedObjectPath, Vec<String>) = m.body().deserialize().ok()?;
+    Some((path.to_string(), ifaces))
+}
+
+/// A signal whose body is one object path (UPower's DeviceAdded).
+pub fn object_path(m: &Message) -> Option<String> {
+    m.body()
+        .deserialize::<OwnedObjectPath>()
+        .ok()
+        .map(|p| p.to_string())
+}
+
+/// NameOwnerChanged: the name, its old owner and its new one.
+pub fn name_owner_changed(m: &Message) -> Option<(String, String, String)> {
+    m.body().deserialize().ok()
+}

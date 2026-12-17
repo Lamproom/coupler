@@ -1,0 +1,711 @@
+//! Command-line entry points.
+
+use anyhow::{Result, anyhow};
+use coupler_core::config::Config;
+use coupler_core::model::{Device, Kind, Snapshot};
+use coupler_core::protocol::{Lamp, LightAction, Reply, Request, Session, SubKind};
+use coupler_core::store::Store;
+use coupler_core::{now_ms, paths};
+use std::io::Write;
+use std::time::Duration;
+
+pub const HELP: &str = "\
+coupler: batteries, Bluetooth and key lights for waybar, with a lamp and a drawer
+
+Usage:
+  coupler devices [--kind KIND] [--json]
+                                    every device: battery, charging, connected
+                                    (ls is the same); KIND is mouse, headset,
+                                    keyboard, controller, lights or other
+  coupler watch [--json]            every device, then a line per change
+  coupler light [on|off|toggle|PRESET]
+                                    the key lights (no argument: their state)
+  coupler connect DEVICE            connect a paired Bluetooth device, by id or
+  coupler disconnect DEVICE         name (any part of it, any case)
+  coupler log [--since SPAN] [--limit N] [--json]
+                                    connects and disconnects, newest first;
+                                    SPAN is 45s, 30m, 2h, 1d or 2w
+  coupler status [--json]           the lamp, low batteries and the lights
+  coupler toggle [--center]         open or close the drawer from the clicked lamp
+  coupler show [--center] | hide    open or close the drawer
+  coupler bar [--lights [on|off]]   a waybar module (prints JSON lines): the
+                                    devices lamp, or the key lights lamp
+  coupler daemon                    run the daemon in the foreground
+  coupler restart                   restart the daemon and the drawer
+  coupler --version
+
+Config: ~/.config/coupler/config.toml
+History: ~/.local/state/coupler/history.db
+";
+
+fn flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+/// The value after `--name` (or in `--name=value`).
+fn option<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>> {
+    for (i, a) in args.iter().enumerate() {
+        if a == name {
+            return args
+                .get(i + 1)
+                .map(|v| Some(v.as_str()))
+                .ok_or_else(|| anyhow!("{name} needs a value"));
+        }
+        if let Some(v) = a.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+            return Ok(Some(v));
+        }
+    }
+    Ok(None)
+}
+
+/// The words that are not flags or their values.
+fn words<'a>(args: &'a [String], with_values: &[&str]) -> Vec<&'a str> {
+    let mut out = vec![];
+    let mut skip = false;
+    for a in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if with_values.contains(&a.as_str()) {
+            skip = true;
+            continue;
+        }
+        if !a.starts_with("--") {
+            out.push(a.as_str());
+        }
+    }
+    out
+}
+
+pub fn run(args: &[String]) -> Result<i32> {
+    let rest = args.get(1..).unwrap_or(&[]);
+    match args.first().map(String::as_str) {
+        None | Some("help" | "-h" | "--help") => {
+            print!("{HELP}");
+            Ok(0)
+        }
+        Some("-V" | "--version" | "version") => {
+            println!("coupler {}", coupler_core::version());
+            Ok(0)
+        }
+        Some("daemon") => crate::daemon::run(),
+        Some("restart") => restart(),
+        Some("bar") => bar(rest),
+        Some(cmd @ ("toggle" | "show")) => open(cmd == "toggle", rest),
+        Some("hide") => {
+            if coupler_core::transport::daemon_alive() {
+                send(&Request::Hide)?;
+            }
+            Ok(0)
+        }
+        Some("devices" | "ls" | "list") => devices(rest),
+        Some("watch") => watch(flag(rest, "--json")),
+        Some("light" | "lights") => light(rest.first().map(String::as_str)),
+        Some(cmd @ ("connect" | "disconnect")) => connect(cmd == "connect", rest),
+        Some("log") => log(rest),
+        Some("status") => status(flag(rest, "--json")),
+        Some(other) => Err(anyhow!("unknown command `{other}` (try `coupler --help`)")),
+    }
+}
+
+fn send(req: &Request) -> Result<Reply> {
+    let r = coupler_core::protocol::request(req)?;
+    match r.error {
+        Some(e) => Err(anyhow!(e)),
+        None => Ok(r),
+    }
+}
+
+/// A snapshot from the daemon, starting it when it is not running.
+fn snapshot() -> Result<Snapshot> {
+    ensure_daemon()?;
+    Ok(send(&Request::Snapshot)?
+        .snapshot
+        .map(|s| *s)
+        .unwrap_or_default())
+}
+
+fn battery(d: &Device) -> String {
+    match (d.battery_percent, d.charging) {
+        (Some(p), Some(true)) => format!("{p}% charging"),
+        (Some(p), _) => format!("{p}%"),
+        (None, _) => String::new(),
+    }
+}
+
+fn device_line(d: &Device) -> String {
+    let state = if d.kind == Kind::Lights {
+        match (d.connected, d.light) {
+            (false, _) => "not answering".to_string(),
+            (true, Some(l)) if l.on => format!(
+                "on {}% {}K",
+                l.brightness,
+                coupler_core::config::kelvin(l.mireds)
+            ),
+            (true, _) => "off".to_string(),
+        }
+    } else if d.connected {
+        battery(d)
+    } else {
+        "not connected".to_string()
+    };
+    format!(
+        "{:<24} {:<10} {:<16} {}",
+        d.name,
+        d.kind.as_str(),
+        state,
+        d.id
+    )
+}
+
+fn devices(args: &[String]) -> Result<i32> {
+    let kinds: Option<Vec<Kind>> = match option(args, "--kind")? {
+        Some(k) => Some(
+            k.split(',')
+                .map(|k| Kind::parse(k.trim()).ok_or_else(|| anyhow!("`{k}` is not a kind")))
+                .collect::<Result<_>>()?,
+        ),
+        None => None,
+    };
+    let s = snapshot()?;
+    let list: Vec<&Device> = s
+        .devices
+        .iter()
+        .filter(|d| kinds.as_ref().is_none_or(|k| k.contains(&d.kind)))
+        .collect();
+    let mut out = std::io::stdout().lock();
+    if flag(args, "--json") {
+        let public: Vec<_> = list.iter().map(|d| d.public()).collect();
+        writeln!(out, "{}", serde_json::to_string_pretty(&public)?)?;
+        return Ok(0);
+    }
+    if list.is_empty() {
+        writeln!(out, "No devices.")?;
+    }
+    for d in list {
+        writeln!(out, "{}", device_line(d))?;
+    }
+    Ok(0)
+}
+
+/// `coupler watch`: every device, then a line per change, until the
+/// daemon goes away (then it waits for it to come back).
+fn watch(json: bool) -> Result<i32> {
+    let mut out = std::io::stdout().lock();
+    let mut started: Option<std::time::Instant> = None;
+    loop {
+        match coupler_core::protocol::subscribe_raw(SubKind::Watch, None) {
+            Ok(lines) => {
+                for line in lines {
+                    let Ok(line) = line else { break };
+                    if json {
+                        writeln!(out, "{line}")?;
+                    } else if let Ok(p) = serde_json::from_str::<coupler_core::model::Public>(&line)
+                    {
+                        let now = coupler_core::time::local(now_ms());
+                        let state = match (p.connected, p.battery_percent, p.charging) {
+                            (false, _, _) => "disconnected".to_string(),
+                            (true, Some(b), Some(true)) => format!("connected {b}% charging"),
+                            (true, Some(b), _) => format!("connected {b}%"),
+                            (true, None, _) => "connected".to_string(),
+                        };
+                        writeln!(
+                            out,
+                            "{:02}:{:02}:{:02} {} {state}",
+                            now.hour, now.minute, now.second, p.name
+                        )?;
+                    }
+                    out.flush()?;
+                }
+            }
+            Err(_) if started.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) => {
+                started = Some(std::time::Instant::now());
+                let _ = ensure_daemon();
+                continue;
+            }
+            Err(_) => {}
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn light(arg: Option<&str>) -> Result<i32> {
+    let action = match arg {
+        None | Some("status") => {
+            let s = snapshot()?;
+            let l = &s.lights;
+            if l.configured == 0 {
+                println!("No lights in ~/.config/coupler/config.toml.");
+                return Ok(0);
+            }
+            let state = match (l.reachable, l.on, &l.preset) {
+                (0, _, _) => "not answering".to_string(),
+                (_, true, Some(p)) => format!("on ({p})"),
+                (_, true, None) => "on".into(),
+                (_, false, _) => "off".into(),
+            };
+            println!("lights {state}");
+            for d in s.devices.iter().filter(|d| d.kind == Kind::Lights) {
+                println!("  {}", device_line(d));
+            }
+            if !l.presets.is_empty() {
+                println!("presets:");
+                for p in &l.presets {
+                    let mark = if l.default_preset.as_deref() == Some(p.name.as_str()) {
+                        " (default)"
+                    } else {
+                        ""
+                    };
+                    println!("  {:<12} {}{mark}", p.name, p.summary);
+                }
+            }
+            return Ok(0);
+        }
+        Some("on") => LightAction::On,
+        Some("off") => LightAction::Off,
+        Some("toggle") => LightAction::Toggle,
+        Some(p) => LightAction::Preset(p.to_string()),
+    };
+    ensure_daemon()?;
+    let r = send(&Request::Light { action })?;
+    println!("lights {}", r.message.unwrap_or_default());
+    Ok(0)
+}
+
+/// The device `query` names: its id, else the one name that contains it.
+pub fn pick<'a>(devices: &'a [Device], query: &str) -> Result<&'a Device> {
+    if let Some(d) = devices.iter().find(|d| d.id == query) {
+        return Ok(d);
+    }
+    let q = query.to_lowercase();
+    let found: Vec<&Device> = devices
+        .iter()
+        .filter(|d| d.address.is_some() && d.name.to_lowercase().contains(&q))
+        .collect();
+    match found.as_slice() {
+        [d] => Ok(d),
+        [] => Err(anyhow!(
+            "no Bluetooth device matches `{query}` (see `coupler devices`)"
+        )),
+        many => Err(anyhow!(
+            "`{query}` matches {}; say which",
+            many.iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn connect(on: bool, args: &[String]) -> Result<i32> {
+    let query = words(args, &[]).join(" ");
+    if query.is_empty() {
+        return Err(anyhow!(
+            "usage: coupler {} DEVICE",
+            if on { "connect" } else { "disconnect" }
+        ));
+    }
+    let s = snapshot()?;
+    let d = pick(&s.devices, &query)?;
+    let id = d.id.clone();
+    send(&if on {
+        Request::Connect { id }
+    } else {
+        Request::Disconnect { id }
+    })?;
+    println!(
+        "{} {}",
+        d.name,
+        if on { "connected" } else { "disconnected" }
+    );
+    Ok(0)
+}
+
+/// `coupler log`: reads the history file itself, so it works while the
+/// daemon is down.
+fn log(args: &[String]) -> Result<i32> {
+    let since = match option(args, "--since")? {
+        Some(s) => now_ms().saturating_sub(
+            coupler_core::time::parse_span(s)
+                .ok_or_else(|| anyhow!("`{s}` is not a span such as 30m, 2h or 1d"))?,
+        ),
+        None => 0,
+    };
+    let limit = match option(args, "--limit")? {
+        Some(n) => n
+            .parse()
+            .map_err(|_| anyhow!("--limit takes a number, not `{n}`"))?,
+        None => 30,
+    };
+    let events = match Store::open_read(&paths::db_file())? {
+        Some(store) => store.events(since, limit)?,
+        None => vec![],
+    };
+    let mut out = std::io::stdout().lock();
+    if flag(args, "--json") {
+        let list: Vec<serde_json::Value> = events
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "id": e.device,
+                    "name": e.name,
+                    "what": e.what,
+                    "time": coupler_core::time::rfc3339(e.at),
+                    "at": e.at,
+                })
+            })
+            .collect();
+        writeln!(out, "{}", serde_json::to_string_pretty(&list)?)?;
+        return Ok(0);
+    }
+    if events.is_empty() {
+        writeln!(out, "Nothing connected or disconnected yet.")?;
+    }
+    let now = now_ms();
+    for e in &events {
+        writeln!(
+            out,
+            "{:<17} {:<24} {}",
+            coupler_core::time::stamp(now, e.at),
+            e.name,
+            e.what
+        )?;
+    }
+    Ok(0)
+}
+
+fn status(json: bool) -> Result<i32> {
+    let s = match send(&Request::Snapshot) {
+        Ok(r) => r.snapshot.map(|s| *s).unwrap_or_default(),
+        Err(_) if !coupler_core::transport::daemon_alive() => {
+            if json {
+                println!("null");
+            } else {
+                println!("The Coupler daemon is not running.");
+            }
+            return Ok(1);
+        }
+        Err(e) => return Err(e),
+    };
+    let lamp = s.lamp.as_deref().and_then(|id| s.device(id));
+    if json {
+        let v = serde_json::json!({
+            "level": s.level.as_str(),
+            "lamp": lamp.map(|d| d.public()),
+            "low": s.low(),
+            "connected": s.devices.iter().filter(|d| d.connected && d.kind != Kind::Lights).count(),
+            "bluetooth": s.bluetooth,
+            "lights": {
+                "configured": s.lights.configured,
+                "reachable": s.lights.reachable,
+                "on": s.lights.on,
+                "preset": s.lights.preset,
+            },
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(0);
+    }
+    println!("{:<12}{}", "lamp", s.level.as_str());
+    if let Some(d) = lamp {
+        println!("{:<12}{} {}", "lowest", d.name, battery(d));
+    }
+    println!("{:<12}{}", "need charge", s.low());
+    println!(
+        "{:<12}{}",
+        "bluetooth",
+        match s.bluetooth {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "not running",
+        }
+    );
+    if s.lights.configured > 0 {
+        println!(
+            "{:<12}{}",
+            "lights",
+            match (s.lights.reachable, s.lights.on) {
+                (0, _) => "not answering",
+                (_, true) => "on",
+                (_, false) => "off",
+            }
+        );
+    }
+    Ok(0)
+}
+
+/// Asks the daemon to quit and waits until it is gone.
+fn stop_daemon() -> bool {
+    use std::io::{BufRead, BufReader};
+    let Ok(mut s) =
+        coupler_core::transport::connect_to(&paths::socket_path(), Some(Duration::from_secs(2)))
+    else {
+        return true;
+    };
+    let line = serde_json::to_string(&Request::Quit).unwrap_or_default();
+    if writeln!(s, "{line}").is_err() {
+        return true;
+    }
+    let mut lines = BufReader::new(s).lines();
+    let ok = match lines.next() {
+        Some(Ok(reply)) => serde_json::from_str::<Reply>(&reply).is_ok_and(|r| r.ok),
+        _ => true,
+    };
+    ok && lines.all(|l| l.is_ok())
+}
+
+/// The daemon runs under systemd when its unit is active. A development
+/// build (its own runtime folder) never touches the installed unit.
+fn under_systemd() -> bool {
+    if std::env::var_os("COUPLER_RUNTIME_DIR").is_some_and(|d| !d.is_empty()) {
+        return false;
+    }
+    std::process::Command::new("systemctl")
+        .args(["--user", "--quiet", "is-active", "coupler.service"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn restart() -> Result<i32> {
+    if under_systemd() {
+        let ok = std::process::Command::new("systemctl")
+            .args(["--user", "restart", "coupler.service"])
+            .status()?
+            .success();
+        if !ok {
+            return Err(anyhow!("systemctl --user restart coupler.service failed"));
+        }
+        println!("coupler: restarted coupler.service");
+        return Ok(0);
+    }
+    if coupler_core::transport::daemon_alive() && !stop_daemon() {
+        return Err(anyhow!("the running daemon did not quit"));
+    }
+    start_daemon()?;
+    println!("coupler: daemon restarted");
+    Ok(0)
+}
+
+/// Starts the daemon in the background when it is not running. One whose
+/// binary an upgrade replaced is swapped for the new one first.
+fn ensure_daemon() -> Result<()> {
+    if coupler_core::transport::daemon_alive() {
+        let stale = coupler_core::protocol::request_within(&Request::Ping, Duration::from_secs(1))
+            .is_ok_and(|r| r.stale);
+        if !stale || !stop_daemon() {
+            return Ok(());
+        }
+    }
+    start_daemon()
+}
+
+fn daemon_answers() -> bool {
+    coupler_core::protocol::request_within(&Request::Ping, Duration::from_millis(500)).is_ok()
+}
+
+/// Starts a daemon in its own session and waits until one answers.
+fn start_daemon() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let exe = paths::exe().ok_or_else(|| anyhow!("cannot find the coupler binary"))?;
+    let log = paths::daemon_log();
+    let spawn = || -> Result<std::process::Child> {
+        let out = paths::open_log(&log)?;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("daemon")
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out);
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        Ok(cmd.spawn()?)
+    };
+    let mut child = spawn()?;
+    let mut tries = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        if daemon_answers() {
+            std::thread::spawn(move || child.wait());
+            // The sources report within moments of the start.
+            std::thread::sleep(Duration::from_millis(300));
+            return Ok(());
+        }
+        // Another daemon held the lock as it quit: try again, a few times.
+        if let Ok(Some(status)) = child.try_wait() {
+            tries += 1;
+            if status.code() != Some(coupler_core::transport::ALREADY_RUNNING) || tries > 3 {
+                break;
+            }
+            child = spawn()?;
+        }
+    }
+    Err(anyhow!("the daemon did not start; see {}", log.display()))
+}
+
+fn open(toggle: bool, args: &[String]) -> Result<i32> {
+    let (cfg, _) = Config::load();
+    // Ask the compositor first: the cursor is still on the lamp.
+    let hint = coupler_core::waybar::load_layout()
+        .unwrap_or_default()
+        .hint();
+    let anchor = bar_anchor::anchor(&cfg.bar.namespace, hint, flag(args, "--center"));
+    let session = Session::current();
+    ensure_daemon()?;
+    send(&if toggle {
+        Request::Toggle { anchor, session }
+    } else {
+        Request::Show { anchor, session }
+    })?;
+    Ok(0)
+}
+
+/// Runs the new `coupler bar` in this process after an upgrade replaced
+/// the binary.
+fn reexec_bar(args: &[String]) {
+    use std::os::unix::process::CommandExt;
+    if let Some(exe) = paths::exe() {
+        let err = std::process::Command::new(exe).arg("bar").args(args).exec();
+        eprintln!("coupler: cannot restart the bar module: {err}");
+    }
+}
+
+/// Which lamp `coupler bar` prints.
+fn lamp(args: &[String]) -> Result<Lamp> {
+    let Some(i) = args.iter().position(|a| a == "--lights") else {
+        return Ok(Lamp::Devices);
+    };
+    Ok(match args.get(i + 1).map(String::as_str) {
+        None => Lamp::Lights,
+        Some("on") => Lamp::LightsOn,
+        Some("off") => Lamp::LightsOff,
+        Some(other) => return Err(anyhow!("--lights takes on or off, not `{other}`")),
+    })
+}
+
+/// A waybar module: a JSON line per change, straight from the daemon.
+fn bar(args: &[String]) -> Result<i32> {
+    let lamp = lamp(args)?;
+    let offline = serde_json::to_string(&coupler_core::bar::offline(lamp))?;
+    let mut out = std::io::stdout().lock();
+    let mut last = String::new();
+    let mut started: Option<std::time::Instant> = None;
+    loop {
+        if paths::exe_replaced() {
+            reexec_bar(args);
+        }
+        match coupler_core::protocol::subscribe_raw(SubKind::Bar, Some(lamp)) {
+            Ok(lines) => {
+                for line in lines {
+                    let Ok(line) = line else { break };
+                    if line != last {
+                        writeln!(out, "{line}")?;
+                        out.flush()?;
+                        last = line;
+                    }
+                }
+            }
+            Err(_) if started.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) => {
+                started = Some(std::time::Instant::now());
+                let _ = ensure_daemon();
+                continue;
+            }
+            Err(_) => {}
+        }
+        if last != offline {
+            writeln!(out, "{offline}")?;
+            out.flush()?;
+            last = offline.clone();
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn options() {
+        let a = s(&["--since", "2h", "--json", "--limit=5"]);
+        assert_eq!(option(&a, "--since").unwrap(), Some("2h"));
+        assert_eq!(option(&a, "--limit").unwrap(), Some("5"));
+        assert!(flag(&a, "--json"));
+        assert!(option(&s(&["--since"]), "--since").is_err());
+        assert_eq!(
+            words(&s(&["mx", "--json", "master"]), &[]),
+            vec!["mx", "master"]
+        );
+        assert_eq!(lamp(&s(&[])).unwrap(), Lamp::Devices);
+        assert_eq!(lamp(&s(&["--lights"])).unwrap(), Lamp::Lights);
+        assert_eq!(lamp(&s(&["--lights", "on"])).unwrap(), Lamp::LightsOn);
+        assert!(lamp(&s(&["--lights", "dim"])).is_err());
+    }
+
+    #[test]
+    fn picks_devices_by_name() {
+        let d = |id: &str, name: &str| Device {
+            id: id.into(),
+            name: name.into(),
+            address: Some("AA".into()),
+            ..Default::default()
+        };
+        let list = vec![
+            d("bt:1", "MX Master 3S"),
+            d("bt:2", "Razer Leviathan"),
+            d("bt:3", "MX Keys"),
+        ];
+        assert_eq!(pick(&list, "leviathan").unwrap().id, "bt:2");
+        assert_eq!(pick(&list, "bt:3").unwrap().id, "bt:3");
+        assert!(
+            pick(&list, "mx")
+                .unwrap_err()
+                .to_string()
+                .contains("MX Master 3S, MX Keys")
+        );
+        assert!(pick(&list, "nothing").is_err());
+    }
+
+    /// Every command and flag is in the man page and the completions.
+    #[test]
+    fn documented() {
+        let man = include_str!("../../../packaging/man/coupler.1");
+        let bash = include_str!("../../../packaging/completions/coupler.bash");
+        let zsh = include_str!("../../../packaging/completions/_coupler");
+        let fish = include_str!("../../../packaging/completions/coupler.fish");
+        for word in [
+            "devices",
+            "watch",
+            "light",
+            "connect",
+            "disconnect",
+            "log",
+            "status",
+            "toggle",
+            "show",
+            "hide",
+            "bar",
+            "daemon",
+            "restart",
+            "--kind",
+            "--json",
+            "--since",
+            "--limit",
+            "--center",
+            "--lights",
+        ] {
+            assert!(HELP.contains(word), "help lacks {word}");
+            for (name, text) in [("man", man), ("bash", bash), ("zsh", zsh), ("fish", fish)] {
+                let w = word.trim_start_matches('-');
+                assert!(text.contains(w), "{name} lacks {word}");
+            }
+        }
+    }
+}

@@ -1,0 +1,78 @@
+.TH COUPLER 1 "December 2026" "coupler 0.1.0" "User Commands"
+.SH NAME
+coupler \- batteries, Bluetooth and key lights for waybar
+.SH SYNOPSIS
+.B coupler
+.I command
+.RI [ options ]
+.SH DESCRIPTION
+Coupler is a daemon that follows the devices on a desk: Bluetooth devices
+through BlueZ, batteries through UPower, an Arctis Nova Pro headset through
+its base station, and Elgato Key Lights over the network. It prints a lamp
+for waybar and opens a drawer from it.
+.SH COMMANDS
+.TP
+.BR devices " [" \-\-kind " \fIKIND\fR] [" \-\-json ]
+Every device with its battery, charging and connection.
+.B ls
+is the same. \fIKIND\fR is mouse, headset, keyboard, controller, lights or
+other, or several separated by commas. With \-\-json, an array of
+{id, kind, name, connected, battery_percent, charging}.
+.TP
+.BR watch " [" \-\-json ]
+Every device, then a line per device that changes, until interrupted.
+.TP
+.BR light " [on|off|toggle|\fIPRESET\fR]"
+The key lights. With no argument, their state and the presets.
+.TP
+.BI connect " DEVICE"
+Connects a paired Bluetooth device, named by its id or any part of its name.
+.TP
+.BI disconnect " DEVICE"
+Disconnects one.
+.TP
+.BR log " [" \-\-since " \fISPAN\fR] [" \-\-limit " \fIN\fR] [" \-\-json ]
+Connects and disconnects from the history, newest first. \fISPAN\fR is a
+number and a unit: 45s, 30m, 2h, 1d or 2w.
+.TP
+.BR status " [" \-\-json ]
+The lamp's level, the lowest battery, how many need a charge and the lights.
+.TP
+.BR toggle " [" \-\-center ]
+Opens the drawer at the clicked lamp, or closes it.
+.TP
+.BR show " [" \-\-center "] | " hide
+Opens or closes the drawer.
+.TP
+.BR bar " [" \-\-lights " [on|off]]"
+A waybar custom module that prints a JSON line per change: the devices lamp,
+or with \-\-lights the key lights lamp (only while on, or only while off).
+.TP
+.B daemon
+Runs the daemon in the foreground.
+.TP
+.B restart
+Restarts the daemon (through systemd when its unit runs it) and the drawer.
+.SH FILES
+.TP
+.I ~/.config/coupler/config.toml
+The lights, their presets, battery thresholds and the headset reader.
+.TP
+.I ~/.config/coupler/style.css
+Style overrides for the drawer.
+.TP
+.I ~/.local/state/coupler/history.db
+Battery readings and connection changes.
+.SH ENVIRONMENT
+.TP
+.BR COUPLER_CONFIG_DIR ", " COUPLER_STATE_DIR ", " COUPLER_RUNTIME_DIR
+Move the config, the history and the socket, for a development build.
+.TP
+.B COUPLER_NO_SYSTEM
+Set to 1, the daemon reads neither BlueZ, UPower nor the headset.
+.TP
+.B COUPLER_NO_BOARD
+Set to 1, the daemon never starts the drawer.
+.SH SEE ALSO
+.BR bluetoothctl (1),
+.BR upower (1)

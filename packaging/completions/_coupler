@@ -1,0 +1,36 @@
+#compdef coupler
+# zsh completion for coupler
+
+_coupler() {
+  local -a cmds
+  cmds=(
+    'devices:every device, its battery and connection'
+    'ls:every device (same as devices)'
+    'watch:every device, then a line per change'
+    'light:the key lights: on, off, toggle or a preset'
+    'connect:connect a paired Bluetooth device'
+    'disconnect:disconnect a Bluetooth device'
+    'log:connects and disconnects, newest first'
+    'status:the lamp, low batteries and the lights'
+    'toggle:open or close the drawer from the clicked lamp'
+    'show:open the drawer'
+    'hide:close the drawer'
+    'bar:a waybar module'
+    'daemon:run the daemon in the foreground'
+    'restart:restart the daemon and the drawer'
+  )
+  if (( CURRENT == 2 )); then
+    _describe 'command' cmds
+    return
+  fi
+  case $words[2] in
+    devices|ls) _arguments '--kind[only these kinds]:kind:(mouse headset keyboard controller lights other)' '--json[the public JSON]' ;;
+    watch|status) _arguments '--json[JSON]' ;;
+    light) _values 'action' on off toggle status ;;
+    log) _arguments '--since[how far back]:span:' '--limit[most lines]:number:' '--json[JSON]' ;;
+    toggle|show) _arguments '--center[open at the middle of the bar]' ;;
+    bar) _arguments '--lights[the key lights lamp]:state:(on off)' ;;
+  esac
+}
+
+_coupler "$@"

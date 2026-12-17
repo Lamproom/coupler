@@ -1,0 +1,527 @@
+//! The daemon: the socket the bar, the drawer, the CLI and other programs
+//! use, and the threads around the yard (`coupler_core::yard`), which holds
+//! every rule about what a device is.
+//!
+//! - Sources report into the yard under one lock ([`update`]); a change
+//!   goes out to the subscribers at once (bar lines, drawer snapshots,
+//!   `coupler watch` lines) and to the store thread.
+//! - `system`: BlueZ and UPower signals. `hid`: the headset's base station.
+//!   `lights`: the key lights. A config watch rereads the config.
+//! - The drawer process (`coupler-board`) is started when it is first
+//!   needed.
+
+use anyhow::Result;
+use coupler_core::config::Config;
+use coupler_core::protocol::{Event, Lamp, Reply, Request, Session, SubKind};
+use coupler_core::store::Store;
+use coupler_core::transport::{Listener, Stream};
+use coupler_core::yard::{Change, Yard};
+use coupler_core::{now_ms, paths};
+use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub struct State {
+    pub yard: Yard,
+    bars: Vec<(Sub, Lamp, String)>,
+    boards: Vec<Sub>,
+    watches: Vec<Sub>,
+    /// A show the drawer has not received yet because it is still starting.
+    pending: Option<Event>,
+    board_started: Option<Instant>,
+    /// The session the last click came from, to start the drawer in.
+    session: Option<Session>,
+    next_sub: u64,
+}
+
+pub struct Daemon {
+    state: Mutex<State>,
+    store: mpsc::Sender<StoreOp>,
+    lights: mpsc::Sender<crate::lights::Cmd>,
+    /// Starts `coupler-board`; off in tests (`COUPLER_NO_BOARD=1`).
+    board: bool,
+}
+
+pub type Shared = Arc<Daemon>;
+
+impl Daemon {
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+enum StoreOp {
+    Record(Vec<Change>, u64),
+    Prune(u64),
+}
+
+fn send_line(s: &mut Stream, line: &str) -> bool {
+    s.write_all(line.as_bytes())
+        .and_then(|_| s.write_all(b"\n"))
+        .and_then(|_| s.flush())
+        .is_ok()
+}
+
+/// Lines a subscriber may fall behind by before it counts as stuck.
+const SUB_QUEUE: usize = 256;
+
+/// A subscription, written by its own thread, so a reader that stops
+/// reading never holds up the lock.
+struct Sub {
+    id: u64,
+    tx: mpsc::SyncSender<String>,
+}
+
+impl Sub {
+    fn new(id: u64, mut s: Stream) -> Sub {
+        let (tx, rx) = mpsc::sync_channel::<String>(SUB_QUEUE);
+        std::thread::spawn(move || {
+            for line in rx {
+                if !send_line(&mut s, &line) {
+                    break;
+                }
+            }
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        });
+        Sub { id, tx }
+    }
+
+    fn send(&self, line: &str) -> bool {
+        self.tx.try_send(line.to_string()).is_ok()
+    }
+}
+
+fn broadcast(subs: &mut Vec<Sub>, line: &str) -> usize {
+    subs.retain(|s| s.send(line));
+    subs.len()
+}
+
+fn event_line(e: &Event) -> String {
+    serde_json::to_string(e).unwrap_or_default()
+}
+
+fn bar_line(st: &State, lamp: Lamp) -> String {
+    serde_json::to_string(&coupler_core::bar::line(&st.yard.snapshot(), lamp)).unwrap_or_default()
+}
+
+/// Changes the yard and hands on what changed: to the store, the watchers,
+/// the bars and the drawer. Every source goes through here.
+pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
+    let mut st = d.lock();
+    f(&mut st.yard);
+    let now = now_ms();
+    let changes = st.yard.refresh(now);
+    if changes.is_empty() {
+        return;
+    }
+    for c in &changes {
+        let line = serde_json::to_string(&c.device.public()).unwrap_or_default();
+        broadcast(&mut st.watches, &line);
+    }
+    refresh(&mut st);
+    let _ = d.store.send(StoreOp::Record(changes, now));
+}
+
+/// Sends each bar its line (when it changed) and the drawer a snapshot.
+fn refresh(st: &mut State) {
+    let snap = st.yard.snapshot();
+    let mut bars = std::mem::take(&mut st.bars);
+    bars.retain_mut(|(sub, lamp, last)| {
+        let line =
+            serde_json::to_string(&coupler_core::bar::line(&snap, *lamp)).unwrap_or_default();
+        if line == *last {
+            return true;
+        }
+        *last = line;
+        sub.send(last)
+    });
+    st.bars = bars;
+    broadcast(
+        &mut st.boards,
+        &event_line(&Event::Snapshot {
+            snapshot: Box::new(snap),
+        }),
+    );
+}
+
+/// Starts `coupler-board`, preferring the one installed next to `coupler`,
+/// at most every 5 seconds.
+fn start_board(d: &Shared, st: &mut State) {
+    if !d.board
+        || st
+            .board_started
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    {
+        return;
+    }
+    st.board_started = Some(Instant::now());
+    let local = paths::exe()
+        .as_ref()
+        .and_then(|e| e.parent())
+        .map(|dir| dir.join("coupler-board"))
+        .filter(|p| p.exists());
+    let bin = local
+        .map(|p| p.into_os_string())
+        .unwrap_or_else(|| "coupler-board".into());
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.stdin(std::process::Stdio::null());
+    for (var, value) in st.session.as_ref().map(Session::vars).into_iter().flatten() {
+        match value {
+            Some(v) => cmd.env(var, v),
+            None => cmd.env_remove(var),
+        };
+    }
+    // A development daemon's drawer leaves the installed ones alone.
+    if let Some(dir) = std::env::var_os("COUPLER_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        cmd.env(
+            "BAR_ANCHOR_RUNTIME_DIR",
+            std::path::PathBuf::from(dir).join("bar-anchor"),
+        );
+    }
+    if let Ok(f) = paths::open_log(&paths::board_log())
+        && let Ok(f2) = f.try_clone()
+    {
+        cmd.stdout(f).stderr(f2);
+    }
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => eprintln!("coupler: cannot start {}: {e}", bin.to_string_lossy()),
+    }
+}
+
+/// Delivers a show or toggle to the drawer, starting it when none is
+/// connected.
+fn to_board(d: &Shared, st: &mut State, ev: Event, session: Option<Session>) {
+    if session.is_some() {
+        st.session = session;
+    }
+    if broadcast(&mut st.boards, &event_line(&ev)) > 0 {
+        return;
+    }
+    let show = match ev {
+        Event::Toggle { anchor } | Event::Show { anchor } => Event::Show { anchor },
+        other => other,
+    };
+    if matches!(show, Event::Hide) {
+        return;
+    }
+    st.pending = Some(show);
+    // A click is worth starting it now, however recent the last try.
+    st.board_started = None;
+    start_board(d, st);
+}
+
+fn subscribe(d: &Shared, kind: SubKind, lamp: Option<Lamp>, w: Stream) -> Option<u64> {
+    let mut st = d.lock();
+    st.next_sub += 1;
+    let id = st.next_sub;
+    let sub = Sub::new(id, w);
+    match kind {
+        SubKind::Board => {
+            let mut ok = sub.send(&event_line(&Event::Snapshot {
+                snapshot: Box::new(st.yard.snapshot()),
+            }));
+            if let Some(p) = st.pending.take() {
+                ok &= sub.send(&event_line(&p));
+            }
+            ok.then(|| st.boards.push(sub))?;
+        }
+        SubKind::Bar => {
+            let lamp = lamp.unwrap_or_default();
+            let line = bar_line(&st, lamp);
+            sub.send(&line).then(|| st.bars.push((sub, lamp, line)))?;
+        }
+        SubKind::Watch => {
+            // Every device first, then one line per change.
+            let mut ok = true;
+            for dev in st.yard.devices() {
+                ok &= sub.send(&serde_json::to_string(&dev.public()).unwrap_or_default());
+            }
+            ok.then(|| st.watches.push(sub))?;
+        }
+    }
+    Some(id)
+}
+
+fn unsubscribe(d: &Shared, id: u64) {
+    let mut st = d.lock();
+    st.bars.retain(|(s, _, _)| s.id != id);
+    st.boards.retain(|s| s.id != id);
+    st.watches.retain(|s| s.id != id);
+}
+
+fn retire(st: &mut State) -> ! {
+    broadcast(&mut st.boards, &event_line(&Event::Quit));
+    std::thread::sleep(Duration::from_millis(200));
+    std::process::exit(0);
+}
+
+/// Connects or disconnects a device by id, waiting for BlueZ.
+fn connect(d: &Shared, id: &str, on: bool) -> Reply {
+    let found = {
+        let st = d.lock();
+        st.yard.devices().iter().find(|x| x.id == id).cloned()
+    };
+    let Some(dev) = found else {
+        return Reply::err(format!("no device {id}"));
+    };
+    let Some(addr) = dev.address.as_deref() else {
+        return Reply::err(format!(
+            "{} is not a Bluetooth device; it connects on its own",
+            dev.name
+        ));
+    };
+    let path = d.lock().yard.bt_path(addr).map(String::from);
+    let Some(path) = path else {
+        return Reply::err(format!("BlueZ no longer knows {}", dev.name));
+    };
+    match crate::system::connect(&path, on) {
+        Ok(()) => Reply::ok(),
+        Err(e) => Reply::err(format!(
+            "cannot {} {}: {e:#}",
+            if on { "connect" } else { "disconnect" },
+            dev.name
+        )),
+    }
+}
+
+fn handle(d: Shared, stream: Stream) {
+    let Ok(read_half) = stream.try_clone() else {
+        return;
+    };
+    let mut writer = stream;
+    let mut lines = BufReader::new(read_half).lines();
+    while let Some(Ok(line)) = lines.next() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Request = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = send_line(
+                    &mut writer,
+                    &serde_json::to_string(&Reply::err(format!("bad request: {e}")))
+                        .unwrap_or_default(),
+                );
+                continue;
+            }
+        };
+        let reply = match req {
+            Request::Ping => Reply {
+                version: Some(coupler_core::version()),
+                stale: paths::exe_replaced(),
+                ..Reply::ok()
+            },
+            Request::Quit => {
+                let _ = send_line(
+                    &mut writer,
+                    &serde_json::to_string(&Reply::ok()).unwrap_or_default(),
+                );
+                retire(&mut d.lock());
+            }
+            Request::Snapshot => Reply {
+                snapshot: Some(Box::new(d.lock().yard.snapshot())),
+                ..Reply::ok()
+            },
+            Request::Subscribe { kind, lamp, .. } => {
+                let _ = writer.set_write_timeout(Some(Duration::from_secs(2)));
+                let Some(id) = subscribe(&d, kind, lamp, writer) else {
+                    return;
+                };
+                // It sends nothing more; this is how its end is noticed.
+                while let Some(Ok(_)) = lines.next() {}
+                unsubscribe(&d, id);
+                return;
+            }
+            Request::Toggle { anchor, session } => {
+                let mut st = d.lock();
+                to_board(&d, &mut st, Event::Toggle { anchor }, session);
+                Reply::ok()
+            }
+            Request::Show { anchor, session } => {
+                let mut st = d.lock();
+                to_board(&d, &mut st, Event::Show { anchor }, session);
+                Reply::ok()
+            }
+            Request::Hide => {
+                let mut st = d.lock();
+                st.pending = None;
+                broadcast(&mut st.boards, &event_line(&Event::Hide));
+                Reply::ok()
+            }
+            Request::Light { action } => {
+                let (tx, rx) = mpsc::channel();
+                let _ = d.lights.send(crate::lights::Cmd::Apply(action, tx));
+                match rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(Ok(what)) => Reply {
+                        message: Some(what),
+                        ..Reply::ok()
+                    },
+                    Ok(Err(e)) => Reply::err(e),
+                    Err(_) => Reply::err("the lights did not answer in time"),
+                }
+            }
+            Request::Connect { id } => connect(&d, &id, true),
+            Request::Disconnect { id } => connect(&d, &id, false),
+        };
+        if !send_line(
+            &mut writer,
+            &serde_json::to_string(&reply).unwrap_or_default(),
+        ) {
+            return;
+        }
+    }
+}
+
+/// How often the history is pruned while the daemon runs.
+const PRUNE_EVERY: Duration = Duration::from_secs(24 * 3600);
+
+fn store_thread(store: Store, rx: mpsc::Receiver<StoreOp>) {
+    for op in rx {
+        let r = match op {
+            StoreOp::Record(changes, now) => store.record(&changes, now),
+            StoreOp::Prune(before) => store.prune(before).map(|_| ()),
+        };
+        if let Err(e) = r {
+            eprintln!("coupler: history: {e:#}");
+        }
+    }
+}
+
+/// Rereads the config when its file changes, following a stowed symlink to
+/// the directory that really holds it.
+fn watch_config(d: Shared) {
+    let Ok(ino) = crate::notify::Inotify::new() else {
+        return;
+    };
+    let file = paths::config_file();
+    let _ = paths::private_dir(&paths::config_dir());
+    let mut dirs = vec![paths::config_dir()];
+    if let Ok(real) = std::fs::canonicalize(&file)
+        && let Some(parent) = real.parent()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    for dir in &dirs {
+        let _ = ino.add(dir, crate::notify::CHANGES);
+    }
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut last = std::fs::read_to_string(&file).ok();
+    loop {
+        let Ok(events) = ino.wait(None) else {
+            return;
+        };
+        if !events.iter().any(|e| e.name == name || e.name.is_empty()) {
+            continue;
+        }
+        // Editors write in steps; read once they are done.
+        std::thread::sleep(Duration::from_millis(200));
+        let now = std::fs::read_to_string(&file).ok();
+        if now == last {
+            continue;
+        }
+        last = now;
+        match Config::load() {
+            (cfg, None) => {
+                eprintln!("coupler: config reloaded");
+                let _ = d
+                    .lights
+                    .send(crate::lights::Cmd::Config(Box::new(cfg.clone())));
+                update(&d, |y| y.set_config(cfg));
+                // A changed preset or threshold changes the lamp without
+                // changing a device.
+                refresh(&mut d.lock());
+            }
+            (_, Some(e)) => eprintln!("coupler: {e}; keeping the config in use"),
+        }
+    }
+}
+
+/// `coupler daemon`.
+pub fn run() -> Result<i32> {
+    let (cfg, cfg_error) = Config::load();
+    if let Some(e) = cfg_error {
+        eprintln!("coupler: {e}; using the defaults");
+    }
+    let Some(lock) = Listener::lock()? else {
+        eprintln!(
+            "coupler: {}",
+            coupler_core::transport::AlreadyRunning(paths::socket_path())
+        );
+        return Ok(coupler_core::transport::ALREADY_RUNNING);
+    };
+    let store = Store::open(&paths::db_file())?;
+    let keep_ms = cfg.history.keep_days as u64 * 86_400_000;
+    store.prune(now_ms().saturating_sub(keep_ms))?;
+    let (store_tx, store_rx) = mpsc::channel::<StoreOp>();
+    let (lights_tx, lights_rx) = mpsc::channel();
+    let board = std::env::var_os("COUPLER_NO_BOARD").is_none_or(|v| v.is_empty() || v == "0");
+    let mut yard = Yard::new(cfg);
+    yard.refresh(now_ms());
+    let d: Shared = Arc::new(Daemon {
+        state: Mutex::new(State {
+            yard,
+            bars: vec![],
+            boards: vec![],
+            watches: vec![],
+            pending: None,
+            board_started: None,
+            session: Session::current(),
+            next_sub: 0,
+        }),
+        store: store_tx,
+        lights: lights_tx,
+        board,
+    });
+    std::thread::spawn(move || store_thread(store, store_rx));
+    let listener = Listener::bind_locked(lock)?;
+    eprintln!(
+        "coupler: {} (history {})",
+        coupler_core::version(),
+        paths::tilde(&paths::db_file())
+    );
+    {
+        let d = d.clone();
+        std::thread::spawn(move || crate::lights::run(d, lights_rx));
+    }
+    if std::env::var_os("COUPLER_NO_SYSTEM").is_none_or(|v| v.is_empty() || v == "0") {
+        let d1 = d.clone();
+        std::thread::spawn(move || crate::system::run(d1));
+        let d2 = d.clone();
+        std::thread::spawn(move || crate::hid::run(d2));
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || watch_config(d));
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(PRUNE_EVERY);
+                let keep = d.lock().yard.config().history.keep_days as u64 * 86_400_000;
+                let _ = d.store.send(StoreOp::Prune(now_ms().saturating_sub(keep)));
+            }
+        });
+    }
+    loop {
+        match listener.accept() {
+            Ok(stream) => {
+                let d = d.clone();
+                std::thread::spawn(move || handle(d, stream));
+            }
+            Err(e) => {
+                eprintln!("coupler: accept: {e}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
