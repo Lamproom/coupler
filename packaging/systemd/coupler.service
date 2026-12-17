@@ -1,0 +1,30 @@
+# Starts the Coupler daemon with the graphical session. It reads BlueZ and
+# UPower on the system bus, the headset's base station over hidraw and the
+# key lights over HTTP, and keeps the history.
+#
+#   systemctl --user enable --now coupler.service
+#
+# For a ~/.local/bin install, copy it to ~/.config/systemd/user/ and set
+# ExecStart=%h/.local/bin/coupler daemon.
+
+[Unit]
+Description=Coupler: batteries, Bluetooth and key lights for waybar
+Documentation=https://github.com/Lamproom/coupler
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/coupler daemon
+# Back after a crash, and after `coupler restart` retires the old daemon
+# (exit 0).
+Restart=always
+RestartSec=2
+# 75: another Coupler daemon (one the bar or `coupler restart` started)
+# holds the lock. One daemon is running, so stop trying, and do not call it
+# a failure.
+RestartPreventExitStatus=75
+SuccessExitStatus=75
+
+[Install]
+WantedBy=graphical-session.target

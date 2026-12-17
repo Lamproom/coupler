@@ -1,0 +1,15 @@
+/* Coupler's lamps for ~/.config/waybar/style.css. The devices lamp is dim
+   while every battery is fine, frost while one charges, amber at or under
+   [battery] amber and red at or under [battery] red. Bluetooth off dims it
+   and shows the crossed-out Bluetooth glyph. The bulb is amber while the
+   lights are on. */
+#custom-coupler { color: #9ea6b2; }
+#custom-coupler.frost { color: #88c0d0; }
+#custom-coupler.amber { color: #ebcb8b; }
+#custom-coupler.red { color: #ea858e; }
+#custom-coupler.bluetooth-off,
+#custom-coupler.offline { color: #4c566a; }
+#custom-coupler-lights { color: #9ea6b2; }
+#custom-coupler-lights.on { color: #ebcb8b; }
+#custom-coupler-lights.unreachable,
+#custom-coupler-lights.offline { color: #4c566a; }
