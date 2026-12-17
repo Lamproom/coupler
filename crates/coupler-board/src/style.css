@@ -1,0 +1,36 @@
+/* Coupler's own widgets. Everything every drawer has (the window, the
+   panel, the header, the tabs, the notice line, the footer, tiles, badges,
+   meters, scrollbars) is bar-anchor's look, and the colors are its @ba_
+   tokens. Override anything for every drawer in
+   ~/.config/bar-anchor/style.css, or for Coupler alone in
+   ~/.config/coupler/style.css. */
+
+.group { margin-top: 6px; }
+.group:first-child { margin-top: 0; }
+.note-line { font-size: 11.5px; }
+
+.device .glyph, .light .glyph, .switch .glyph {
+  color: @ba_dim;
+  font-size: 20px;
+  min-width: 26px;
+}
+.device .name, .light .name, .preset .name, .switch .name { font-size: 13px; }
+.device .sub, .light .sub, .preset .sub, .switch .sub { font-size: 11.5px; }
+.device .percent {
+  font-size: 15px;
+  font-weight: bold;
+  font-feature-settings: "tnum";
+  color: @ba_fg;
+}
+.device .percent.caution { color: @ba_caution; }
+.device .percent.stop { color: @ba_stop; }
+.device .percent.frost { color: @ba_frost; }
+.device levelbar.meter { min-height: 4px; }
+.away { opacity: 0.62; }
+
+.switch.lit .bulb { color: @ba_caution; }
+.preset.active { border-color: alpha(@ba_caution, 0.55); }
+.light .glyph { font-size: 16px; }
+
+.log .time { font-feature-settings: "tnum"; font-size: 11.5px; }
+.log label { font-size: 12px; }

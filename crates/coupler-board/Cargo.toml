@@ -1,0 +1,18 @@
+[package]
+name = "coupler-board"
+description = "Coupler drawer: the GTK4 layer-shell window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+# The layer-shell window is Linux only.
+[target.'cfg(target_os = "linux")'.dependencies]
+coupler-core = { path = "../coupler-core" }
+bar-anchor = { workspace = true, features = ["gtk"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+async-channel = "2"
+serde_json.workspace = true
