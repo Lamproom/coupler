@@ -137,10 +137,16 @@ day.
 
 ## Install
 
+**On Arch**, add [Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds#install) to your paru config once, then:
+
+```sh
+paru -Sy --pkgbuilds && paru -S lamproom-coupler-bin
+systemctl --user enable --now coupler.service
+```
+
 Coupler is at 0.1. It runs on Linux with Wayland; the drawer needs a
 compositor with layer shell (Hyprland, sway, niri). It reads BlueZ and
-UPower on the system bus, so both should be running. It is not on the AUR
-yet: grab a tarball from the
+UPower on the system bus, so both should be running. Elsewhere, grab a tarball from the
 [releases](https://github.com/Lamproom/coupler/releases) (each one also
 carries the man page, shell completions, the systemd unit and example
 configs) or build from source:
