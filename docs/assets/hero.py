@@ -8,8 +8,8 @@ it is now the battery that runs out first. A click on the lamp opens the
 drawer out of it: the mouse, the headset with its amber meter, and the
 soundbar that is paired but not connected. Connect on the soundbar
 connects it. The Lights tab shows the switch, the presets and both lights
-off; a click on the camera preset turns them on, and the bulb steps out of
-the desk drawer into the bar. A click outside closes the drawer.
+off; a click on the camera preset turns them on. A click outside closes the
+drawer.
 
 The bar, the drawer's look and the desk come from dot-files' herokit
 (docs/bar/herokit, beside this checkout; DOT_FILES=<dir> points elsewhere):
@@ -239,24 +239,22 @@ ALT = (
     "connected just now through its base station; under Not connected the Razer Leviathan soundbar with Connect. A "
     "click on Connect says Connecting, and the soundbar moves up among the connected devices. A click on the "
     "Lights tab shows the switch off, two answering, the camera and evening presets and both lights off; a "
-    "click on the camera preset turns both lights on at 36 and 11 percent, marks the preset on, and a lit bulb "
-    "steps out of the desk drawer into the bar. A click outside closes the drawer."
+    "click on the camera preset turns both lights on at 36 and 11 percent and marks the preset on. A "
+    "click outside closes the drawer."
 )
 
 hero = kit.Hero(T, STILL, ALT, changes={
     "custom/tannoy": [(0.0, "stopped")],
     "custom/coupler": [(0.0, "ok"), (HEADSET_IN, "headset"), (RESET, "ok")],
-    "custom/coupler#lights": [(0.0, "off"), (LIT_AT, "on"), (RESET, "off")],
-    "custom/coupler#lit": [(0.0, "off"), (LIT_AT, "on"), (RESET, "off")],
 })
 svg: Svg = hero.svg
 
 low, asked, joined, dark, lit = panel(LOW), panel(ASKED), panel(JOINED), panel(DARK), panel(LIT)
 drawer = hero.panel("custom/coupler", [(0.0, low), (CLICK_CONNECT + 0.1, asked), (JOIN, joined),
                                        (CLICK_LIGHTS + 0.1, dark), (LIT_AT, lit)], OPEN_AT, CLICK_OUT + 0.05)
-# The camera: the lamps and the tallest drawer above them.
+# The camera: the lamp and the tallest drawer above them.
 tallest = max(d.h for d in (low, asked, joined, dark, lit))
-bx, bw = hero.module("custom/coupler#lit", LIT_AT + 0.1)
+bx, bw = hero.module("custom/coupler", LIT_AT)
 hero.view(kit.frame(min(drawer.x, bx), drawer.bottom - tallest, max(drawer.x + DRAWER_W, bx + bw), 1080, margin=60))
 
 hero.click(CLICK_LAMP, "custom/coupler")

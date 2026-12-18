@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating waybar of frosted pills. Coupler's lamp shows a mouse at 85 percent, dim. The headset is switched on at 22 percent and the lamp turns amber with a headset and 22 percent: it is now the battery that runs out first. A click on the lamp opens the Coupler drawer out of it: 2 devices, 1 needs a charge, the lights off, and an amber Charge soon chip. Under Connected the MX Master 3S mouse at 85 percent over Bluetooth with Disconnect, and the Arctis Nova Pro headset at 22 percent with an amber meter and border, connected just now through its base station; under Not connected the Razer Leviathan soundbar with Connect. A click on Connect says Connecting, and the soundbar moves up among the connected devices. A click on the Lights tab shows the switch off, two answering, the camera and evening presets and both lights off; a click on the camera preset turns both lights on at 36 and 11 percent, marks the preset on, and a lit bulb steps out of the desk drawer into the bar. A click outside closes the drawer.">
+  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating waybar of frosted pills. Coupler's lamp shows a mouse at 85 percent, dim. The headset is switched on at 22 percent and the lamp turns amber with a headset and 22 percent: it is now the battery that runs out first. A click on the lamp opens the Coupler drawer out of it: 2 devices, 1 needs a charge, the lights off, and an amber Charge soon chip. Under Connected the MX Master 3S mouse at 85 percent over Bluetooth with Disconnect, and the Arctis Nova Pro headset at 22 percent with an amber meter and border, connected just now through its base station; under Not connected the Razer Leviathan soundbar with Connect. A click on Connect says Connecting, and the soundbar moves up among the connected devices. A click on the Lights tab shows the switch off, two answering, the camera and evening presets and both lights off; a click on the camera preset turns both lights on at 36 and 11 percent and marks the preset on. A click outside closes the drawer.">
 </p>
 
 <p align="center">
@@ -53,8 +53,8 @@ away. Coupler replaces all of that with one daemon.
   base station over hidraw, the same report the old loop threw away, so the
   headset's battery and whether it is on are in the lamp and the drawer.
 - **Key lights from one file.** Your presets live in one TOML file with
-  the lights' addresses, and `coupler light camera` sets them. A click on
-  the bulb turns the lights on to your default preset or off.
+  the lights' addresses, and `coupler light camera` sets them. A right-click
+  on the lamp turns the lights on to your default preset or off.
 - **History from day one.** Every battery reading and every connect and
   disconnect goes into SQLite and stays for 400 days, so time left and wear
   (0.2 and 0.3) have something to fit.
@@ -184,7 +184,7 @@ BlueZ, UPower and the lights as it found them, and its history stays in
 ## Put it in your bar
 
 ```jsonc
-"modules-right": ["custom/coupler", "custom/coupler#lights", "..."],
+"modules-right": ["custom/coupler", "..."],
 
 "custom/coupler": {
   "exec": "~/.local/bin/coupler bar",
@@ -194,23 +194,23 @@ BlueZ, UPower and the lights as it found them, and its history stays in
   "on-click": "~/.local/bin/coupler toggle",
   "on-click-right": "~/.local/bin/coupler light toggle",
   "tooltip": true
-},
-"custom/coupler#lights": {
-  "exec": "~/.local/bin/coupler bar --lights",
-  "return-type": "json",
-  "restart-interval": 5,
-  "on-click": "~/.local/bin/coupler light toggle",
-  "tooltip": true
 }
 ```
 
 The devices lamp prints the device's glyph and battery, and a new line only
 when something changes. Its class is `quiet`, `frost`, `amber` or `red`,
-plus `charging` and `bluetooth-off`. The bulb's class is `on` or `off`,
-plus `unreachable`. `--lights on` prints the bulb only while the lights are
-on and `--lights off` only while they are off, so one module can sit in
-front while they light the room and another in a drawer group while they
-don't. [`packaging/examples/waybar-style.css`](packaging/examples/waybar-style.css)
+plus `charging` and `bluetooth-off`.
+
+The lights need no icon of their own: they are in the drawer and on a
+right-click of the lamp. If you want one anyway, add a second module that
+runs `coupler bar --lights`
+([`packaging/examples/waybar-modules.jsonc`](packaging/examples/waybar-modules.jsonc)).
+It prints a bulb with the class `on` or `off`, plus `unreachable`.
+`--lights on` prints the bulb only while the lights are on and
+`--lights off` only while they are off, so one module can sit in front
+while they light the room and another in a drawer group while they don't.
+
+[`packaging/examples/waybar-style.css`](packaging/examples/waybar-style.css)
 has the colors from the hero.
 
 ## Config

@@ -1,6 +1,6 @@
 // Coupler's lamps for ~/.config/waybar/config.jsonc. Add "custom/coupler"
-// (and the lights lamps, if you have key lights) to a modules list. The
-// daemon sends a line when something changes; nothing polls.
+// to a modules list. The daemon sends a line when something changes; nothing
+// polls.
 "custom/coupler": {
   "exec": "coupler bar",
   "return-type": "json",
@@ -10,10 +10,11 @@
   "on-click-right": "coupler light toggle",
   "tooltip": true
 },
-// The key lights' bulb. `--lights` alone always shows it; `--lights on`
-// shows it only while they are on and `--lights off` only while they are
-// off, so one lamp can sit up front while they light the room and another
-// tucked in a drawer group while they don't.
+// Optional: a bulb for the key lights, which are also in the drawer and on a
+// right-click of the lamp above. Leave it out for one icon. `--lights`
+// alone always shows it; `--lights on` shows it only while they are on and
+// `--lights off` only while they are off, so one lamp can sit up front while
+// they light the room and another tucked in a drawer group while they don't.
 "custom/coupler#lights": {
   "exec": "coupler bar --lights",
   "return-type": "json",
