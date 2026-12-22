@@ -5,12 +5,12 @@
 name = "Coupler"
 repo = "https://github.com/Lamproom/coupler"
 language = "Rust"
-# Its module in packages/waybar/.config/waybar/config.jsonc.
+# Its lamp in Gantry's suite layout.
 module = "custom/coupler"
 # "Coupler for <purpose>" in the README's list of the suite.
 purpose = "batteries, Bluetooth and key lights"
 # The "In the bar" cell of the suite table.
-lamp = "The battery that runs out first, amber when it needs a charge; a bulb for the key lights"
+lamp = "Horizontal battery gauge for the device that runs out first, with a warm Kelvin dot while key lights are on"
 # Scripts and programs it replaced. dot-files' build fails if a doc still
 # mentions one outside a sentence that says it was replaced.
 retired = [

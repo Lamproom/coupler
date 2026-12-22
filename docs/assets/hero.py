@@ -231,7 +231,7 @@ RESET = 13.2  # the desk goes back to how the loop starts
 STILL = 3.4  # reduced motion: the drawer open, the headset low
 
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills. Coupler's lamp shows a mouse at 85 percent, dim. "
+    "A dark desktop under a floating Gantry bar of frosted pills. Coupler's battery gauge shows a mouse at 85 percent. "
     "The headset is switched on at 22 percent and the lamp turns amber with a headset and 22 percent: it is now "
     "the battery that runs out first. A click on the lamp opens the Coupler drawer out of it: 2 devices, 1 needs "
     "a charge, the lights off, and an amber Charge soon chip. Under Connected the MX Master 3S mouse at 85 percent "
@@ -239,13 +239,13 @@ ALT = (
     "connected just now through its base station; under Not connected the Razer Leviathan soundbar with Connect. A "
     "click on Connect says Connecting, and the soundbar moves up among the connected devices. A click on the "
     "Lights tab shows the switch off, two answering, the camera and evening presets and both lights off; a "
-    "click on the camera preset turns both lights on at 36 and 11 percent and marks the preset on. A "
+    "click on the camera preset turns both lights on at 36 and 11 percent, lighting a warm Kelvin dot beside the gauge and marking the preset on. A "
     "click outside closes the drawer."
 )
 
 hero = kit.Hero(T, STILL, ALT, changes={
     "custom/tannoy": [(0.0, "stopped")],
-    "custom/coupler": [(0.0, "ok"), (HEADSET_IN, "headset"), (RESET, "ok")],
+    "custom/coupler": [(0.0, "ok"), (HEADSET_IN, "headset"), (LIT_AT, "headset-lit"), (RESET, "ok")],
 })
 svg: Svg = hero.svg
 
