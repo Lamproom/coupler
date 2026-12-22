@@ -26,6 +26,7 @@ Usage:
                                     connects and disconnects, newest first;
                                     SPAN is 45s, 30m, 2h, 1d or 2w
   coupler status [--json]           the lamp, low batteries and the lights
+  coupler doctor [--json]           check config, daemon, Bluetooth and lights
   coupler toggle [--center]         open or close the drawer from the clicked lamp
   coupler show [--center] | hide    open or close the drawer
   coupler bar [--lights [on|off]]   a waybar module (prints JSON lines): the
@@ -105,6 +106,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some(cmd @ ("connect" | "disconnect")) => connect(cmd == "connect", rest),
         Some("log") => log(rest),
         Some("status") => status(flag(rest, "--json")),
+        Some("doctor") => doctor(flag(rest, "--json")),
         Some(other) => Err(anyhow!("unknown command `{other}` (try `coupler --help`)")),
     }
 }
@@ -432,6 +434,71 @@ fn status(json: bool) -> Result<i32> {
         );
     }
     Ok(0)
+}
+
+fn doctor(json: bool) -> Result<i32> {
+    let mut checks = Vec::new();
+    let cfg_path = paths::config_file();
+    if cfg_path.exists() {
+        let (_, err) = Config::load();
+        match err {
+            None => checks.push(("config", "ok", cfg_path.display().to_string())),
+            Some(e) => checks.push(("config", "fail", e)),
+        }
+    } else {
+        checks.push(("config", "info", "no config file, using defaults".into()));
+    }
+    match send(&Request::Snapshot) {
+        Ok(r) => {
+            let s = r.snapshot.map(|s| *s).unwrap_or_default();
+            checks.push((
+                "daemon",
+                "ok",
+                format!("running (lamp={})", s.level.as_str()),
+            ));
+            checks.push((
+                "bluetooth",
+                match s.bluetooth {
+                    Some(true) => "ok",
+                    Some(false) => "warn",
+                    None => "info",
+                },
+                match s.bluetooth {
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => "not running",
+                }
+                .into(),
+            ));
+            if s.lights.configured > 0 {
+                checks.push((
+                    "lights",
+                    if s.lights.reachable > 0 { "ok" } else { "warn" },
+                    format!("{}/{} reachable", s.lights.reachable, s.lights.configured),
+                ));
+            }
+        }
+        Err(_) if !coupler_core::transport::daemon_alive() => {
+            checks.push(("daemon", "fail", "not running".into()));
+        }
+        Err(e) => checks.push(("daemon", "fail", format!("unreachable: {e}"))),
+    }
+    let ok = !checks.iter().any(|(_, lvl, _)| *lvl == "fail");
+    if json {
+        let items: Vec<_> = checks
+            .iter()
+            .map(|(n, l, d)| serde_json::json!({ "name": n, "level": l, "detail": d }))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "ok": ok, "checks": items }))?
+        );
+    } else {
+        for (n, l, d) in &checks {
+            println!("{l:<4} {n}: {d}");
+        }
+    }
+    Ok(if ok { 0 } else { 1 })
 }
 
 /// Asks the daemon to quit and waits until it is gone.

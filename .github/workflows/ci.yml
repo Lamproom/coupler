@@ -70,7 +70,7 @@ jobs:
         run: cargo fmt --all -- --check
       # GTK4 and gtk4-layer-shell, built from source, for the drawer.
       - name: Libraries
-        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.3
+        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.5.0
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -89,7 +89,7 @@ jobs:
       # dbus-daemon and python3-dbus for the end to end run: a fake BlueZ,
       # UPower and key lights on a private bus.
       - name: Libraries
-        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.3
+        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.5.0
         with:
           packages: dbus python3-dbus python3-gi
       - name: Build
@@ -117,7 +117,7 @@ jobs:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Libraries
-        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.3
+        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.5.0
       - name: Check
         run: cargo check --workspace --all-targets --locked
 
