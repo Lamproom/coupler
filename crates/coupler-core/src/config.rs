@@ -181,12 +181,15 @@ impl Default for HistoryConfig {
 pub struct BarConfig {
     /// The layer-shell namespace of the bar surface, used to find its edge.
     pub namespace: String,
+    /// Show the battery percentage beside the device glyph.
+    pub show_percent: bool,
 }
 
 impl Default for BarConfig {
     fn default() -> Self {
         BarConfig {
             namespace: "waybar".into(),
+            show_percent: true,
         }
     }
 }

@@ -149,8 +149,10 @@ Bluetooth glyph (crossed out while the adapter is off). Its level:
 | `red` | a connected device at or under `red` (10) |
 
 Any device at amber or red colors the lamp, even when the lamp shows
-another. The tooltip lists each connected device and its battery; it never
-holds anything but device names and numbers.
+another. The devices lamp emits the battery value as `percentage` and shows
+it beside the glyph when `[bar] show_percent = true` (the default). The
+tooltip lists each connected device and its battery; it never holds anything
+but device names and numbers.
 
 The lights lamp is a bulb, on or off. `--lights on` and `--lights off`
 print empty text (waybar hides the module) unless the lights are in that

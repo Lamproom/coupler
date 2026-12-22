@@ -48,3 +48,9 @@ mireds = 344
 [history]
 # Days of battery readings and connection changes to keep.
 keep_days = 400
+
+[bar]
+# The bar's layer-shell namespace, to find its edge.
+namespace = "waybar"
+# Show the battery percentage beside the device glyph.
+show_percent = true

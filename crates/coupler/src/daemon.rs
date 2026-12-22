@@ -102,7 +102,12 @@ fn event_line(e: &Event) -> String {
 }
 
 fn bar_line(st: &State, lamp: Lamp) -> String {
-    serde_json::to_string(&coupler_core::bar::line(&st.yard.snapshot(), lamp)).unwrap_or_default()
+    serde_json::to_string(&coupler_core::bar::line(
+        &st.yard.snapshot(),
+        lamp,
+        &st.yard.config().bar,
+    ))
+    .unwrap_or_default()
 }
 
 /// Changes the yard and hands on what changed: to the store, the watchers,
@@ -128,8 +133,12 @@ fn refresh(st: &mut State) {
     let snap = st.yard.snapshot();
     let mut bars = std::mem::take(&mut st.bars);
     bars.retain_mut(|(sub, lamp, last)| {
-        let line =
-            serde_json::to_string(&coupler_core::bar::line(&snap, *lamp)).unwrap_or_default();
+        let line = serde_json::to_string(&coupler_core::bar::line(
+            &snap,
+            *lamp,
+            &st.yard.config().bar,
+        ))
+        .unwrap_or_default();
         if line == *last {
             return true;
         }

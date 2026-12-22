@@ -20,6 +20,9 @@ pub struct BarLine {
     /// For `format-icons`.
     pub alt: String,
     pub tooltip: String,
+    /// The battery percent for the devices lamp, for waybar's `{percentage}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percentage: Option<u8>,
 }
 
 /// Bluetooth, and Bluetooth off.
@@ -29,9 +32,9 @@ pub const BLUETOOTH_OFF: &str = "\u{f00b2}";
 pub const BULB: &str = "\u{f0335}";
 pub const BULB_ON: &str = "\u{f06e8}";
 
-pub fn line(s: &Snapshot, lamp: Lamp) -> BarLine {
+pub fn line(s: &Snapshot, lamp: Lamp, cfg: &crate::config::BarConfig) -> BarLine {
     match lamp {
-        Lamp::Devices => devices(s),
+        Lamp::Devices => devices(s, cfg),
         Lamp::Lights => lights(s, None),
         Lamp::LightsOn => lights(s, Some(true)),
         Lamp::LightsOff => lights(s, Some(false)),
@@ -44,13 +47,19 @@ fn percent(d: &Device) -> String {
         .unwrap_or_default()
 }
 
-fn devices(s: &Snapshot) -> BarLine {
+fn devices(s: &Snapshot, cfg: &crate::config::BarConfig) -> BarLine {
     let lamp = s.lamp.as_deref().and_then(|id| s.device(id));
+    let percentage = lamp.and_then(|d| d.battery_percent);
     let (text, mut class) = match lamp {
-        Some(d) => (
-            format!("{} {}", d.kind.glyph(), percent(d)),
-            vec![d.level(&s.thresholds).as_str().to_string()],
-        ),
+        Some(d) => {
+            let pct = percent(d);
+            let text = if cfg.show_percent && !pct.is_empty() {
+                format!("{} {pct}", d.kind.glyph())
+            } else {
+                d.kind.glyph().to_string()
+            };
+            (text, vec![d.level(&s.thresholds).as_str().to_string()])
+        }
         None if s.bluetooth == Some(false) => (BLUETOOTH_OFF.to_string(), vec!["quiet".into()]),
         None => (BLUETOOTH.to_string(), vec!["quiet".into()]),
     };
@@ -69,6 +78,7 @@ fn devices(s: &Snapshot) -> BarLine {
         alt: class[0].clone(),
         class,
         tooltip: tooltip(s),
+        percentage,
     }
 }
 
@@ -149,6 +159,7 @@ fn lights(s: &Snapshot, only: Option<bool>) -> BarLine {
         alt: state.into(),
         class,
         tooltip: tip,
+        percentage: None,
     }
 }
 
@@ -172,6 +183,7 @@ pub fn offline(lamp: Lamp) -> BarLine {
         class: vec!["offline".into()],
         alt: "offline".into(),
         tooltip: "Coupler is not running".into(),
+        percentage: None,
     }
 }
 
@@ -205,19 +217,30 @@ mod tests {
 
     #[test]
     fn quiet_mouse() {
+        let cfg = crate::config::BarConfig::default();
         let s = snap(
             vec![dev("m", Kind::Mouse, Some(85), Some(false))],
             Some("m"),
             Level::Quiet,
         );
-        let l = line(&s, Lamp::Devices);
+        let l = line(&s, Lamp::Devices, &cfg);
         assert_eq!(l.text, format!("{} 85%", Kind::Mouse.glyph()));
+        assert_eq!(l.percentage, Some(85));
         assert_eq!(l.class, vec!["quiet"]);
+        assert_eq!(l.tooltip, "m &amp; co  85%");
+        let hidden = crate::config::BarConfig {
+            show_percent: false,
+            ..cfg
+        };
+        let l = line(&s, Lamp::Devices, &hidden);
+        assert_eq!(l.text, Kind::Mouse.glyph());
+        assert_eq!(l.percentage, Some(85));
         assert_eq!(l.tooltip, "m &amp; co  85%");
     }
 
     #[test]
     fn low_and_charging() {
+        let cfg = crate::config::BarConfig::default();
         let s = snap(
             vec![
                 dev("m", Kind::Mouse, Some(20), Some(false)),
@@ -226,7 +249,7 @@ mod tests {
             Some("m"),
             Level::Amber,
         );
-        let l = line(&s, Lamp::Devices);
+        let l = line(&s, Lamp::Devices, &cfg);
         assert_eq!(l.class, vec!["amber"]);
         assert!(l.tooltip.contains("m &amp; co  20%, charge it soon"));
         assert!(l.tooltip.contains("h &amp; co  50%, charging"));
@@ -235,25 +258,27 @@ mod tests {
             Some("h"),
             Level::Frost,
         );
-        let l = line(&s, Lamp::Devices);
+        let l = line(&s, Lamp::Devices, &cfg);
         assert_eq!(l.class, vec!["frost", "charging"]);
     }
 
     #[test]
     fn nothing_connected() {
+        let cfg = crate::config::BarConfig::default();
         let mut s = snap(vec![], None, Level::Quiet);
-        assert_eq!(line(&s, Lamp::Devices).text, BLUETOOTH);
+        assert_eq!(line(&s, Lamp::Devices, &cfg).text, BLUETOOTH);
         s.bluetooth = Some(false);
-        let l = line(&s, Lamp::Devices);
+        let l = line(&s, Lamp::Devices, &cfg);
         assert_eq!(l.text, BLUETOOTH_OFF);
         assert!(l.tooltip.contains("Bluetooth is off"));
     }
 
     #[test]
     fn the_lights_lamps() {
+        let cfg = crate::config::BarConfig::default();
         let mut s = snap(vec![], None, Level::Quiet);
         // No lights configured: every light lamp hides.
-        assert_eq!(line(&s, Lamp::Lights).text, "");
+        assert_eq!(line(&s, Lamp::Lights, &cfg).text, "");
         s.lights = Lights {
             configured: 2,
             reachable: 2,
@@ -262,24 +287,27 @@ mod tests {
             default_preset: Some("camera".into()),
             ..Default::default()
         };
-        assert_eq!(line(&s, Lamp::LightsOn).text, BULB_ON);
-        assert_eq!(line(&s, Lamp::LightsOff).text, "");
-        assert_eq!(line(&s, Lamp::Lights).class, vec!["on"]);
+        assert_eq!(line(&s, Lamp::LightsOn, &cfg).text, BULB_ON);
+        assert_eq!(line(&s, Lamp::LightsOff, &cfg).text, "");
+        assert_eq!(line(&s, Lamp::Lights, &cfg).class, vec!["on"]);
         assert!(
-            line(&s, Lamp::Lights)
+            line(&s, Lamp::Lights, &cfg)
                 .tooltip
                 .starts_with("Key lights on: camera")
         );
         s.lights.on = false;
-        assert_eq!(line(&s, Lamp::LightsOn).text, "");
-        assert_eq!(line(&s, Lamp::LightsOff).text, BULB);
+        assert_eq!(line(&s, Lamp::LightsOn, &cfg).text, "");
+        assert_eq!(line(&s, Lamp::LightsOff, &cfg).text, BULB);
         assert!(
-            line(&s, Lamp::LightsOff)
+            line(&s, Lamp::LightsOff, &cfg)
                 .tooltip
                 .ends_with("Click for camera")
         );
         s.lights.reachable = 0;
-        assert_eq!(line(&s, Lamp::Lights).class, vec!["off", "unreachable"]);
+        assert_eq!(
+            line(&s, Lamp::Lights, &cfg).class,
+            vec!["off", "unreachable"]
+        );
         assert_eq!(offline(Lamp::LightsOn).text, "");
     }
 }
