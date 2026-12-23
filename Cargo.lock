@@ -39,8 +39,8 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bar-anchor"
-version = "0.5.0"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.5.0#90d4a2b89778ac1ec24fe01bb1e32e153bd44a9e"
+version = "0.7.0"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.7.0#f4dcbc8ac2dc80006021b03ac6bf21bf4552cc73"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -51,6 +51,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "toml",
 ]
 
 [[package]]
@@ -125,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "coupler"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -139,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "coupler-board"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -150,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "coupler-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bar-anchor",

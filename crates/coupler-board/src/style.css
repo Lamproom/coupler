@@ -34,3 +34,30 @@
 
 .log .time { font-feature-settings: "tnum"; font-size: 11.5px; }
 .log label { font-size: 12px; }
+
+/* ---- bar-anchor v0.7.0 scale presets ---- */
+window.drawer.scale-comfort .note-line,
+window.drawer.scale-comfort .device .sub,
+window.drawer.scale-comfort .light .sub,
+window.drawer.scale-comfort .preset .sub,
+window.drawer.scale-comfort .switch .sub,
+window.drawer.scale-comfort .log .time { font-size: 13px; }
+window.drawer.scale-comfort .device .name,
+window.drawer.scale-comfort .light .name,
+window.drawer.scale-comfort .preset .name,
+window.drawer.scale-comfort .switch .name { font-size: 15px; }
+window.drawer.scale-comfort .device .percent { font-size: 17px; }
+window.drawer.scale-comfort .log label { font-size: 14px; }
+
+window.drawer.scale-large .note-line,
+window.drawer.scale-large .device .sub,
+window.drawer.scale-large .light .sub,
+window.drawer.scale-large .preset .sub,
+window.drawer.scale-large .switch .sub,
+window.drawer.scale-large .log .time { font-size: 14.5px; }
+window.drawer.scale-large .device .name,
+window.drawer.scale-large .light .name,
+window.drawer.scale-large .preset .name,
+window.drawer.scale-large .switch .name { font-size: 16px; }
+window.drawer.scale-large .device .percent { font-size: 19px; }
+window.drawer.scale-large .log label { font-size: 15px; }
