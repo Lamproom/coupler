@@ -54,3 +54,11 @@ keep_days = 400
 namespace = "waybar"
 # Show the battery percentage beside the device glyph.
 show_percent = true
+
+[drawer]
+width = 400        # the panel's width in pixels
+max_height = 0.8   # its most height, as a share of the screen; past it, it scrolls
+gap = 8            # pixels between the bar and the panel
+
+[theme]
+# font = "JetBrains Mono"   # the drawer's font family; the suite's when unset
