@@ -10,6 +10,10 @@
   <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills. Coupler's battery gauge shows a mouse at 85 percent. The headset is switched on at 22 percent and the lamp turns amber with a headset and 22 percent: it is now the battery that runs out first. A click on the lamp opens the Coupler drawer out of it: 2 devices, 1 needs a charge, the lights off, and an amber Charge soon chip. Under Connected the MX Master 3S mouse at 85 percent over Bluetooth with Disconnect, and the Arctis Nova Pro headset at 22 percent with an amber meter and border, connected just now through its base station; under Not connected the Razer Leviathan soundbar with Connect. A click on Connect says Connecting, and the soundbar moves up among the connected devices. A click on the Lights tab shows the switch off, two answering, the camera and evening presets and both lights off; a click on the camera preset turns both lights on at 36 and 11 percent, lighting a warm Kelvin dot beside the gauge and marking the preset on. A click outside closes the drawer.">
 </p>
 
+<!-- docs -->
+<p align="center"><a href="https://lamproom.github.io/coupler/"><b>Docs</b></a>: setup, every command and every config key, on one page.</p>
+<!-- /docs -->
+
 <p align="center">
   <b>Everything coupled to your desk, in one lamp.</b><br>
   Batteries, Bluetooth and key lights for waybar: a lamp that shows<br>
