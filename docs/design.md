@@ -88,9 +88,12 @@ answers with a 64-byte report starting `06 b0`. Byte 15 is the headset's
 status (`01` off or out of range, `02` charging on the cable, `08` on and
 linked) and byte 6 the battery in eighths (0 to 8, shown as 0 to 100%).
 Any report from the base counts: every reader of the node sees every
-report, so another program's requests (headset-autoswitch, Points) answer
-for Coupler too, and Coupler only asks when nothing came for
-`poll_seconds`. A reading that changes `connected` is confirmed with a
+report, so another program's requests (`headsetcontrol`, say) answer for
+Coupler too, and Coupler only asks when nothing came for `poll_seconds`.
+Coupler is the one reader: Points takes the headset's state from
+`coupler watch --json` and only asks the base itself (`headsetcontrol`,
+at most every 10 seconds) while Coupler is not installed or its stream
+has ended; headset-autoswitch.sh is retired. A reading that changes `connected` is confirmed with a
 second request 150 ms later before it is published, so one odd report
 never flips the lamp.
 
