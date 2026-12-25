@@ -94,6 +94,16 @@ for Coupler too, and Coupler only asks when nothing came for
 second request 150 ms later before it is published, so one odd report
 never flips the lamp.
 
+The headset can pair over Bluetooth too. `[headset] bluetooth` names its
+address, and that BlueZ device folds into the headset: one entry, id
+`hid:1038:12e0`. `connected` stays the base station's link, because that
+is what other programs (Points) switch audio on: with only the Bluetooth
+side up, sound through the base goes nowhere. The drawer says "Bluetooth
+on", and the tile's Connect and Disconnect work the Bluetooth side. The
+address is a config key rather than a name match: the base and BlueZ may
+name it differently, and a second headset of the same model must not fold
+in.
+
 No base station: the reader waits on inotify for `/dev` and starts when
 one appears. A read error (the base unplugged) closes the node and goes
 back to waiting. The headset is listed as `hid:1038:12e0` once a base has

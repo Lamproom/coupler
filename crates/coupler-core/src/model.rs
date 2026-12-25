@@ -129,6 +129,10 @@ pub struct Device {
     /// battery is wearing (`forecast::wear`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wear_percent: Option<u16>,
+    /// The headset's Bluetooth side, when `[headset] bluetooth` names it:
+    /// connected or not. `connected` stays the base station's link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bt_connected: Option<bool>,
 }
 
 impl Device {

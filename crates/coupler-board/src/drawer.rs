@@ -615,6 +615,9 @@ impl Board {
         if d.charging == Some(true) {
             sub.push("charging".into());
         }
+        if d.bt_connected == Some(true) {
+            sub.push("Bluetooth on".into());
+        }
         if let Some(w) = d.wear_percent {
             sub.push(format!("battery wearing: drains {w}% faster"));
         }
@@ -645,7 +648,9 @@ impl Board {
         }
         if d.address.is_some() {
             let busy = self.busy.borrow().contains(&d.id);
-            let text = match (busy, d.connected) {
+            // The headset's button works its Bluetooth side.
+            let linked = d.bt_connected.unwrap_or(d.connected);
+            let text = match (busy, linked) {
                 (true, false) => "Connecting\u{2026}",
                 (true, true) => "Disconnecting\u{2026}",
                 (false, true) => "Disconnect",
@@ -657,7 +662,7 @@ impl Board {
             b.set_focus_on_click(false);
             b.set_sensitive(!busy && s.bluetooth == Some(true));
             describe(&b, &format!("{text} {} (\u{23ce})", d.name));
-            let (w, id, on) = (Rc::downgrade(self), d.id.clone(), !d.connected);
+            let (w, id, on) = (Rc::downgrade(self), d.id.clone(), !linked);
             b.connect_clicked(move |_| {
                 if let Some(board) = w.upgrade() {
                     board.connect_device(&id, on);
@@ -1181,7 +1186,9 @@ impl Board {
             .as_ref()
             .and_then(|s| s.device(&id).cloned());
         match dev {
-            Some(d) if d.address.is_some() => self.connect_device(&d.id, !d.connected),
+            Some(d) if d.address.is_some() => {
+                self.connect_device(&d.id, !d.bt_connected.unwrap_or(d.connected))
+            }
             Some(d) => self.notice.flash(
                 &format!("{} connects on its own", d.name),
                 Tone::Info,

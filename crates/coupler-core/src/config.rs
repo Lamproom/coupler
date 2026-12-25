@@ -102,6 +102,10 @@ pub struct HeadsetConfig {
     /// Seconds between status requests when no other program asked: the
     /// longest the headset's `connected` can lag its power switch.
     pub poll_seconds: u32,
+    /// The headset's own Bluetooth address, when it is paired too: that
+    /// Bluetooth device folds into the headset instead of being listed
+    /// twice.
+    pub bluetooth: Option<String>,
 }
 
 impl Default for HeadsetConfig {
@@ -109,6 +113,7 @@ impl Default for HeadsetConfig {
         HeadsetConfig {
             enabled: true,
             poll_seconds: 2,
+            bluetooth: None,
         }
     }
 }

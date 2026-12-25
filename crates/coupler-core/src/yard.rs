@@ -246,8 +246,19 @@ impl Yard {
     fn merged(&self) -> Vec<Device> {
         let mut out = vec![];
         let mut claimed = std::collections::HashSet::new();
+        // The headset's own Bluetooth side folds into the headset.
+        let headset_bt = self
+            .cfg
+            .headset
+            .bluetooth
+            .as_deref()
+            .map(str::to_ascii_uppercase)
+            .filter(|_| self.headset.is_some());
         for d in self.bt.values() {
             if !d.paired && !d.connected {
+                continue;
+            }
+            if headset_bt.as_deref() == Some(d.address.as_str()) {
                 continue;
             }
             let up = self
@@ -306,6 +317,10 @@ impl Yard {
         if let Some(h) = &self.headset {
             let r = h.reading.filter(|_| h.present);
             let linked = r.is_some_and(|r| r.linked);
+            let bt = headset_bt
+                .as_deref()
+                .and_then(|a| self.bt.get(a))
+                .filter(|d| d.paired || d.connected);
             out.push(Device {
                 id: crate::headset::device_id(),
                 kind: Kind::Headset,
@@ -314,6 +329,8 @@ impl Yard {
                 battery_percent: r.and_then(|r| r.battery).filter(|_| linked),
                 charging: linked.then(|| r.is_some_and(|r| r.charging)),
                 via: Via::BaseStation,
+                address: bt.map(|d| d.address.clone()),
+                bt_connected: bt.map(|d| d.connected),
                 ..Default::default()
             });
         }
@@ -370,7 +387,8 @@ impl Yard {
                 o.battery_percent != d.battery_percent || o.charging != d.charging
             });
             let other = before.is_some_and(|o| {
-                o.name != d.name
+                o.bt_connected != d.bt_connected
+                    || o.name != d.name
                     || o.light != d.light
                     || o.hours_left != d.hours_left
                     || o.wear_percent != d.wear_percent
@@ -729,6 +747,50 @@ mod tests {
         assert_eq!(s.lamp.as_deref(), Some("bt:df:53:2c:74:9a:18"));
         assert_eq!(s.level, Level::Amber);
         assert_eq!(s.low(), 1);
+    }
+
+    #[test]
+    fn the_headsets_bluetooth_side_is_the_headset() {
+        let mut cfg = y_cfg();
+        cfg.headset.bluetooth = Some("28:9a:4b:3d:60:cb".into());
+        let mut y = Yard::new(cfg);
+        let bt = BtDevice {
+            path: "/org/bluez/hci0/dev_28_9A_4B_3D_60_CB".into(),
+            address: "28:9A:4B:3D:60:CB".into(),
+            name: "Arctis Nova Pro".into(),
+            icon: Some("audio-headset".into()),
+            paired: true,
+            trusted: true,
+            connected: true,
+            battery: None,
+        };
+        y.bluez_reset(vec![bt], Some(true));
+        y.base_station(Some("Arctis Nova Pro"));
+        y.headset(Reading {
+            linked: false,
+            battery: None,
+            charging: false,
+        });
+        y.refresh(1);
+        let s = y.snapshot();
+        let headsets: Vec<&Device> = s.devices.iter().filter(|d| d.kind == Kind::Headset).collect();
+        assert_eq!(headsets.len(), 1);
+        let h = headsets[0];
+        assert_eq!(h.id, "hid:1038:12e0");
+        // Only Bluetooth is up: not connected for the audio switch.
+        assert!(!h.connected);
+        assert_eq!(h.bt_connected, Some(true));
+        assert_eq!(h.address.as_deref(), Some("28:9A:4B:3D:60:CB"));
+        // Without the key, two devices.
+        let mut y2 = yard();
+        y2.bluez_reset(y.bt.values().cloned().collect(), Some(true));
+        y2.base_station(Some("Arctis Nova Pro"));
+        y2.refresh(1);
+        assert_eq!(y2.snapshot().devices.iter().filter(|d| d.kind == Kind::Headset).count(), 2);
+    }
+
+    fn y_cfg() -> Config {
+        Config::parse(include_str!("../../../packaging/examples/config.toml")).unwrap()
     }
 
     #[test]

@@ -27,6 +27,10 @@ lookahead_hours = 4
 kinds = ["headset", "mouse"]
 
 [headset]
+# The headset's own Bluetooth address, if you pair it too: it then shows as
+# one headset (connected still means linked to its base), with Connect and
+# Disconnect working its Bluetooth side.
+# bluetooth = "28:9A:4B:3D:60:CB"
 # Read an Arctis Nova Pro base station over hidraw.
 enabled = true
 # Seconds between status requests: the longest the headset's `connected`
