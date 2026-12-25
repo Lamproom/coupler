@@ -84,7 +84,7 @@ away. Coupler replaces all of that with one daemon.
   `[battery] wear_command` can file a task about it.
 - **History from day one.** Every battery reading and every connect and
   disconnect goes into SQLite and stays for 400 days, so time left and wear
-  (0.2 and 0.3) have something to fit.
+  have something to fit.
 
 ## What's in the drawer
 
@@ -93,17 +93,16 @@ as every other drawer in the suite. **Devices** lists everything Coupler
 knows, connected first: its battery and a meter, how long it has been
 connected or when it was last seen, and Connect or Disconnect for a paired
 Bluetooth device. **Lights** has the switch, your presets (a click applies
-one) and each light's level. **Log** is the last 14 days of connects and
-disconnects.
+one), drift notices when a light changed outside Coupler, sliders to tune
+key, fill and temperature live (with Save as preset), and each light's
+level. **Pair** looks for nearby Bluetooth devices while open, pairs,
+trusts and connects in one step, and shows passkey confirmation in red.
+**Log** is the last 14 days of connects and disconnects.
 
 <kbd>j</kbd>/<kbd>k</kbd> or the arrows move, <kbd>Enter</kbd> connects or
-disconnects the selected device or applies the selected preset,
-<kbd>l</kbd> toggles the lights, <kbd>Tab</kbd> or <kbd>1</kbd>-<kbd>3</kbd>
+disconnects the selected device, applies the selected preset or pairs a
+device, <kbd>l</kbd> toggles the lights, <kbd>Tab</kbd> or <kbd>1</kbd>-<kbd>4</kbd>
 switch tabs and <kbd>Esc</kbd> closes the drawer.
-
-Pairing a new device is not in 0.1: use `bluetoothctl` or
-`blueman-manager` for that, then Coupler connects it from the drawer like
-any other.
 
 ## Commands
 
