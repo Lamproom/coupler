@@ -251,6 +251,13 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Last known display name for every device in the history.
+    pub fn device_names(&self) -> Result<std::collections::HashMap<String, String>> {
+        let mut st = self.conn.prepare_cached("SELECT id, name FROM devices")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// A device's drain, fit from its readings over the last weeks.
     pub fn drain(&self, device: &str, now: u64) -> Result<Option<crate::forecast::Drain>> {
         let since = now.saturating_sub(crate::forecast::WINDOW_MS);

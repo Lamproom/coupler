@@ -80,7 +80,7 @@ pub fn run(d: Shared) {
             if !told.insert((w.device.clone(), w.call.uid.clone())) || !cfg.battery.notify {
                 continue;
             }
-            let summary = coupler_core::bar::escape(&w.words(now));
+            let summary = w.words(now);
             let body = format!(
                 "About {} left. Charge it before the call.",
                 coupler_core::forecast::words(w.hours_left)

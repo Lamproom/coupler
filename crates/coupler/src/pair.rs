@@ -23,8 +23,8 @@ const DISCOVER_FOR: Duration = Duration::from_secs(120);
 /// How long a passkey waits for an answer.
 const CONFIRM_WAIT: Duration = Duration::from_secs(30);
 
-/// The discovery that runs, as a way to stop it.
-static DISCOVERY: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+/// The discovery that runs (generation counter and stop sender).
+static DISCOVERY: Mutex<(u64, Option<mpsc::Sender<()>>)> = Mutex::new((0, None));
 /// Where the drawer's answer to a passkey goes.
 static ANSWER: OnceLock<Mutex<Option<mpsc::Sender<bool>>>> = OnceLock::new();
 
@@ -53,7 +53,9 @@ where
 /// Turns discovery on (for at most two minutes) or off.
 pub fn discover(d: &Shared, on: bool) -> Result<()> {
     let mut slot = DISCOVERY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(stop) = slot.take() {
+    slot.0 += 1;
+    let seq = slot.0;
+    if let Some(stop) = slot.1.take() {
         let _ = stop.send(());
     }
     if !on {
@@ -63,7 +65,7 @@ pub fn discover(d: &Shared, on: bool) -> Result<()> {
     let path = adapter(&conn)?;
     call(&conn, &path, dbus::ADAPTER1, "StartDiscovery", &())?;
     let (tx, rx) = mpsc::channel::<()>();
-    *slot = Some(tx);
+    slot.1 = Some(tx);
     update(d, |y| y.set_discovering(true));
     refresh(&mut d.lock());
     let d = d.clone();
@@ -73,10 +75,10 @@ pub fn discover(d: &Shared, on: bool) -> Result<()> {
         drop(conn);
         let mut slot = DISCOVERY.lock().unwrap_or_else(|e| e.into_inner());
         // A newer discovery took over: it owns the flag now.
-        if slot.as_ref().is_some_and(|s| s.send(()).is_ok()) {
+        if slot.0 != seq {
             return;
         }
-        *slot = None;
+        slot.1 = None;
         drop(slot);
         update(&d, |y| y.set_discovering(false));
         refresh(&mut d.lock());

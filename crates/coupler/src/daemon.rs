@@ -512,13 +512,11 @@ fn check_wear(d: &Shared, store: &Store, now: u64) {
         return;
     };
     let (cmd, names) = {
+        let mut names = store.device_names().unwrap_or_default();
         let st = d.lock();
-        let names: std::collections::HashMap<String, String> = st
-            .yard
-            .devices()
-            .iter()
-            .map(|x| (x.id.clone(), x.name.clone()))
-            .collect();
+        for x in st.yard.devices() {
+            names.insert(x.id.clone(), x.name.clone());
+        }
         (st.yard.config().battery.wear_command.clone(), names)
     };
     let mut found = vec![];

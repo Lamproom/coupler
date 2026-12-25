@@ -44,12 +44,12 @@ pub fn step(d: &Device, t: &Thresholds, alerted: Option<u8>) -> Step {
     }
 }
 
-/// The notification: a summary and a body. Names are untrusted and the
-/// body is markup to most notification servers, so they are escaped.
+/// The notification: a summary and a body. Summary is plain text (per
+/// org.freedesktop.Notifications); body is markup to most servers, so
+/// untrusted device names are left plain in summary.
 pub fn message(d: &Device, t: &Thresholds) -> (String, String) {
-    let name = crate::bar::escape(&d.name);
     let p = d.battery_percent.unwrap_or_default();
-    let summary = format!("{name} is at {p}%");
+    let summary = format!("{} is at {p}%", d.name);
     let body = match d.hours_left {
         Some(h) if d.short(t) && p > t.amber => format!(
             "It won't last the day: about {} left. Charge it soon.",
@@ -111,7 +111,7 @@ mod tests {
         h.hours_left = Some(5.0);
         assert_eq!(step(&h, &t, None), Step::Alert { percent: 60 });
         let (summary, body) = message(&h, &t);
-        assert_eq!(summary, "MX &lt;Master&gt; is at 60%");
+        assert_eq!(summary, "MX <Master> is at 60%");
         assert_eq!(
             body,
             "It won't last the day: about 5 hours left. Charge it soon."
