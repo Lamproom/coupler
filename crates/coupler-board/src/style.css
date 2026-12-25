@@ -64,3 +64,26 @@ window.drawer.scale-large .device .percent { font-size: 19px; }
 window.drawer.scale-large .log label { font-size: 15px; }
 .passkey-digits { font-size: 28px; font-weight: bold; letter-spacing: 6px; }
 .tile.passkey.stop .passkey-digits { color: @ba_stop; }
+
+.tune-scale trough {
+  background: @ba_well;
+  border: 1px solid @ba_border;
+  border-radius: 4px;
+  min-height: 6px;
+}
+.tune-scale highlight {
+  background: @ba_caution;
+  border-radius: 4px;
+}
+.tune-scale slider {
+  background: @ba_bright;
+  border: 1px solid @ba_border;
+  border-radius: 999px;
+  min-width: 14px;
+  min-height: 14px;
+  margin: -5px 0;
+  box-shadow: none;
+}
+.tune-scale slider:hover {
+  background: @ba_caution;
+}

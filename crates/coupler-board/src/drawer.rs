@@ -208,7 +208,7 @@ impl Board {
         let mut options = Options::new("coupler", "Coupler");
         options.layer &= layer;
         options.join_drawers = layer;
-        options.plain_size = (cfg.drawer.width as i32 + 48, 640);
+        options.plain_size = (cfg.drawer.width as i32 + 48, 900);
         options.width = cfg.drawer.width;
         options.max_height = cfg.drawer.max_height;
         options.gap = cfg.drawer.gap;
@@ -663,7 +663,10 @@ impl Board {
                 sub.push(format!("charge by {}", coupler_core::time::ahead(now, by)));
             }
         }
-        text.append(&label(&sub.join(" \u{b7} "), &["sub"]));
+        let sub_label = label(&sub.join(" \u{b7} "), &["sub"]);
+        sub_label.set_wrap(true);
+        sub_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        text.append(&sub_label);
         top.append(&text);
         if let Some(p) = d.battery_percent {
             let pct = label(&format!("{p}%"), &["percent"]);
@@ -854,6 +857,7 @@ impl Board {
         tile.add_css_class("tile");
         tile.add_css_class("tune");
         let summary = label("", &["sub", "tune-summary"]);
+        summary.set_wrap(true);
         let warn = label("", &["note-line", "caution"]);
         warn.set_wrap(true);
         let show = {

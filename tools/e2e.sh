@@ -191,11 +191,11 @@ python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.ar
 ok
 
 check "watch never starts a daemon"
-until_ok sh -c "[ ! -S '$COUPLER_RUNTIME_DIR/coupler.sock' ]" || fail "daemon did not stop"
+until_ok sh -c "! '$bin' status >/dev/null 2>&1" || fail "daemon did not stop"
 watch_err=$root/watch.err
 timeout 2 "$bin" watch --json >"$root/watch2.out" 2>"$watch_err" || true
 grep -q "waiting for the daemon" "$watch_err" || fail "watch stderr: $(cat "$watch_err")"
-[ ! -S "$COUPLER_RUNTIME_DIR/coupler.sock" ] || fail "watch spawned a daemon"
+! "$bin" status >/dev/null 2>&1 || fail "watch spawned a daemon"
 ok
 
 echo "e2e: all good"

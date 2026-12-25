@@ -18,8 +18,10 @@ fn runtime() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
+type TriggerParser = fn(&str) -> Option<BTreeSet<String>>;
+
 /// Where each source listens, what to ask and how to read its lines.
-fn source(name: &str) -> Option<(PathBuf, &'static str, fn(&str) -> Option<BTreeSet<String>>)> {
+fn source(name: &str) -> Option<(PathBuf, &'static str, TriggerParser)> {
     match name {
         "logbook" => Some((
             runtime().join("logbook/logbook.sock"),
