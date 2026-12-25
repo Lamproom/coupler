@@ -64,10 +64,12 @@ class Dev:
     bluetooth: bool = False  # has an address: Connect or Disconnect
     connected: bool = True
     busy: bool = False
+    left: str = ""  # "18 days left": the forecast, and a charge-by day
 
 
-HEADSET_ON = Dev("hid", "Arctis Nova Pro", HEADSET, "connected just now", "base station", 22, "amber")
-MX = Dev("mx", "MX Master 3S", MOUSE, "connected 3h", "Bluetooth", 85, bluetooth=True)
+HEADSET_ON = Dev("hid", "Arctis Nova Pro", HEADSET, "connected just now", "base station", 22, "amber",
+                 left="3 hours left")
+MX = Dev("mx", "MX Master 3S", MOUSE, "connected 3h", "Bluetooth", 85, bluetooth=True, left="18 days left")
 SOUNDBAR = Dev("bar", "Razer Leviathan", SPEAKER, "not connected", "Bluetooth", bluetooth=True, connected=False)
 CONNECTING = replace(SOUNDBAR, busy=True)
 SOUNDBAR_ON = replace(SOUNDBAR, since="connected just now", connected=True)
@@ -112,7 +114,7 @@ def device_tile(d: Dev):
     """drawer.rs device_tile()."""
     cls = ["tile", "device"] + {"red": ["stop"], "amber": ["caution"]}.get(d.level, [])
     cls += [] if d.connected else ["away"]
-    sub = [d.since] + ([d.via] if d.via else [])
+    sub = [d.since] + ([d.via] if d.via else []) + ([d.left] if d.left else [])
     text = kit.VBox([kit.Label(d.name, "name", ellipsize=True), kit.Label(DOT.join(sub), "sub")], 2, hexpand=True)
     top = [kit.Label(d.glyph, "glyph", valign="center"), text]
     if d.percent is not None:
