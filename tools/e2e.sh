@@ -99,11 +99,11 @@ until_ok sh -c "'$bin' devices --json | grep -q '\"battery_percent\": 80'" \
 "$bin" devices --json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-keys = {"id", "kind", "name", "connected", "battery_percent", "charging"}
+keys = {"id", "kind", "name", "connected", "battery_percent", "charging", "hours_left"}
 assert all(set(x) == keys for x in d), d
 m = next(x for x in d if x["kind"] == "mouse")
 assert m == {"id": "bt:df:53:2c:74:9a:18", "kind": "mouse", "name": "MX Master 3S",
-             "connected": True, "battery_percent": 80, "charging": False}, m
+             "connected": True, "battery_percent": 80, "charging": False, "hours_left": None}, m
 ' || fail "the public JSON"
 ok
 
@@ -188,6 +188,14 @@ until_ok "$bin" status || fail "no daemon after restart"
 ! kill -0 "$COUPLER_E2E_OLD" 2>/dev/null || fail "the old daemon is still running"
 python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"{\"cmd\":\"quit\"}\n"); s.recv(64)' \
     "$COUPLER_RUNTIME_DIR/coupler.sock"
+ok
+
+check "watch never starts a daemon"
+until_ok sh -c "[ ! -S '$COUPLER_RUNTIME_DIR/coupler.sock' ]" || fail "daemon did not stop"
+watch_err=$root/watch.err
+timeout 2 "$bin" watch --json >"$root/watch2.out" 2>"$watch_err" || true
+grep -q "waiting for the daemon" "$watch_err" || fail "watch stderr: $(cat "$watch_err")"
+[ ! -S "$COUPLER_RUNTIME_DIR/coupler.sock" ] || fail "watch spawned a daemon"
 ok
 
 echo "e2e: all good"
