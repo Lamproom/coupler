@@ -77,6 +77,18 @@ pub fn stamp(now: u64, then: u64) -> String {
     }
 }
 
+/// A day ahead, for a charge-by date: `18:00` today, `tomorrow`, `Tue`
+/// within the week, then `3 Jan`.
+pub fn ahead(now: u64, then: u64) -> String {
+    let (n, t) = (local(now), local(then.max(now)));
+    match day_number(&t) - day_number(&n) {
+        0 => format!("{:02}:{:02}", t.hour, t.minute),
+        1 => "tomorrow".into(),
+        2..=6 => DAYS[t.weekday as usize].into(),
+        _ => format!("{} {}", t.day, MONTHS[(t.month - 1) as usize]),
+    }
+}
+
 /// Days since the epoch in local time, to count calendar days between two
 /// moments.
 fn day_number(l: &Local) -> i64 {
@@ -148,6 +160,16 @@ mod tests {
         assert_eq!(ago(now, now - 10_000), "now");
         assert_eq!(ago(now, now - 4 * 60_000), "4m");
         assert!(ago(now, now - 9 * 86_400_000).contains(' '));
+    }
+
+    #[test]
+    fn days_ahead() {
+        let now = 1_797_500_000_000;
+        assert!(ahead(now, now).contains(':'));
+        assert_eq!(ahead(now, now - 86_400_000), ahead(now, now));
+        assert_eq!(ahead(now, now + 86_400_000), "tomorrow");
+        assert_eq!(ahead(now, now + 3 * 86_400_000).len(), 3);
+        assert!(ahead(now, now + 30 * 86_400_000).contains(' '));
     }
 
     #[test]

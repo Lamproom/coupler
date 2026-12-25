@@ -49,6 +49,10 @@ away. Coupler replaces all of that with one daemon.
   connected device with the lowest battery that is not charging. It stays
   dim while everything is fine, turns amber at 25% and red at 10% (both
   yours to set), and frost while that device charges.
+- **Time left from your own history.** Coupler fits each device's drain
+  from weeks of its readings, so the drawer says "19 days left, charge by
+  3 Jan" and the lamp turns amber when a battery won't last the day (under
+  8 hours left), whatever its percent.
 - **The mouse costs nothing.** BlueZ and UPower announce every change on
   the system bus, so Coupler listens instead of polling. One mouse is one
   device, whichever of BlueZ or UPower saw it first.
@@ -110,8 +114,8 @@ they only ever gain fields.
 
 ```sh
 $ coupler devices --json
-[{"id":"bt:df:53:2c:74:9a:18","kind":"mouse","name":"MX Master 3S","connected":true,"battery_percent":85,"charging":false},
- {"id":"hid:1038:12e0","kind":"headset","name":"Arctis Nova Pro","connected":false,"battery_percent":null,"charging":null}]
+[{"id":"bt:df:53:2c:74:9a:18","kind":"mouse","name":"MX Master 3S","connected":true,"battery_percent":85,"charging":false,"hours_left":455.3},
+ {"id":"hid:1038:12e0","kind":"headset","name":"Arctis Nova Pro","connected":false,"battery_percent":null,"charging":null,"hours_left":null}]
 ```
 
 | Field | |
@@ -122,6 +126,7 @@ $ coupler devices --json
 | `connected` | Paired and connected; for the headset, switched on and linked to its base; for a light, answering. |
 | `battery_percent` | 0 to 100, or `null` when the device has no battery or is not connected. |
 | `charging` | `true` or `false`, or `null` when the device does not say. |
+| `hours_left` | Hours until empty at the device's own drain, fit from its history (one decimal), or `null`: not connected, charging, or not enough history yet (10% dropped over a day of discharge). Since 0.4. |
 
 `coupler devices --json` prints one array and exits. `coupler watch --json`
 prints one object per line: every device once, then the device again each

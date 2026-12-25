@@ -578,6 +578,18 @@ impl Board {
         if d.charging == Some(true) {
             sub.push("charging".into());
         }
+        if let Some(h) = d.hours_left {
+            sub.push(format!("{} left", coupler_core::forecast::words(h)));
+            // A date is worth reading within a fortnight.
+            if let Some(by) = d.charge_by(&s.thresholds, now)
+                && by < now + 14 * 86_400_000
+            {
+                sub.push(format!(
+                    "charge by {}",
+                    coupler_core::time::ahead(now, by)
+                ));
+            }
+        }
         text.append(&label(&sub.join(" \u{b7} "), &["sub"]));
         top.append(&text);
         if let Some(p) = d.battery_percent {

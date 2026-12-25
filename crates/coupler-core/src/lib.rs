@@ -6,6 +6,7 @@
 pub mod bar;
 pub mod config;
 pub mod elgato;
+pub mod forecast;
 pub mod headset;
 pub mod model;
 pub mod paths;

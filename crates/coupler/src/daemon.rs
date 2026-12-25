@@ -390,10 +390,44 @@ fn handle(d: Shared, stream: Stream) {
 /// How often the history is pruned while the daemon runs.
 const PRUNE_EVERY: Duration = Duration::from_secs(24 * 3600);
 
-fn store_thread(store: Store, rx: mpsc::Receiver<StoreOp>) {
+/// Writes the history, and refits a device's drain when its battery
+/// changed, handing the fit to the yard.
+fn store_thread(d: Shared, store: Store, rx: mpsc::Receiver<StoreOp>) {
+    let refit = |ids: &[String], now: u64| {
+        let fits: Vec<_> = ids
+            .iter()
+            .filter_map(|id| match store.drain(id, now) {
+                Ok(f) => Some((id.clone(), f)),
+                Err(e) => {
+                    eprintln!("coupler: history: {e:#}");
+                    None
+                }
+            })
+            .collect();
+        if !fits.is_empty() {
+            update(&d, |y| {
+                for (id, f) in fits {
+                    y.set_drain(&id, f);
+                }
+            });
+        }
+    };
+    if let Ok(ids) = store.device_ids() {
+        refit(&ids, now_ms());
+    }
     for op in rx {
         let r = match op {
-            StoreOp::Record(changes, now) => store.record(&changes, now),
+            StoreOp::Record(changes, now) => {
+                let r = store.record(&changes, now);
+                let ids: Vec<String> = changes
+                    .iter()
+                    .filter(|c| c.battery || c.connection)
+                    .filter(|c| c.device.battery_percent.is_some())
+                    .map(|c| c.device.id.clone())
+                    .collect();
+                refit(&ids, now);
+                r
+            }
             StoreOp::Prune(before) => store.prune(before).map(|_| ()),
         };
         if let Err(e) = r {
@@ -490,7 +524,10 @@ pub fn run() -> Result<i32> {
         lights: lights_tx,
         board,
     });
-    std::thread::spawn(move || store_thread(store, store_rx));
+    {
+        let d = d.clone();
+        std::thread::spawn(move || store_thread(d, store, store_rx));
+    }
     let listener = Listener::bind_locked(lock)?;
     eprintln!(
         "coupler: {} (history {})",

@@ -17,6 +17,7 @@
 //!   percent nobody can read is not shown as if it were current.
 
 use crate::config::{Config, LightConfig};
+use crate::forecast::Drain;
 use crate::headset::Reading;
 use crate::model::{Device, Kind, Level, LightState, Lights, PresetInfo, Snapshot, Via};
 use crate::sources::{BtDevice, Props, UpDevice};
@@ -57,6 +58,8 @@ pub struct Yard {
     /// UPower-only devices seen this run, kept when UPower drops them.
     ghosts: BTreeMap<String, Device>,
     since: HashMap<String, u64>,
+    /// Each device's drain, fit from the history.
+    drains: HashMap<String, Drain>,
 }
 
 impl Yard {
@@ -202,6 +205,16 @@ impl Yard {
             .collect()
     }
 
+    // ---- the forecast
+
+    /// A device's drain, fit from the history (`None`: not enough yet).
+    pub fn set_drain(&mut self, id: &str, drain: Option<Drain>) {
+        match drain {
+            Some(d) => self.drains.insert(id.to_string(), d),
+            None => self.drains.remove(id),
+        };
+    }
+
     // ---- the merge
 
     fn merged(&self) -> Vec<Device> {
@@ -313,10 +326,18 @@ impl Yard {
                 self.since.insert(d.id.clone(), now);
             }
             d.since = self.since.get(&d.id).copied().unwrap_or(now);
+            d.hours_left = match (self.drains.get(&d.id), d.battery_percent) {
+                (Some(drain), Some(p)) if d.connected && d.charging != Some(true) => {
+                    Some(drain.hours_left(p, 0))
+                }
+                _ => None,
+            };
             let battery = before.is_some_and(|o| {
                 o.battery_percent != d.battery_percent || o.charging != d.charging
             });
-            let other = before.is_some_and(|o| o.name != d.name || o.light != d.light);
+            let other = before.is_some_and(|o| {
+                o.name != d.name || o.light != d.light || o.hours_left != d.hours_left
+            });
             if connection || battery || other {
                 changes.push(Change {
                     device: d.clone(),
@@ -385,7 +406,7 @@ impl Yard {
             .max()
             .unwrap_or(Level::Quiet);
         Snapshot {
-            lamp: lamp_device(&devices).map(|d| d.id.clone()),
+            lamp: lamp_device(&devices, &t).map(|d| d.id.clone()),
             devices,
             lights: self.lights(),
             level,
@@ -416,13 +437,21 @@ fn light_name(l: &LightConfig) -> String {
     format!("{name} light")
 }
 
-/// The device the lamp shows: the connected battery that is lowest, those
-/// not charging first.
-pub fn lamp_device(devices: &[Device]) -> Option<&Device> {
+/// The device the lamp shows: the connected battery that runs out first,
+/// those not charging first, then the most urgent level, then the fewest
+/// hours left where the history knows, then the lowest percent.
+pub fn lamp_device<'a>(devices: &'a [Device], t: &crate::model::Thresholds) -> Option<&'a Device> {
     devices
         .iter()
         .filter(|d| d.connected && d.battery_percent.is_some())
-        .min_by_key(|d| (d.charging == Some(true), d.battery_percent))
+        .min_by_key(|d| {
+            (
+                d.charging == Some(true),
+                std::cmp::Reverse(d.level(t)),
+                d.hours_left.map_or(u64::MAX, |h| (h * 60.0) as u64),
+                d.battery_percent,
+            )
+        })
 }
 
 #[cfg(test)]
@@ -632,6 +661,48 @@ mod tests {
         assert_eq!(s.lamp.as_deref(), Some("bt:df:53:2c:74:9a:18"));
         assert_eq!(s.level, Level::Amber);
         assert_eq!(s.low(), 1);
+    }
+
+    #[test]
+    fn time_left_from_the_drain() {
+        let mut y = yard();
+        y.bluez_reset(vec![mouse_bt(true)], Some(true));
+        y.upower_reset(vec![mouse_up(60, 2)]);
+        y.base_station(Some("Arctis Nova Pro"));
+        y.headset(Reading {
+            linked: true,
+            battery: Some(75),
+            charging: false,
+        });
+        y.refresh(1);
+        let mouse = "bt:df:53:2c:74:9a:18";
+        assert_eq!(y.snapshot().lamp.as_deref(), Some(mouse));
+        // The headset drains 12.5% an hour: 6 hours left, under a day's 8,
+        // so it is amber and the lamp shows it though its percent is higher.
+        let drain = |per_hour| crate::forecast::Drain {
+            per_hour,
+            hours: 100.0,
+        };
+        y.set_drain(&crate::headset::device_id(), Some(drain(12.5)));
+        y.set_drain(mouse, Some(drain(0.1)));
+        let ch = y.refresh(2);
+        assert_eq!(ch.len(), 2, "hours left is a change: {ch:?}");
+        let s = y.snapshot();
+        let h = s.device(&crate::headset::device_id()).unwrap();
+        assert_eq!(h.hours_left, Some(6.0));
+        assert_eq!(s.lamp.as_deref(), Some(h.id.as_str()));
+        assert_eq!(s.level, Level::Amber);
+        assert_eq!(s.device(mouse).unwrap().hours_left, Some(600.0));
+        // Charging: no time left to show.
+        y.headset(Reading {
+            linked: true,
+            battery: Some(75),
+            charging: true,
+        });
+        y.refresh(3);
+        let s = y.snapshot();
+        assert_eq!(s.device(&crate::headset::device_id()).unwrap().hours_left, None);
+        assert_eq!(s.lamp.as_deref(), Some(mouse));
     }
 
     #[test]

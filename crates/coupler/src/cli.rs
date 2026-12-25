@@ -129,10 +129,11 @@ fn snapshot() -> Result<Snapshot> {
 }
 
 fn battery(d: &Device) -> String {
-    match (d.battery_percent, d.charging) {
-        (Some(p), Some(true)) => format!("{p}% charging"),
-        (Some(p), _) => format!("{p}%"),
-        (None, _) => String::new(),
+    match (d.battery_percent, d.charging, d.hours_left) {
+        (Some(p), Some(true), _) => format!("{p}% charging"),
+        (Some(p), _, Some(h)) => format!("{p}%, {} left", coupler_core::forecast::words(h)),
+        (Some(p), _, None) => format!("{p}%"),
+        (None, _, _) => String::new(),
     }
 }
 
@@ -153,7 +154,7 @@ fn device_line(d: &Device) -> String {
         "not connected".to_string()
     };
     format!(
-        "{:<24} {:<10} {:<16} {}",
+        "{:<24} {:<10} {:<24} {}",
         d.name,
         d.kind.as_str(),
         state,

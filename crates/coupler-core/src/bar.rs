@@ -100,7 +100,12 @@ fn tooltip(s: &Snapshot) -> String {
         if d.charging == Some(true) {
             l += ", charging";
         }
-        if d.level(&s.thresholds) >= Level::Amber {
+        if let Some(h) = d.hours_left {
+            l += &format!(", {} left", crate::forecast::words(h));
+        }
+        if d.short(&s.thresholds) && d.battery_percent.is_some_and(|p| p > s.thresholds.amber) {
+            l += ", won't last the day";
+        } else if d.level(&s.thresholds) >= Level::Amber {
             l += ", charge it soon";
         }
         lines.push(l);
@@ -260,6 +265,25 @@ mod tests {
         );
         let l = line(&s, Lamp::Devices, &cfg);
         assert_eq!(l.class, vec!["frost", "charging"]);
+    }
+
+    #[test]
+    fn time_left_in_the_tooltip() {
+        let cfg = crate::config::BarConfig::default();
+        let mut h = dev("h", Kind::Headset, Some(75), Some(false));
+        h.hours_left = Some(6.0);
+        let mut m = dev("m", Kind::Mouse, Some(80), Some(false));
+        m.hours_left = Some(24.0 * 19.0);
+        let s = snap(vec![h, m], Some("h"), Level::Amber);
+        let l = line(&s, Lamp::Devices, &cfg);
+        assert_eq!(l.class, vec!["amber"]);
+        assert!(
+            l.tooltip
+                .contains("h &amp; co  75%, 6 hours left, won't last the day"),
+            "{}",
+            l.tooltip
+        );
+        assert!(l.tooltip.ends_with("m &amp; co  80%, 19 days left"));
     }
 
     #[test]

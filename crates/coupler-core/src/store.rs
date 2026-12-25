@@ -187,6 +187,19 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every device the history has seen.
+    pub fn device_ids(&self) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare_cached("SELECT id FROM devices ORDER BY id")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A device's drain, fit from its readings over the last weeks.
+    pub fn drain(&self, device: &str, now: u64) -> Result<Option<crate::forecast::Drain>> {
+        let since = now.saturating_sub(crate::forecast::WINDOW_MS);
+        Ok(crate::forecast::fit(&self.readings(device, since)?))
+    }
+
     /// Connects and disconnects, newest first.
     pub fn events(&self, since: u64, limit: usize) -> Result<Vec<Event>> {
         let mut st = self.conn.prepare_cached(

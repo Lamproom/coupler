@@ -120,6 +120,11 @@ pub struct Device {
     /// When its connection last changed, in Unix milliseconds.
     #[serde(default)]
     pub since: u64,
+    /// Hours until the battery is empty at this device's own drain
+    /// (`coupler_core::forecast`): connected, not charging and with enough
+    /// history only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours_left: Option<f64>,
 }
 
 impl Device {
@@ -136,11 +141,30 @@ impl Device {
         }
         if p <= t.red {
             Level::Red
-        } else if p <= t.amber {
+        } else if p <= t.amber || self.short(t) {
             Level::Amber
         } else {
             Level::Quiet
         }
+    }
+
+    /// It will not last the day: fewer than `amber_hours` left.
+    pub fn short(&self, t: &Thresholds) -> bool {
+        t.amber_hours > 0
+            && self.connected
+            && self.charging != Some(true)
+            && self.hours_left.is_some_and(|h| h < t.amber_hours as f64)
+    }
+
+    /// When it reaches the red level, in Unix milliseconds: the date to
+    /// charge it by.
+    pub fn charge_by(&self, t: &Thresholds, now: u64) -> Option<u64> {
+        let (h, p) = (self.hours_left?, self.battery_percent?);
+        if p == 0 {
+            return Some(now);
+        }
+        let to_red = h * p.saturating_sub(t.red) as f64 / p as f64;
+        Some(now + (to_red * 3_600_000.0) as u64)
     }
 
     /// The fields the public JSON carries (`coupler devices --json` and
@@ -153,6 +177,7 @@ impl Device {
             connected: self.connected,
             battery_percent: self.battery_percent,
             charging: self.charging,
+            hours_left: self.hours_left.map(|h| (h * 10.0).round() / 10.0),
         }
     }
 }
@@ -167,18 +192,27 @@ pub struct Public {
     pub connected: bool,
     pub battery_percent: Option<u8>,
     pub charging: Option<bool>,
+    /// Hours until empty at its own drain, or `null` (added in 0.4).
+    pub hours_left: Option<f64>,
 }
 
-/// Battery percentages at or under which the lamp turns amber and red.
+/// Battery percentages at or under which the lamp turns amber and red, and
+/// the hours left under which it turns amber anyway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thresholds {
     pub amber: u8,
     pub red: u8,
+    #[serde(default)]
+    pub amber_hours: u16,
 }
 
 impl Default for Thresholds {
     fn default() -> Self {
-        Thresholds { amber: 25, red: 10 }
+        Thresholds {
+            amber: 25,
+            red: 10,
+            amber_hours: 8,
+        }
     }
 }
 
@@ -292,6 +326,29 @@ mod tests {
         assert_eq!(off.level(&t), Level::Quiet);
     }
 
+    #[test]
+    fn short_on_time_turns_amber() {
+        let t = Thresholds::default();
+        let mut m = mouse(60, Some(false));
+        m.hours_left = Some(30.0);
+        assert_eq!(m.level(&t), Level::Quiet);
+        m.hours_left = Some(5.0);
+        assert_eq!(m.level(&t), Level::Amber);
+        m.charging = Some(true);
+        assert_eq!(m.level(&t), Level::Frost);
+        let off = Thresholds {
+            amber_hours: 0,
+            ..t
+        };
+        m.charging = Some(false);
+        assert_eq!(m.level(&off), Level::Quiet);
+        // 60% with 50 hours left reaches 10% after 50 * 50 / 60 hours.
+        m.hours_left = Some(50.0);
+        let by = m.charge_by(&t, 0).unwrap();
+        assert_eq!(by / 3_600_000, 41);
+        assert_eq!(m.public().hours_left, Some(50.0));
+    }
+
     /// The public JSON is a contract: exactly these fields, these names.
     #[test]
     fn public_shape() {
@@ -305,7 +362,8 @@ mod tests {
                 "name": "Mouse",
                 "connected": true,
                 "battery_percent": 85,
-                "charging": null
+                "charging": null,
+                "hours_left": null
             })
         );
         for k in Kind::ALL {

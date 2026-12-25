@@ -27,8 +27,8 @@ def dev(id, kind, name, connected, pct=None, charging=None, via="bluetooth", **e
 light = lambda on, b: {"on": on, "brightness": b, "mireds": 312}
 snap = {
     "devices": [
-        dev("bt:df:53:2c:74:9a:18", "mouse", "MX Master 3S", True, 85, False, address="DF:53:2C:74:9A:18"),
-        dev("hid:1038:12e0", "headset", "Arctis Nova Pro", True, 25, False, via="base-station"),
+        dev("bt:df:53:2c:74:9a:18", "mouse", "MX Master 3S", True, 85, False, address="DF:53:2C:74:9A:18", hours_left=455.3),
+        dev("hid:1038:12e0", "headset", "Arctis Nova Pro", True, 45, False, via="base-station", hours_left=5.6),
         dev("bt:7c:96:d2:1d:71:d0", "other", "Razer Leviathan", False, address="7C:96:D2:1D:71:D0"),
         dev("light:left", "lights", "Left light", True, via="network", light=light(True, 36), role="key"),
         dev("light:right", "lights", "Right light", True, via="network", light=light(True, 11), role="fill"),
@@ -43,7 +43,7 @@ snap = {
     },
     "level": "amber",
     "lamp": "hid:1038:12e0",
-    "thresholds": {"amber": 25, "red": 10},
+    "thresholds": {"amber": 25, "red": 10, "amber_hours": 8},
     "bluetooth": True,
     "log": [
         {"id": "hid:1038:12e0", "name": "Arctis Nova Pro", "at": now - hour, "what": "connected"},

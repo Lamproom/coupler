@@ -40,11 +40,18 @@ pub struct BatteryConfig {
     pub amber: u8,
     /// At or under this percent it turns red.
     pub red: u8,
+    /// Under this many hours left (at the device's own drain) the lamp
+    /// turns amber whatever the percent: it will not last the day. 0 is off.
+    pub amber_hours: u16,
 }
 
 impl Default for BatteryConfig {
     fn default() -> Self {
-        BatteryConfig { amber: 25, red: 10 }
+        BatteryConfig {
+            amber: 25,
+            red: 10,
+            amber_hours: 8,
+        }
     }
 }
 
@@ -320,6 +327,7 @@ impl Config {
         crate::model::Thresholds {
             amber: self.battery.amber,
             red: self.battery.red,
+            amber_hours: self.battery.amber_hours,
         }
     }
 }

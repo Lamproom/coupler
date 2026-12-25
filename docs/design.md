@@ -137,8 +137,8 @@ snapshot at once and after every change, plus `show`, `toggle`, `hide` and
 `quit` events.
 
 The public JSON (`coupler devices --json`, `coupler watch --json`) has
-exactly `id`, `kind`, `name`, `connected`, `battery_percent` and
-`charging`; `Device::public` and the `public_shape` test hold it to that.
+exactly `id`, `kind`, `name`, `connected`, `battery_percent`, `charging`
+and `hours_left` (added in 0.4); `Device::public` and the `public_shape` test hold it to that.
 Fields may be added, never renamed or removed.
 
 ## The lamp
@@ -151,7 +151,7 @@ Bluetooth glyph (crossed out while the adapter is off). Its level:
 | --- | --- |
 | `quiet` | every battery above `[battery] amber` |
 | `frost` | the lamp's device is charging |
-| `amber` | a connected device at or under `amber` (25) |
+| `amber` | a connected device at or under `amber` (25), or with fewer than `amber_hours` (8) left at its own drain |
 | `red` | a connected device at or under `red` (10) |
 
 Any device at amber or red colors the lamp, even when the lamp shows
@@ -178,6 +178,26 @@ SQLite in WAL mode at `~/.local/state/coupler/history.db`, migrated by
 Lights are not recorded. Rows older than `[history] keep_days` (400) are
 pruned at start and once a day. The store has its own thread; the daemon
 never waits on the disk.
+
+## Time left
+
+`forecast.rs` fits each device's drain from its readings over the last 8
+weeks. A battery reports in steps (the MX Master 3S in 5%, the headset in
+eighths), so only the moment a lower step first shows is exact. For each
+discharge (readings up to a charge, or a rise with no charge seen) the fit
+takes the time between its first and last step down and the percent
+dropped between them; the drain is the sum of drops over the sum of
+times, so long discharges weigh most and a discharge with one step adds
+nothing. It needs 10% dropped over 24 hours of discharge before it says
+anything.
+
+The store thread refits a device whenever its battery or connection
+changes, and every device at start, and hands the fit to the yard
+(`set_drain`). The yard gives each connected, discharging device
+`hours_left` (its percent over the drain). The drawer shows it with the
+date it reaches `red` (`charge by Tue`, within a fortnight), the tooltip
+with each device, and the lamp turns amber under `[battery] amber_hours`
+and shows the device that runs out first.
 
 ## Config
 
