@@ -5,6 +5,7 @@ mod calls;
 mod cli;
 mod daemon;
 mod dbus;
+mod follow;
 mod hid;
 mod lights;
 mod notify;

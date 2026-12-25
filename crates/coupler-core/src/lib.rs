@@ -9,6 +9,7 @@ pub mod calls;
 pub mod config;
 pub mod config_edit;
 pub mod elgato;
+pub mod follow;
 pub mod forecast;
 pub mod headset;
 pub mod model;

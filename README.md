@@ -72,6 +72,10 @@ away. Coupler replaces all of that with one daemon.
   light from the Elgato app and the Lights tab notices: save its levels
   into the preset, or put the preset back. Or tune the key to fill ratio
   with the sliders in the Lights tab and save the result as a preset.
+- **Lights that follow you.** A preset can come on while
+  [Logbook](https://github.com/Lamproom/logbook) is on air, and the lights
+  go off while [Layover](https://github.com/Lamproom/layover)'s saver or
+  dark runs, then back as they were.
 - **History from day one.** Every battery reading and every connect and
   disconnect goes into SQLite and stays for 400 days, so time left and wear
   (0.2 and 0.3) have something to fit.

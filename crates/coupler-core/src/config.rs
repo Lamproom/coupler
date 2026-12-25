@@ -119,6 +119,10 @@ pub struct LightsConfig {
     /// Colour temperatures (mireds) that looked wrong on camera: the Lights
     /// tab's sliders warn within 8 of one.
     pub bad_mireds: Vec<u16>,
+    /// Triggers that turn the lights off while they hold (Layover away).
+    pub off_when: Vec<String>,
+    /// Put the lights back as they were when every `off_when` ends.
+    pub restore: bool,
 }
 
 impl Default for LightsConfig {
@@ -127,6 +131,8 @@ impl Default for LightsConfig {
             default: None,
             poll_seconds: 60,
             bad_mireds: vec![],
+            off_when: vec![],
+            restore: true,
         }
     }
 }
@@ -183,6 +189,9 @@ pub struct Preset {
     /// Colour temperature in mireds, 143 (7000K) to 344 (2900K).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mireds: Option<u16>,
+    /// Triggers that put this preset on while they hold (Logbook on air).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub when: Vec<String>,
 }
 
 impl Preset {
@@ -308,6 +317,19 @@ impl Config {
                 ));
             }
         }
+        let triggers = self
+            .preset
+            .iter()
+            .flat_map(|p| &p.when)
+            .chain(&self.lights.off_when);
+        for t in triggers {
+            if !crate::follow::TRIGGERS.contains(&t.as_str()) {
+                return Err(format!(
+                    "{t} is not a trigger (there is {})",
+                    crate::follow::TRIGGERS.join(", ")
+                ));
+            }
+        }
         let mut names = std::collections::HashSet::new();
         for p in &self.preset {
             if !names.insert(p.name.as_str()) {
@@ -430,6 +452,7 @@ mod tests {
         assert!(Config::parse("[[preset]]\nname = \"off\"").is_err());
         assert!(Config::parse("[lights]\ndefault = \"nope\"").is_err());
         assert!(Config::parse("[battery]\namber = 10\nred = 20").is_err());
+        assert!(Config::parse("[lights]\noff_when = [\"layover.gone\"]").unwrap_err().contains("not a trigger"));
     }
 
     #[test]

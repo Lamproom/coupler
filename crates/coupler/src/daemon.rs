@@ -49,6 +49,12 @@ impl Daemon {
     pub fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Asks the lights thread to carry out `action`, without waiting.
+    pub fn lights_cmd(&self, action: coupler_core::protocol::LightAction) {
+        let (tx, _rx) = mpsc::channel();
+        let _ = self.lights.send(crate::lights::Cmd::Apply(action, tx));
+    }
 }
 
 enum StoreOp {
@@ -634,6 +640,10 @@ pub fn run() -> Result<i32> {
     {
         let d = d.clone();
         std::thread::spawn(move || watch_config(d));
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || crate::follow::run(d));
     }
     if std::env::var_os("COUPLER_NO_CALENDAR").is_none_or(|v| v.is_empty() || v == "0") {
         let d = d.clone();

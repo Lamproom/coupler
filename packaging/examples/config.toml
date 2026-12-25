@@ -36,6 +36,13 @@ poll_seconds = 60
 # Temperatures (mireds) that looked wrong on camera: the Lights tab's
 # sliders warn near them.
 bad_mireds = [344]
+# Turn the lights off while Layover's saver runs or the screens are dark,
+# and put them back as they were after (restore). Triggers: layover.away,
+# layover.saver, layover.dark, logbook.on-air (recording or a call),
+# logbook.recording, logbook.meeting, logbook.screen, logbook.mic,
+# logbook.dictating.
+off_when = ["layover.away"]
+restore = true
 
 # Each Elgato Key Light, at a fixed address (a DHCP reservation), so no mDNS
 # is involved. The role says which level of a preset it takes.
@@ -56,6 +63,8 @@ name = "camera"
 key = 36
 fill = 11
 mireds = 312     # 3200K; 344 turned skin orange
+# On while Logbook records or another app has the mic; back after.
+when = ["logbook.on-air"]
 
 [[preset]]
 name = "evening"

@@ -123,6 +123,27 @@ and **Put back**, which applies the preset again. Writing the config
 symlinked config has the file it points at rewritten, and a result that
 would not load is refused.
 
+### Following Logbook and Layover
+
+A preset's `when` names triggers that put it on while they hold, and
+`[lights] off_when` triggers that turn the lights off (`follow.rs`).
+Coupler reads `logbook bar`'s subscription
+(`$XDG_RUNTIME_DIR/logbook/logbook.sock`) and Layover's `watch`
+(`$XDG_RUNTIME_DIR/layover/daemon.sock`), only while the config names a
+trigger of theirs, reconnecting every 5 seconds while one is gone (a
+source that goes away holds nothing). From Logbook's classes:
+`logbook.recording`, `logbook.meeting`, `logbook.screen`,
+`logbook.dictating`, `logbook.mic` (another app has the mic, a call) and
+`logbook.on-air` (recording or a call). From Layover's state:
+`layover.saver`, `layover.dark` and `layover.away` (either). An unknown
+trigger is a config error.
+
+`off_when` wins over a preset's `when`. Coupler remembers the lights as
+they were when the first trigger came (on and which preset, or off) and
+puts them back when the last one ends; after `off_when` only with
+`[lights] restore = true` (the default). Off already when away came means
+nothing to put back.
+
 Below the presets, **Tune** has a slider per role the lights have (and
 `level` for a light without one) and one for the temperature. Dragging
 shows the levels, the key to fill ratio (`3.3:1`) and the Kelvin, and a
