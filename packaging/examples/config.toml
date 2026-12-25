@@ -33,6 +33,9 @@ poll_seconds = 2
 default = "camera"
 # Ask the lights this often, to catch changes from the Elgato app.
 poll_seconds = 60
+# Temperatures (mireds) that looked wrong on camera: the Lights tab's
+# sliders warn near them.
+bad_mireds = [344]
 
 # Each Elgato Key Light, at a fixed address (a DHCP reservation), so no mDNS
 # is involved. The role says which level of a preset it takes.

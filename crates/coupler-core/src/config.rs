@@ -116,6 +116,9 @@ pub struct LightsConfig {
     /// Seconds between asks, to catch changes made from the Elgato app.
     /// Coupler asks again right after any change it makes.
     pub poll_seconds: u32,
+    /// Colour temperatures (mireds) that looked wrong on camera: the Lights
+    /// tab's sliders warn within 8 of one.
+    pub bad_mireds: Vec<u16>,
 }
 
 impl Default for LightsConfig {
@@ -123,8 +126,22 @@ impl Default for LightsConfig {
         LightsConfig {
             default: None,
             poll_seconds: 60,
+            bad_mireds: vec![],
         }
     }
+}
+
+/// The key to fill ratio, `3.3:1`, or `None` without a fill.
+pub fn ratio(key: u8, fill: u8) -> Option<String> {
+    (fill > 0).then(|| format!("{:.1}:1", key as f64 / fill as f64))
+}
+
+/// The bad temperature `mireds` is near, if any.
+pub fn near_bad(cfg: &LightsConfig, mireds: u16) -> Option<u16> {
+    cfg.bad_mireds
+        .iter()
+        .copied()
+        .find(|b| b.abs_diff(mireds) <= 8)
 }
 
 /// An Elgato Key Light (or anything that speaks its local HTTP API).
@@ -149,7 +166,7 @@ fn default_port() -> u16 {
 pub const ROLES: [&str; 3] = ["key", "fill", "back"];
 
 /// A lighting setup: a brightness per role and one colour temperature.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Preset {
     pub name: String,
@@ -369,6 +386,15 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ratio_and_bad_temperatures() {
+        assert_eq!(ratio(36, 11).as_deref(), Some("3.3:1"));
+        assert_eq!(ratio(36, 0), None);
+        let c = Config::parse("[lights]\nbad_mireds = [344]").unwrap();
+        assert_eq!(near_bad(&c.lights, 340), Some(344));
+        assert_eq!(near_bad(&c.lights, 312), None);
+    }
 
     #[test]
     fn empty_is_the_defaults() {

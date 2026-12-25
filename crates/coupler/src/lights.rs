@@ -98,6 +98,10 @@ pub fn plan(
         LightAction::Toggle if any_on => Ok(off()),
         LightAction::Toggle => preset(None),
         LightAction::Preset(n) => preset(Some(n)),
+        LightAction::Custom(p) => Ok((
+            cfg.light.iter().map(|l| elgato::preset_set(l, p)).collect(),
+            "tuned".into(),
+        )),
     }
 }
 
@@ -120,8 +124,10 @@ fn apply(d: &Shared, cfg: &Config, action: &LightAction) -> Result<String, Strin
         .preset(&what)
         .filter(|_| pairs.iter().any(|(_, s)| s.on))
         .map(|p| p.name.clone());
+    let custom = matches!(action, LightAction::Custom(_));
     update(d, |y| {
-        if applied.is_some() {
+        // Tuning by hand is not drift from a preset.
+        if applied.is_some() || custom {
             y.set_applied(applied);
         }
         for (l, r) in lights.iter().zip(&results) {
@@ -204,6 +210,21 @@ mod tests {
         let (sets, what) = plan(&c, &LightAction::Toggle, &one_on).unwrap();
         assert_eq!(what, "off");
         assert!(sets.iter().all(|s| !s.on && s.brightness.is_none()));
+    }
+
+    #[test]
+    fn custom_levels_by_role() {
+        let c = cfg();
+        let p = coupler_core::config::Preset {
+            key: Some(40),
+            fill: Some(12),
+            mireds: Some(300),
+            ..Default::default()
+        };
+        let (sets, what) = plan(&c, &LightAction::Custom(p), &[]).unwrap();
+        assert_eq!(what, "tuned");
+        assert_eq!((sets[0].brightness, sets[1].brightness), (Some(40), Some(12)));
+        assert!(sets.iter().all(|s| s.on && s.mireds == Some(300)));
     }
 
     #[test]

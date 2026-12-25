@@ -70,7 +70,8 @@ away. Coupler replaces all of that with one daemon.
   the lights' addresses, and `coupler light camera` sets them. A right-click
   on the lamp turns the lights on to your default preset or off. Change a
   light from the Elgato app and the Lights tab notices: save its levels
-  into the preset, or put the preset back.
+  into the preset, or put the preset back. Or tune the key to fill ratio
+  with the sliders in the Lights tab and save the result as a preset.
 - **History from day one.** Every battery reading and every connect and
   disconnect goes into SQLite and stays for 400 days, so time left and wear
   (0.2 and 0.3) have something to fit.

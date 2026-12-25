@@ -12,7 +12,7 @@ use bar_anchor::drawer::{Close, Drawer, Opening, Options, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
 use bar_anchor::link::Link;
 use bar_anchor::widgets::{self, Footer, Header, Notice, Status, Tabs, Tone, label};
-use coupler_core::config::{Config, kelvin};
+use coupler_core::config::{Config, Preset, kelvin};
 use coupler_core::model::{Device, Kind, Level, Snapshot, Via};
 use coupler_core::protocol::{Event, LightAction, Request};
 use coupler_core::store::Event as LogEvent;
@@ -156,6 +156,12 @@ pub struct Board {
     log: RefCell<Vec<LogEvent>>,
     /// Drawing a screenshot: nothing is read from disk.
     shooting: Cell<bool>,
+    /// The Lights tab's sliders: the levels being tuned, once touched.
+    tune: RefCell<Option<Preset>>,
+    /// Bumped on every slider move; a send waits until it stops.
+    tune_gen: Cell<u64>,
+    /// Until then the Lights tab is not rebuilt, so a drag is not cut off.
+    tuning_until: Cell<Option<std::time::Instant>>,
 }
 
 impl Board {
@@ -232,6 +238,9 @@ impl Board {
             rendered: RefCell::new(String::new()),
             log: RefCell::new(vec![]),
             shooting: Cell::new(!layer),
+            tune: RefCell::new(None),
+            tune_gen: Cell::new(0),
+            tuning_until: Cell::new(None),
         });
         b.connect();
         b
@@ -438,6 +447,22 @@ impl Board {
             self.lights_busy.get(),
             self.log.borrow().len()
         );
+        // Mid-drag on a slider: rebuild once it settles.
+        if let Some(until) = self.tuning_until.get()
+            && self.view.get() == View::Lights
+        {
+            let now = std::time::Instant::now();
+            if until > now {
+                let w = Rc::downgrade(self);
+                glib::timeout_add_local_once(until - now, move || {
+                    if let Some(b) = w.upgrade() {
+                        b.render();
+                    }
+                });
+                return;
+            }
+            self.tuning_until.set(None);
+        }
         if *self.rendered.borrow() != sig {
             *self.rendered.borrow_mut() = sig;
             match self.view.get() {
@@ -664,6 +689,8 @@ impl Board {
         if self.lights_busy.replace(true) {
             return;
         }
+        // A preset or the switch: the sliders follow the lights again.
+        *self.tune.borrow_mut() = None;
         self.send(Request::Light { action }, None);
         self.rendered.borrow_mut().clear();
         self.render();
@@ -729,6 +756,179 @@ impl Board {
         row.append(&back);
         tile.append(&row);
         self.push_tile(format!("preset:{preset}"), &tile);
+    }
+
+    /// The levels the sliders start from: the lit lights, else the preset
+    /// they were last set to (or the default).
+    fn tune_start(&self, s: &Snapshot) -> Preset {
+        if let Some(t) = self.tune.borrow().clone() {
+            return t;
+        }
+        let cfg = self.cfg.borrow();
+        let base = s
+            .lights
+            .applied
+            .as_deref()
+            .or(s.lights.default_preset.as_deref())
+            .and_then(|n| cfg.preset(n))
+            .cloned()
+            .unwrap_or_default();
+        let mut p = Preset {
+            name: base.name.clone(),
+            mireds: base.mireds.or(Some(312)),
+            ..Default::default()
+        };
+        for l in &cfg.light {
+            let st = s
+                .device(&format!("light:{}", l.name))
+                .and_then(|d| d.light)
+                .filter(|st| st.on);
+            let level = st
+                .map(|st| st.brightness)
+                .or_else(|| base.level(l.role.as_deref()))
+                .unwrap_or(20);
+            *slot(&mut p, l.role.as_deref()) = Some(level.clamp(1, 100));
+            if let Some(st) = st {
+                p.mireds = Some(st.mireds.clamp(143, 344));
+            }
+        }
+        p
+    }
+
+    /// Sliders for each role's level and the temperature, the key to fill
+    /// ratio as you drag, and Save as preset.
+    fn build_tune(self: &Rc<Self>, s: &Snapshot) {
+        let cfg = self.cfg.borrow().clone();
+        let start = self.tune_start(s);
+        self.section("TUNE");
+        let tile = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        tile.add_css_class("tile");
+        tile.add_css_class("tune");
+        let summary = label("", &["sub", "tune-summary"]);
+        let warn = label("", &["note-line", "caution"]);
+        warn.set_wrap(true);
+        let show = {
+            let (summary, warn, cfg) = (summary.clone(), warn.clone(), cfg.clone());
+            move |p: &Preset| {
+                let mut parts = vec![];
+                for (role, v) in [("key", p.key), ("fill", p.fill), ("back", p.back), ("level", p.brightness)] {
+                    if let Some(v) = v {
+                        parts.push(format!("{role} {v}"));
+                    }
+                }
+                if let (Some(k), Some(f)) = (p.key, p.fill)
+                    && let Some(r) = coupler_core::config::ratio(k, f)
+                {
+                    parts.push(format!("{r} key to fill"));
+                }
+                let m = p.mireds.unwrap_or(312);
+                parts.push(format!("{}K", kelvin(m)));
+                summary.set_text(&parts.join(" \u{b7} "));
+                match coupler_core::config::near_bad(&cfg.lights, m) {
+                    Some(b) => {
+                        warn.set_text(&format!(
+                            "Near {}K ({b} mireds), marked as bad in config.toml",
+                            kelvin(b)
+                        ));
+                        warn.set_visible(true);
+                    }
+                    None => warn.set_visible(false),
+                }
+            }
+        };
+        show(&start);
+        let mut roles: Vec<Option<String>> = vec![];
+        for l in &cfg.light {
+            if !roles.contains(&l.role) {
+                roles.push(l.role.clone());
+            }
+        }
+        let mut sliders: Vec<(String, gtk::Scale, u16, u16)> = vec![];
+        for role in &roles {
+            let mut probe = start.clone();
+            let v = slot(&mut probe, role.as_deref()).unwrap_or(20);
+            let name = role.clone().unwrap_or_else(|| "level".into());
+            sliders.push((name, gtk::Scale::with_range(gtk::Orientation::Horizontal, 1.0, 100.0, 1.0), v as u16, 0));
+        }
+        sliders.push((
+            "temp".into(),
+            gtk::Scale::with_range(gtk::Orientation::Horizontal, 143.0, 344.0, 1.0),
+            start.mireds.unwrap_or(312),
+            1,
+        ));
+        let show = Rc::new(show);
+        for (name, scale, v, _) in &sliders {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let l = label(name, &["sub", "tune-label"]);
+            l.set_width_chars(5);
+            l.set_xalign(0.0);
+            row.append(&l);
+            scale.set_value(*v as f64);
+            scale.set_hexpand(true);
+            scale.set_draw_value(false);
+            scale.add_css_class("tune-scale");
+            describe(scale, &format!("{name} (drag; the lights follow)"));
+            let (w, role, show) = (Rc::downgrade(self), name.clone(), show.clone());
+            scale.connect_value_changed(move |sc| {
+                let Some(b) = w.upgrade() else {
+                    return;
+                };
+                let v = sc.value().round();
+                let mut t = b.tune.borrow().clone().unwrap_or_else(|| {
+                    b.snap.borrow().as_ref().map(|s| b.tune_start(s)).unwrap_or_default()
+                });
+                match role.as_str() {
+                    "temp" => t.mireds = Some(v as u16),
+                    "level" => t.brightness = Some(v as u8),
+                    r => *slot(&mut t, Some(r)) = Some(v as u8),
+                }
+                show(&t);
+                *b.tune.borrow_mut() = Some(t);
+                b.tuning_until
+                    .set(Some(std::time::Instant::now() + std::time::Duration::from_secs(3)));
+                let gen = b.tune_gen.get() + 1;
+                b.tune_gen.set(gen);
+                let w = Rc::downgrade(&b);
+                glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+                    if let Some(b) = w.upgrade()
+                        && b.tune_gen.get() == gen
+                        && let Some(t) = b.tune.borrow().clone()
+                    {
+                        b.send(Request::Light { action: LightAction::Custom(Preset { name: String::new(), ..t }) }, Some("tune".into()));
+                    }
+                });
+            });
+            row.append(scale);
+            tile.append(&row);
+        }
+        tile.append(&summary);
+        tile.append(&warn);
+        let save = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let entry = gtk::Entry::new();
+        entry.set_hexpand(true);
+        entry.set_placeholder_text(Some("preset name"));
+        entry.set_text(if start.name.is_empty() { "custom" } else { &start.name });
+        save.append(&entry);
+        let b = gtk::Button::with_label("Save as preset");
+        b.add_css_class("flat-chip");
+        describe(&b, "Write these levels into config.toml as a preset");
+        let w = Rc::downgrade(self);
+        b.connect_clicked(move |_| {
+            if let Some(board) = w.upgrade() {
+                let name = entry.text().trim().to_string();
+                if name.is_empty() {
+                    board.notice.flash("Name the preset first", Tone::Error, Tone::Error.lasts());
+                    return;
+                }
+                let t = board.tune.borrow().clone().unwrap_or_else(|| {
+                    board.snap.borrow().as_ref().map(|s| board.tune_start(s)).unwrap_or_default()
+                });
+                board.save_preset(Preset { name, ..t });
+            }
+        });
+        save.append(&b);
+        tile.append(&save);
+        self.list.append(&tile);
     }
 
     fn save_preset(self: &Rc<Self>, preset: coupler_core::config::Preset) {
@@ -850,6 +1050,8 @@ impl Board {
                 self.push_tile(format!("preset:{}", p.name), &row);
             }
         }
+
+        self.build_tune(s);
 
         self.section("LIGHTS");
         for d in s.devices.iter().filter(|d| d.kind == Kind::Lights) {
@@ -1054,5 +1256,16 @@ impl Board {
             app.quit();
             glib::ControlFlow::Break
         });
+    }
+}
+
+/// The level a preset gives `role`: key, fill, back, or brightness for a
+/// light without one.
+fn slot(p: &mut Preset, role: Option<&str>) -> &mut Option<u8> {
+    match role {
+        Some("key") => &mut p.key,
+        Some("fill") => &mut p.fill,
+        Some("back") => &mut p.back,
+        _ => &mut p.brightness,
     }
 }

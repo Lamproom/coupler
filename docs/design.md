@@ -123,6 +123,15 @@ and **Put back**, which applies the preset again. Writing the config
 symlinked config has the file it points at rewritten, and a result that
 would not load is refused.
 
+Below the presets, **Tune** has a slider per role the lights have (and
+`level` for a light without one) and one for the temperature. Dragging
+shows the levels, the key to fill ratio (`3.3:1`) and the Kelvin, and a
+warning within 8 mireds of any `[lights] bad_mireds`; 250 ms after the
+last move it sends `light` with `{"custom": {...}}` (a preset with no
+name), which sets each light by its role like a preset. The tab is not
+rebuilt for 3 seconds after a move, so a drag is never cut off. **Save as
+preset** writes the levels under the name in the box (`save_preset`).
+
 ## Socket protocol
 
 Newline-delimited JSON over the socket, one request per connection except
@@ -136,7 +145,7 @@ when there is something to say, `message`:
 | `subscribe` | `kind` (`board`, `bar`, `watch`), `lamp` for `bar` (`devices`, `lights`, `lights-on`, `lights-off`), `version` | a stream of lines |
 | `toggle`, `show` | `anchor`, `session` | `ok` |
 | `hide` | | `ok` |
-| `light` | `action`: `on`, `off`, `toggle` or `{"preset":"NAME"}` | `ok` and a `message` |
+| `light` | `action`: `on`, `off`, `toggle`, `{"preset":"NAME"}` or `{"custom":{"key":36,...}}` | `ok` and a `message` |
 | `connect`, `disconnect` | `id` (`bt:...`) | `ok` and a `message` once BlueZ answers |
 | `save_preset` | `preset`: `name` and any of `key`, `fill`, `back`, `brightness`, `mireds` | `ok` once config.toml is written |
 | `quit` | | `ok`, then the daemon exits |

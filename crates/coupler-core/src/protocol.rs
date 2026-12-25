@@ -47,6 +47,8 @@ pub enum LightAction {
     Toggle,
     /// A preset by name.
     Preset(String),
+    /// Levels from the Lights tab's sliders: a preset with no name.
+    Custom(crate::config::Preset),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
