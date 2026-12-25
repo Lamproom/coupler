@@ -21,6 +21,6 @@ serde_json.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 # BlueZ and UPower on the system bus.
-zbus = { version = "6", default-features = false, features = ["default-rt"] }
+zbus = { version = "6", default-features = false, features = ["default-rt", "service"] }
 # The Stream trait, to read zbus's signal streams one at a time.
 futures-core = "0.3"

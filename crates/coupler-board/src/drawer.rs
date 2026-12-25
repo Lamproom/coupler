@@ -1479,7 +1479,7 @@ impl Board {
 
 /// The level a preset gives `role`: key, fill, back, or brightness for a
 /// light without one.
-fn slot(p: &mut Preset, role: Option<&str>) -> &mut Option<u8> {
+fn slot<'a>(p: &'a mut Preset, role: Option<&str>) -> &'a mut Option<u8> {
     match role {
         Some("key") => &mut p.key,
         Some("fill") => &mut p.fill,

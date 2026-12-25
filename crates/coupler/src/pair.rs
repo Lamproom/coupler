@@ -14,8 +14,7 @@ use coupler_core::model::Confirm;
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use zbus::Connection;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, Value};
+use zbus::{Connection, ObjectPath, OwnedObjectPath, Variant};
 
 const AGENT_PATH: &str = "/io/github/nathanielinman/coupler/agent";
 /// Discovery stops on its own after this, even if the drawer never says.
@@ -209,8 +208,8 @@ pub fn pair(d: &Shared, address: &str) -> Result<()> {
     refresh(&mut d.lock());
     let r = (|| -> Result<()> {
         let agent = zbus::block_on(
-            zbus::connection::Builder::system()?
-                .serve_at(AGENT_PATH, Agent { d: d.clone() })?
+            zbus::connection::Builder::system()
+                .serve_at(AGENT_PATH, Agent { d: d.clone() })
                 .build(),
         )?;
         call(
@@ -241,7 +240,7 @@ pub fn pair(d: &Shared, address: &str) -> Result<()> {
                     &path,
                     "org.freedesktop.DBus.Properties",
                     "Set",
-                    &(dbus::DEVICE1, "Trusted", Value::from(true)),
+                    &(dbus::DEVICE1, "Trusted", Variant::from(true)),
                 )
             })
             .and_then(|_| crate::system::connect(&path, true));

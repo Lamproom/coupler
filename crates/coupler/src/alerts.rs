@@ -5,8 +5,7 @@
 use anyhow::Result;
 use std::collections::HashMap;
 use std::time::Duration;
-use zbus::Connection;
-use zbus::zvariant::Value;
+use zbus::{Connection, Variant};
 
 #[derive(Default)]
 pub struct Notifier {
@@ -21,7 +20,7 @@ impl Notifier {
     fn conn(&mut self) -> Result<&Connection> {
         if self.conn.is_none() {
             self.conn = Some(zbus::block_on(
-                zbus::connection::Builder::session()?
+                zbus::connection::Builder::session()
                     .method_timeout(Duration::from_secs(5))
                     .build(),
             )?);
@@ -34,10 +33,10 @@ impl Notifier {
     pub fn send(&mut self, summary: &str, body: &str, urgency: u8) -> Result<()> {
         let r = (|| -> Result<()> {
             let conn = self.conn()?;
-            let mut hints: HashMap<&str, Value> = HashMap::new();
-            hints.insert("urgency", Value::U8(urgency));
-            hints.insert("category", Value::from("device"));
-            hints.insert("desktop-entry", Value::from("coupler"));
+            let mut hints: HashMap<&str, Variant> = HashMap::new();
+            hints.insert("urgency", Variant::U8(urgency));
+            hints.insert("category", Variant::from("device"));
+            hints.insert("desktop-entry", Variant::from("coupler"));
             let icon = if urgency >= 2 {
                 "battery-empty"
             } else {
