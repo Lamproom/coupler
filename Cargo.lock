@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "coupler"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "coupler-board"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "coupler-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "bar-anchor",
