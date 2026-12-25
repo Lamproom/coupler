@@ -332,15 +332,10 @@ last 14 days, at most 200 rows.
 
 ## Later releases
 
-0.1 records the history the next releases read.
+0.1 recorded the history; 0.4 reads it (time left, alerts, wear) and
+brings the lights, the calendar and pairing in.
 
-- **0.2:** time left and a charge-by date from each device's own drain,
-  fit over weeks; the lights following Logbook (on air) and Layover (away,
-  dark); batteries checked against Timetable's next long call; one
-  Telegraph alert per discharge, re-armed after a charge; the Lights tab's
-  key to fill ratio and sliders that save a preset; catching a light
-  changed outside Coupler and asking which one wins.
-- **0.3:** a Pair tab with Coupler's own BlueZ agent (a passkey to confirm
-  is the only red it shows); controllers through `power_supply` and the
-  Steam Deck through its Switchyard link; a wear report that files a
-  Waybill task; one base-station reader shared with Points.
+- **Next:** the Steam Deck's battery over its Switchyard peer link, once
+  Switchyard's peer health carries a host battery (kind `deck`, an
+  addition to the public JSON). Controllers already come through UPower,
+  which reads the kernel's `power_supply` class.
