@@ -12,6 +12,15 @@ amber_hours = 8
 # re-armed once it charges. Reconnects never notify.
 notify = true
 
+[calls]
+# Warn when the headset or the mouse won't last the next call on the
+# calendar. The command prints the agenda as JSON (Timetable's).
+enabled = true
+command = ["timetable", "agenda", "--days", "2", "--json"]
+poll_minutes = 5
+lookahead_hours = 4
+kinds = ["headset", "mouse"]
+
 [headset]
 # Read an Arctis Nova Pro base station over hidraw.
 enabled = true

@@ -129,7 +129,7 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
 }
 
 /// Sends each bar its line (when it changed) and the drawer a snapshot.
-fn refresh(st: &mut State) {
+pub fn refresh(st: &mut State) {
     let snap = st.yard.snapshot();
     let mut bars = std::mem::take(&mut st.bars);
     bars.retain_mut(|(sub, lamp, last)| {
@@ -602,6 +602,10 @@ pub fn run() -> Result<i32> {
     {
         let d = d.clone();
         std::thread::spawn(move || watch_config(d));
+    }
+    if std::env::var_os("COUPLER_NO_CALENDAR").is_none_or(|v| v.is_empty() || v == "0") {
+        let d = d.clone();
+        std::thread::spawn(move || crate::calls::run(d));
     }
     {
         let d = d.clone();

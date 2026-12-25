@@ -56,6 +56,10 @@ away. Coupler replaces all of that with one daemon.
 - **One notification per discharge.** When a battery turns amber, Coupler
   tells your notification server (Telegraph) once, and not again until the
   device has charged: no alert every morning when the mouse wakes up.
+- **Batteries checked against your calendar.** Coupler reads
+  [Timetable](https://github.com/Lamproom/timetable)'s next call and warns
+  while there is still time to charge when the headset or the mouse won't
+  last it.
 - **The mouse costs nothing.** BlueZ and UPower announce every change on
   the system bus, so Coupler listens instead of polling. One mouse is one
   device, whichever of BlueZ or UPower saw it first.

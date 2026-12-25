@@ -8,6 +8,7 @@
 .group { margin-top: 6px; }
 .group:first-child { margin-top: 0; }
 .note-line { font-size: 11.5px; }
+.note-line.caution { color: @ba_caution; margin: 2px 4px 6px; }
 
 .device .glyph, .light .glyph, .switch .glyph {
   color: @ba_dim;

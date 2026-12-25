@@ -5,6 +5,7 @@
 
 pub mod alert;
 pub mod bar;
+pub mod calls;
 pub mod config;
 pub mod elgato;
 pub mod forecast;

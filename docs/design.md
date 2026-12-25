@@ -213,6 +213,18 @@ percent than it alerted at. Reconnects never notify: they are in the
 drawer's Log. `[battery] notify = false` stops the notifications but keeps
 the bookkeeping, so turning them back on does not alert mid-discharge.
 
+## Calls
+
+Every `[calls] poll_minutes` (5) the daemon runs `[calls] command`
+(`timetable agenda --days 2 --json`, 15 second timeout) and keeps the next
+call (`calls.rs`): not all day, with a meeting link or kind, running or
+starting within `lookahead_hours` (4). The yard warns for each device of
+`[calls] kinds` (headset, mouse) that is connected, discharging and has
+fewer hours left than until the call ends. A warning turns the lamp amber,
+adds a line to the tooltip and to the top of the Devices tab, and sends one
+notification per device per call. A missing Timetable is logged once and
+means no call.
+
 ## Config
 
 `~/.config/coupler/config.toml` (`packaging/examples/config.toml` lists

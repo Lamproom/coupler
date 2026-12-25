@@ -530,6 +530,18 @@ impl Board {
                 .append(&label("Bluetooth is off", &["dim", "note-line"]));
         }
         let now = coupler_core::now_ms();
+        for w in &s.calls {
+            let l = label(
+                &format!(
+                    "{}: {} left. Charge it before the call.",
+                    w.words(now),
+                    coupler_core::forecast::words(w.hours_left)
+                ),
+                &["note-line", "caution"],
+            );
+            l.set_wrap(true);
+            self.list.append(&l);
+        }
         let (on, off): (Vec<&Device>, Vec<&Device>) =
             devices.into_iter().partition(|d| d.connected);
         if !on.is_empty() {

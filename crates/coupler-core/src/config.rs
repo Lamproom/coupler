@@ -31,6 +31,36 @@ pub struct Config {
     pub bar: BarConfig,
     pub drawer: DrawerConfig,
     pub theme: ThemeConfig,
+    pub calls: CallsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CallsConfig {
+    /// Check batteries against the next call on the calendar.
+    pub enabled: bool,
+    /// What prints the agenda as JSON (Timetable's).
+    pub command: Vec<String>,
+    /// Minutes between asks.
+    pub poll_minutes: u32,
+    /// How far ahead a call counts.
+    pub lookahead_hours: u32,
+    /// The kinds of device a call needs.
+    pub kinds: Vec<crate::model::Kind>,
+}
+
+impl Default for CallsConfig {
+    fn default() -> Self {
+        CallsConfig {
+            enabled: true,
+            command: ["timetable", "agenda", "--days", "2", "--json"]
+                .map(String::from)
+                .to_vec(),
+            poll_minutes: 5,
+            lookahead_hours: 4,
+            kinds: vec![crate::model::Kind::Headset, crate::model::Kind::Mouse],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

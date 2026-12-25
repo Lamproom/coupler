@@ -52,7 +52,8 @@ the rule off afterward.
 The machine you work on runs an installed Coupler with real devices and
 real lights. Point a dev daemon at private directories with
 `COUPLER_CONFIG_DIR`, `COUPLER_STATE_DIR` and `COUPLER_RUNTIME_DIR`.
-`COUPLER_NO_BOARD=1` keeps it from starting `coupler-board`, and
+`COUPLER_NO_BOARD=1` keeps it from starting `coupler-board`,
+`COUPLER_NO_CALENDAR=1` from asking Timetable for the agenda, and
 `COUPLER_NO_SYSTEM=1` from reading the system bus and hidraw. A dev daemon
 with a config that names the real lights will switch them; leave `[[light]]`
 out unless that is the point. Never write to the installed daemon's

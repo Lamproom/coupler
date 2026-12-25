@@ -34,7 +34,7 @@ bin=${1:-$here/../target/debug/coupler}
 # The private bus stands in for the system bus.
 export DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS
 export COUPLER_CONFIG_DIR=$root/config COUPLER_STATE_DIR=$root/state
-export COUPLER_RUNTIME_DIR=$root/run COUPLER_NO_BOARD=1
+export COUPLER_RUNTIME_DIR=$root/run COUPLER_NO_BOARD=1 COUPLER_NO_CALENDAR=1
 unset WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK NIRI_SOCKET
 
 fail() { echo "e2e: $*" >&2; exit 1; }

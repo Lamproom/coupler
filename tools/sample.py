@@ -45,6 +45,10 @@ snap = {
     "lamp": "hid:1038:12e0",
     "thresholds": {"amber": 25, "red": 10, "amber_hours": 8},
     "bluetooth": True,
+    "calls": [{
+        "device": "hid:1038:12e0", "name": "Arctis Nova Pro", "hours_left": 5.6,
+        "call": {"uid": "c", "title": "Stand up", "start": now + 2 * hour, "end": now + 6 * hour},
+    }],
     "log": [
         {"id": "hid:1038:12e0", "name": "Arctis Nova Pro", "at": now - hour, "what": "connected"},
         {"id": "bt:df:53:2c:74:9a:18", "name": "MX Master 3S", "at": now - 6 * hour, "what": "connected"},

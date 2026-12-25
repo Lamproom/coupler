@@ -282,6 +282,9 @@ pub struct Snapshot {
     /// Bluetooth is there and powered. `None` when BlueZ is not running.
     #[serde(default)]
     pub bluetooth: Option<bool>,
+    /// Devices that will not last the next call on the calendar.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<crate::calls::CallWarning>,
 }
 
 impl Snapshot {

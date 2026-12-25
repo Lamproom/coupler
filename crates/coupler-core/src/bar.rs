@@ -113,6 +113,9 @@ fn tooltip(s: &Snapshot) -> String {
     if lines.is_empty() {
         lines.push("Nothing connected".into());
     }
+    for w in &s.calls {
+        lines.push(escape(&w.words(crate::now_ms())));
+    }
     if away > 0 {
         lines.push(format!("{away} more not connected",));
     }

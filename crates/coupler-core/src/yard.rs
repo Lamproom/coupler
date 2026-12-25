@@ -60,6 +60,10 @@ pub struct Yard {
     since: HashMap<String, u64>,
     /// Each device's drain, fit from the history.
     drains: HashMap<String, Drain>,
+    /// The next call on the calendar.
+    call: Option<crate::calls::Call>,
+    /// When the last refresh ran.
+    now: u64,
 }
 
 impl Yard {
@@ -215,6 +219,11 @@ impl Yard {
         };
     }
 
+    /// The next call on the calendar, from Timetable.
+    pub fn set_call(&mut self, call: Option<crate::calls::Call>) {
+        self.call = call;
+    }
+
     // ---- the merge
 
     fn merged(&self) -> Vec<Device> {
@@ -317,6 +326,7 @@ impl Yard {
     /// Works out the devices now and says which changed since the last
     /// refresh.
     pub fn refresh(&mut self, now: u64) -> Vec<Change> {
+        self.now = now;
         let mut devices = self.merged();
         let mut changes = vec![];
         for d in &mut devices {
@@ -400,12 +410,21 @@ impl Yard {
     pub fn snapshot(&self) -> Snapshot {
         let t = self.cfg.thresholds();
         let devices = self.last.clone();
-        let level = devices
+        let calls = if self.cfg.calls.enabled {
+            crate::calls::warnings(&devices, self.call.as_ref(), &self.cfg.calls.kinds, self.now)
+        } else {
+            vec![]
+        };
+        let mut level = devices
             .iter()
             .map(|d| d.level(&t))
             .max()
             .unwrap_or(Level::Quiet);
+        if !calls.is_empty() {
+            level = level.max(Level::Amber);
+        }
         Snapshot {
+            calls,
             lamp: lamp_device(&devices, &t).map(|d| d.id.clone()),
             devices,
             lights: self.lights(),
@@ -661,6 +680,39 @@ mod tests {
         assert_eq!(s.lamp.as_deref(), Some("bt:df:53:2c:74:9a:18"));
         assert_eq!(s.level, Level::Amber);
         assert_eq!(s.low(), 1);
+    }
+
+    #[test]
+    fn a_call_the_headset_wont_last() {
+        let mut y = yard();
+        y.base_station(Some("Arctis Nova Pro"));
+        y.headset(Reading {
+            linked: true,
+            battery: Some(75),
+            charging: false,
+        });
+        // 15 hours left: quiet on its own.
+        y.set_drain(
+            &crate::headset::device_id(),
+            Some(crate::forecast::Drain {
+                per_hour: 5.0,
+                hours: 100.0,
+            }),
+        );
+        y.refresh(0);
+        assert_eq!(y.snapshot().level, Level::Quiet);
+        // A call that runs until hour 20.
+        y.set_call(Some(crate::calls::Call {
+            uid: "c".into(),
+            title: "Offsite".into(),
+            start: 3_600_000,
+            end: 20 * 3_600_000,
+        }));
+        let s = y.snapshot();
+        assert_eq!(s.calls.len(), 1);
+        assert_eq!(s.level, Level::Amber);
+        y.set_call(None);
+        assert!(y.snapshot().calls.is_empty());
     }
 
     #[test]
