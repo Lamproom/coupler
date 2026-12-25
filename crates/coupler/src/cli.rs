@@ -192,13 +192,15 @@ fn devices(args: &[String]) -> Result<i32> {
 }
 
 /// `coupler watch`: every device, then a line per change, until the
-/// daemon goes away (then it waits for it to come back).
+/// daemon goes away (then it waits for it to come back). It never starts
+/// the daemon itself.
 fn watch(json: bool) -> Result<i32> {
     let mut out = std::io::stdout().lock();
-    let mut started: Option<std::time::Instant> = None;
+    let mut waiting = false;
     loop {
         match coupler_core::protocol::subscribe_raw(SubKind::Watch, None) {
             Ok(lines) => {
+                waiting = false;
                 for line in lines {
                     let Ok(line) = line else { break };
                     if json {
@@ -221,10 +223,13 @@ fn watch(json: bool) -> Result<i32> {
                     out.flush()?;
                 }
             }
-            Err(_) if started.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) => {
-                started = Some(std::time::Instant::now());
-                let _ = ensure_daemon();
-                continue;
+            // Never start a daemon from here: other programs run `watch`
+            // as their child, and a daemon started by it would live and
+            // die in their cgroup. Wait for the one systemd (or the bar)
+            // starts.
+            Err(_) if !waiting => {
+                waiting = true;
+                eprintln!("coupler: waiting for the daemon (systemctl --user start coupler.service)");
             }
             Err(_) => {}
         }
@@ -524,11 +529,23 @@ fn stop_daemon() -> bool {
 /// The daemon runs under systemd when its unit is active. A development
 /// build (its own runtime folder) never touches the installed unit.
 fn under_systemd() -> bool {
-    if std::env::var_os("COUPLER_RUNTIME_DIR").is_some_and(|d| !d.is_empty()) {
-        return false;
-    }
+    !dev_build() && systemctl_quiet("is-active")
+}
+
+/// systemd owns the daemon when its unit is enabled or running: clients
+/// then ask systemd to start it instead of starting one themselves.
+fn systemd_owns() -> bool {
+    !dev_build() && (systemctl_quiet("is-enabled") || systemctl_quiet("is-active"))
+}
+
+fn dev_build() -> bool {
+    std::env::var_os("COUPLER_RUNTIME_DIR").is_some_and(|d| !d.is_empty())
+}
+
+fn systemctl_quiet(verb: &str) -> bool {
     std::process::Command::new("systemctl")
-        .args(["--user", "--quiet", "is-active", "coupler.service"])
+        .args(["--user", "--quiet", verb, "coupler.service"])
+        .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
 }
@@ -554,16 +571,52 @@ fn restart() -> Result<i32> {
 }
 
 /// Starts the daemon in the background when it is not running. One whose
-/// binary an upgrade replaced is swapped for the new one first.
+/// binary an upgrade replaced is swapped for the new one first. When
+/// systemd owns the daemon (coupler.service is enabled), systemd starts it,
+/// so it never lands in the caller's cgroup (waybar's, or Points' when it
+/// runs `coupler watch`) and the unit never finds a stray daemon.
 fn ensure_daemon() -> Result<()> {
+    let systemd = systemd_owns();
     if coupler_core::transport::daemon_alive() {
         let stale = coupler_core::protocol::request_within(&Request::Ping, Duration::from_secs(1))
             .is_ok_and(|r| r.stale);
-        if !stale || !stop_daemon() {
+        if !stale {
+            return Ok(());
+        }
+        if systemd {
+            return systemctl_and_wait("restart");
+        }
+        if !stop_daemon() {
             return Ok(());
         }
     }
+    if systemd {
+        return systemctl_and_wait("start");
+    }
     start_daemon()
+}
+
+/// `systemctl --user ACTION coupler.service`, then waits until the daemon
+/// answers.
+fn systemctl_and_wait(action: &str) -> Result<()> {
+    let ok = std::process::Command::new("systemctl")
+        .args(["--user", action, "coupler.service"])
+        .status()?
+        .success();
+    if !ok {
+        return Err(anyhow!("systemctl --user {action} coupler.service failed"));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        if daemon_answers() {
+            std::thread::sleep(Duration::from_millis(300));
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(anyhow!(
+        "coupler.service did not answer; see journalctl --user -u coupler.service"
+    ))
 }
 
 fn daemon_answers() -> bool {

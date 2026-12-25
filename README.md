@@ -127,8 +127,10 @@ $ coupler devices --json
 prints one object per line: every device once, then the device again each
 time it connects, disconnects, is renamed or its battery or charging
 changes, and runs until you stop it. A device seen for the first time gets
-a line too. Both start
-the daemon if none is running.
+a line too. `devices` starts the daemon if none is running (through
+`systemctl --user start coupler.service` when the unit is enabled);
+`watch` never does: it waits until the daemon is up, so a program that
+runs it as a child never ends up holding the daemon.
 
 The headset's `connected` flips within about 3 seconds of its power switch.
 Coupler asks the base station for its status every 2 seconds

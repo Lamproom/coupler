@@ -18,6 +18,12 @@ in the same commit as the behavior.
   prints the daemon's lines. It starts the daemon if none is running.
 - The CLI talks to the socket, except `coupler log`, which reads the
   history read-only and works with no daemon.
+- Who starts the daemon: when `coupler.service` is enabled (or running),
+  systemd owns it, and the bar and the CLI ask `systemctl --user start`
+  (or `restart`, for one an upgrade replaced) instead of starting one, so
+  the daemon never lives in a caller's cgroup. Without the unit they start
+  it in its own session. `coupler watch` never starts one: other programs
+  run it as their child, so it only waits for the socket.
 
 `coupler-core` has the model, the yard (the merge), the source parsers,
 the headset report parser, the Elgato wire format, the store, the bar line,
