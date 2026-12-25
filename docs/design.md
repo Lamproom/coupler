@@ -166,6 +166,22 @@ name), which sets each light by its role like a preset. The tab is not
 rebuilt for 3 seconds after a move, so a drag is never cut off. **Save as
 preset** writes the levels under the name in the box (`save_preset`).
 
+## Pairing
+
+The Pair tab turns discovery on while it is open (`discover`, on its own
+system-bus connection, since BlueZ stops discovery when that connection
+closes; at most 2 minutes) and lists every unpaired device BlueZ sees that
+has a name, by kind. **Pair** runs Pair, sets Trusted and connects, with
+Coupler's own `org.bluez.Agent1` registered (as `KeyboardDisplay`) only
+for the length of it, so it never stands in for another program's agent.
+The agent serves on its own connection because a passkey waits for the
+drawer: `RequestConfirmation` shows the six digits on a red tile, turns
+the lamp red (the only red the pairing shows) and badges the tab, and
+waits up to 30 seconds for `confirm`. `DisplayPasskey` and
+`DisplayPinCode` show the code to type on the device. A PIN or passkey to
+type into Coupler is rejected (blueman-manager or bluetoothctl pair
+those).
+
 ## Socket protocol
 
 Newline-delimited JSON over the socket, one request per connection except
@@ -181,6 +197,9 @@ when there is something to say, `message`:
 | `hide` | | `ok` |
 | `light` | `action`: `on`, `off`, `toggle`, `{"preset":"NAME"}` or `{"custom":{"key":36,...}}` | `ok` and a `message` |
 | `connect`, `disconnect` | `id` (`bt:...`) | `ok` and a `message` once BlueZ answers |
+| `discover` | `on` | `ok` once discovery is on (or off) |
+| `pair` | `address` | `ok` once paired, trusted and connected (up to 95 s) |
+| `confirm` | `accept` | `ok` when a passkey was waiting |
 | `save_preset` | `preset`: `name` and any of `key`, `fill`, `back`, `brightness`, `mireds` | `ok` once config.toml is written |
 | `quit` | | `ok`, then the daemon exits |
 
@@ -305,9 +324,9 @@ names unique, roles `key`, `fill` or `back`, levels 1 to 100, mireds 143 to
 
 ## Drawer
 
-Tabs Devices, Lights and Log. Keys: `j`/`k` and the arrows move, `Enter`
+Tabs Devices, Lights, Pair and Log. Keys: `j`/`k` and the arrows move, `Enter`
 activates the selected row (Connect or Disconnect a Bluetooth device,
-apply a preset), `l` toggles the lights, `Tab` and `1` to `3` switch tabs,
+apply a preset), `l` toggles the lights, `Tab` and `1` to `4` switch tabs,
 `Esc` closes. The Log tab reads the store directly, off the GTK thread: the
 last 14 days, at most 200 rows.
 

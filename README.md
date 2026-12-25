@@ -76,6 +76,9 @@ away. Coupler replaces all of that with one daemon.
   [Logbook](https://github.com/Lamproom/logbook) is on air, and the lights
   go off while [Layover](https://github.com/Lamproom/layover)'s saver or
   dark runs, then back as they were.
+- **Pair from the drawer.** The Pair tab looks for devices while it is
+  open; Pair pairs, trusts and connects in one step, and a passkey to
+  confirm shows in red.
 - **Wear, from the same history.** When a battery drains a fifth faster
   and charges a fifth slower than it did months ago, the drawer says so and
   `[battery] wear_command` can file a task about it.

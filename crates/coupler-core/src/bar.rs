@@ -116,6 +116,16 @@ fn tooltip(s: &Snapshot) -> String {
     for w in &s.calls {
         lines.push(escape(&w.words(crate::now_ms())));
     }
+    if let Some(c) = &s.pairing.confirm {
+        lines.insert(
+            0,
+            format!(
+                "{} asks: confirm passkey {} in the drawer",
+                escape(&c.name),
+                c.passkey
+            ),
+        );
+    }
     if away > 0 {
         lines.push(format!("{away} more not connected",));
     }

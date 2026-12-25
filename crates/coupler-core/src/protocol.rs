@@ -92,6 +92,18 @@ pub enum Request {
     SavePreset {
         preset: crate::config::Preset,
     },
+    /// Bluetooth discovery on or off (the Pair tab open or closed).
+    Discover {
+        on: bool,
+    },
+    /// Pairs, trusts and connects a nearby device, by address.
+    Pair {
+        address: String,
+    },
+    /// The answer to a passkey the pairing device shows.
+    Confirm {
+        accept: bool,
+    },
     /// Stops the daemon, for `coupler restart`.
     Quit,
 }
@@ -202,6 +214,8 @@ impl Request {
             Request::Connect { .. } | Request::Disconnect { .. } => {
                 BLUETOOTH_WAIT + Duration::from_secs(5)
             }
+            // Pairing waits for the device, a passkey, then a connect.
+            Request::Pair { .. } => Duration::from_secs(60) + BLUETOOTH_WAIT + Duration::from_secs(5),
             _ => Duration::from_secs(5),
         }
     }

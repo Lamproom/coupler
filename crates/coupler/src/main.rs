@@ -9,6 +9,7 @@ mod follow;
 mod hid;
 mod lights;
 mod notify;
+mod pair;
 mod system;
 
 fn main() {

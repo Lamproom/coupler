@@ -48,16 +48,18 @@ const LOG_ROWS: usize = 200;
 pub enum View {
     Devices,
     Lights,
+    Pair,
     Log,
 }
 
 impl View {
-    const ALL: [View; 3] = [View::Devices, View::Lights, View::Log];
+    const ALL: [View; 4] = [View::Devices, View::Lights, View::Pair, View::Log];
 
     fn label(self) -> &'static str {
         match self {
             View::Devices => "Devices",
             View::Lights => "Lights",
+            View::Pair => "Pair",
             View::Log => "Log",
         }
     }
@@ -66,6 +68,7 @@ impl View {
         match s {
             "devices" => Some(View::Devices),
             "lights" => Some(View::Lights),
+            "pair" => Some(View::Pair),
             "log" => Some(View::Log),
             _ => None,
         }
@@ -383,7 +386,11 @@ impl Board {
     }
 
     pub fn set_view(self: &Rc<Self>, v: View) {
-        self.view.set(v);
+        let was = self.view.replace(v);
+        // Discovery runs while the Pair tab is open.
+        if was != v && (v == View::Pair || was == View::Pair) && !self.shooting.get() {
+            self.send(Request::Discover { on: v == View::Pair }, Some("discover".into()));
+        }
         self.tabs.select(v);
         self.selected.set(None);
         self.scroll.vadjustment().set_value(0.0);
@@ -424,6 +431,8 @@ impl Board {
             s.level == Level::Red,
         );
         self.tabs.set_visible(View::Lights, s.lights.configured > 0);
+        self.tabs
+            .set_badge(View::Pair, s.pairing.confirm.is_some().then_some(1), true);
         self.footer.set_hints(match self.view.get() {
             View::Devices => &[
                 ("j/k", "move"),
@@ -435,6 +444,11 @@ impl Board {
                 ("j/k", "move"),
                 ("\u{23ce}", "set"),
                 ("l", "lights"),
+                ("Esc", ""),
+            ],
+            View::Pair => &[
+                ("j/k", "move"),
+                ("\u{23ce}", "pair"),
                 ("Esc", ""),
             ],
             View::Log => &[("l", "lights"), ("Esc", "")],
@@ -468,6 +482,7 @@ impl Board {
             match self.view.get() {
                 View::Devices => self.build_devices(&s),
                 View::Lights => self.build_lights(&s),
+                View::Pair => self.build_pair(&s),
                 View::Log => self.build_log(),
             }
         }
@@ -953,6 +968,120 @@ impl Board {
         self.render();
     }
 
+    fn answer(self: &Rc<Self>, accept: bool) {
+        self.send(Request::Confirm { accept }, Some("confirm".into()));
+    }
+
+    fn pair_device(self: &Rc<Self>, address: &str) {
+        if self.busy.borrow().contains("pair") {
+            return;
+        }
+        self.busy.borrow_mut().insert("pair".into());
+        self.send(
+            Request::Pair {
+                address: address.to_string(),
+            },
+            Some("pair".into()),
+        );
+        self.rendered.borrow_mut().clear();
+        self.render();
+    }
+
+    /// Nearby devices to pair, and the passkey a pairing asks about.
+    fn build_pair(self: &Rc<Self>, s: &Snapshot) {
+        widgets::clear(&self.list);
+        self.tiles.borrow_mut().clear();
+        let p = &s.pairing;
+        if s.bluetooth != Some(true) {
+            self.list.append(&widgets::empty(
+                "Bluetooth is off. Turn it on to pair a device.",
+            ));
+            return;
+        }
+        if let Some(c) = &p.confirm {
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            tile.add_css_class("tile");
+            tile.add_css_class("stop");
+            tile.add_css_class("passkey");
+            tile.append(&label(&format!("{} shows a passkey", c.name), &["name"]));
+            tile.append(&label(&c.passkey, &["passkey-digits"]));
+            tile.append(&label(
+                "Confirm only if the device shows the same six digits.",
+                &["sub"],
+            ));
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            for (text, accept) in [("Confirm", true), ("Reject", false)] {
+                let b = gtk::Button::with_label(text);
+                b.add_css_class("flat-chip");
+                let w = Rc::downgrade(self);
+                b.connect_clicked(move |_| {
+                    if let Some(board) = w.upgrade() {
+                        board.answer(accept);
+                    }
+                });
+                row.append(&b);
+            }
+            tile.append(&row);
+            self.push_tile("confirm".into(), &tile);
+        }
+        if let Some(c) = &p.display {
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            tile.add_css_class("tile");
+            tile.add_css_class("passkey");
+            tile.append(&label(&format!("Type this on {}, then Enter", c.name), &["name"]));
+            tile.append(&label(&c.passkey, &["passkey-digits"]));
+            self.list.append(&tile);
+        }
+        let busy = p.busy.clone().or_else(|| {
+            self.busy
+                .borrow()
+                .contains("pair")
+                .then(String::new)
+        });
+        self.section(if p.discovering {
+            "NEARBY \u{b7} LOOKING"
+        } else {
+            "NEARBY"
+        });
+        if p.nearby.is_empty() {
+            self.list.append(&widgets::empty(if p.discovering {
+                "Looking for devices. Put yours in pairing mode."
+            } else {
+                "Not looking. Open this tab again to look for devices."
+            }));
+            return;
+        }
+        for n in &p.nearby {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            row.add_css_class("tile");
+            row.add_css_class("device");
+            let glyph = label(n.kind.glyph(), &["glyph"]);
+            glyph.set_valign(gtk::Align::Center);
+            row.append(&glyph);
+            let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            text.set_hexpand(true);
+            let name = label(&n.name, &["name"]);
+            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            text.append(&name);
+            text.append(&label(&format!("{} \u{b7} not paired", n.kind.as_str()), &["sub"]));
+            row.append(&text);
+            let this = busy.as_deref() == Some(n.address.as_str());
+            let b = gtk::Button::with_label(if this { "Pairing\u{2026}" } else { "Pair" });
+            b.add_css_class("flat-chip");
+            b.set_valign(gtk::Align::Center);
+            b.set_sensitive(busy.is_none());
+            describe(&b, &format!("Pair, trust and connect {} (\u{23ce})", n.name));
+            let (w, a) = (Rc::downgrade(self), n.address.clone());
+            b.connect_clicked(move |_| {
+                if let Some(board) = w.upgrade() {
+                    board.pair_device(&a);
+                }
+            });
+            row.append(&b);
+            self.push_tile(format!("pair:{}", n.address), &row);
+        }
+    }
+
     fn build_lights(self: &Rc<Self>, s: &Snapshot) {
         widgets::clear(&self.list);
         self.tiles.borrow_mut().clear();
@@ -1178,6 +1307,14 @@ impl Board {
         }
         if let Some(p) = id.strip_prefix("preset:") {
             self.light_action(LightAction::Preset(p.to_string()));
+            return;
+        }
+        if id == "confirm" {
+            self.answer(true);
+            return;
+        }
+        if let Some(a) = id.strip_prefix("pair:") {
+            self.pair_device(a);
             return;
         }
         let dev = self

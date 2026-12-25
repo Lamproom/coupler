@@ -19,7 +19,10 @@
 use crate::config::{Config, LightConfig};
 use crate::forecast::Drain;
 use crate::headset::Reading;
-use crate::model::{Device, Drift, Kind, Level, LightState, Lights, PresetInfo, Snapshot, Via};
+use crate::model::{
+    Confirm, Device, Drift, Kind, Level, LightState, Lights, Nearby, Pairing, PresetInfo,
+    Snapshot, Via,
+};
 use crate::sources::{BtDevice, Props, UpDevice};
 use std::collections::{BTreeMap, HashMap};
 
@@ -68,6 +71,8 @@ pub struct Yard {
     applied: Option<String>,
     /// Devices whose battery is wearing: how much faster they drain.
     wear: HashMap<String, u16>,
+    /// Discovery, pairing and its agent's questions.
+    pairing: Pairing,
 }
 
 impl Yard {
@@ -226,6 +231,58 @@ impl Yard {
             Some(d) => self.drains.insert(id.to_string(), d),
             None => self.drains.remove(id),
         };
+    }
+
+    // ---- pairing
+
+    pub fn set_discovering(&mut self, on: bool) {
+        self.pairing.discovering = on;
+    }
+
+    pub fn set_pair_busy(&mut self, address: Option<String>) {
+        self.pairing.busy = address;
+    }
+
+    pub fn set_confirm(&mut self, c: Option<Confirm>) {
+        self.pairing.confirm = c;
+    }
+
+    pub fn set_display(&mut self, c: Option<Confirm>) {
+        self.pairing.display = c;
+    }
+
+    /// The name BlueZ gives the device at `path`, for the agent's questions.
+    pub fn bt_by_path(&self, path: &str) -> Option<(String, String)> {
+        self.bt
+            .values()
+            .find(|d| d.path == path)
+            .map(|d| (d.address.clone(), d.name.clone()))
+    }
+
+    /// The Pair tab's state: nearby is every unpaired device that has a
+    /// name (BlueZ's alias for a nameless one is its address).
+    pub fn pairing(&self) -> Pairing {
+        let mut p = self.pairing.clone();
+        p.nearby = self
+            .bt
+            .values()
+            .filter(|d| !d.paired && !d.connected)
+            .filter(|d| !d.name.is_empty() && d.name.replace('-', ":") != d.address)
+            .map(|d| Nearby {
+                address: d.address.clone(),
+                name: d.name.clone(),
+                kind: d.kind(),
+            })
+            .collect();
+        p.nearby.sort_by(|a, b| {
+            kind_rank(a.kind)
+                .cmp(&kind_rank(b.kind))
+                .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        if !p.discovering && p.busy.is_none() {
+            p.nearby.clear();
+        }
+        p
     }
 
     /// A device's wear, from the history (`None`: not wearing).
@@ -490,7 +547,12 @@ impl Yard {
         if !calls.is_empty() {
             level = level.max(Level::Amber);
         }
+        let pairing = self.pairing();
+        if pairing.confirm.is_some() {
+            level = Level::Red;
+        }
         Snapshot {
+            pairing,
             calls,
             lamp: lamp_device(&devices, &t).map(|d| d.id.clone()),
             devices,
@@ -791,6 +853,49 @@ mod tests {
 
     fn y_cfg() -> Config {
         Config::parse(include_str!("../../../packaging/examples/config.toml")).unwrap()
+    }
+
+    #[test]
+    fn nearby_while_discovering() {
+        let mut y = yard();
+        let dev = |addr: &str, name: &str, paired| BtDevice {
+            path: format!("/org/bluez/hci0/dev_{}", addr.replace(':', "_")),
+            address: addr.into(),
+            name: name.into(),
+            icon: Some("input-keyboard".into()),
+            paired,
+            trusted: false,
+            connected: false,
+            battery: None,
+        };
+        y.bluez_reset(
+            vec![
+                dev("AA:00:00:00:00:01", "MX Keys", false),
+                dev("AA:00:00:00:00:02", "AA-00-00-00-00-02", false),
+                dev("AA:00:00:00:00:03", "Paired one", true),
+            ],
+            Some(true),
+        );
+        y.refresh(1);
+        // Not discovering: nothing to offer, and nothing unpaired listed.
+        assert!(y.snapshot().pairing.nearby.is_empty());
+        assert_eq!(y.snapshot().devices.iter().filter(|d| d.via == Via::Bluetooth).count(), 1);
+        y.set_discovering(true);
+        let p = y.snapshot().pairing;
+        assert_eq!(p.nearby.len(), 1);
+        assert_eq!(p.nearby[0].name, "MX Keys");
+        assert_eq!(p.nearby[0].kind, Kind::Keyboard);
+        // A passkey to confirm turns the lamp red.
+        y.set_confirm(Some(Confirm {
+            address: "AA:00:00:00:00:01".into(),
+            name: "MX Keys".into(),
+            passkey: "012345".into(),
+        }));
+        assert_eq!(y.snapshot().level, Level::Red);
+        assert_eq!(
+            y.bt_by_path("/org/bluez/hci0/dev_AA_00_00_00_00_01").unwrap().1,
+            "MX Keys"
+        );
     }
 
     #[test]

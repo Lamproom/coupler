@@ -62,3 +62,5 @@ window.drawer.scale-large .preset .name,
 window.drawer.scale-large .switch .name { font-size: 16px; }
 window.drawer.scale-large .device .percent { font-size: 19px; }
 window.drawer.scale-large .log label { font-size: 15px; }
+.passkey-digits { font-size: 28px; font-weight: bold; letter-spacing: 6px; }
+.tile.passkey.stop .passkey-digits { color: @ba_stop; }

@@ -309,6 +309,44 @@ pub struct Snapshot {
     /// Devices that will not last the next call on the calendar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<crate::calls::CallWarning>,
+    /// The Pair tab: discovery, the devices nearby, a pairing under way.
+    #[serde(default)]
+    pub pairing: Pairing,
+}
+
+/// Pairing new Bluetooth devices from the drawer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Pairing {
+    /// Discovery is on (while the Pair tab is open).
+    pub discovering: bool,
+    /// Unpaired devices BlueZ sees, named ones only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nearby: Vec<Nearby>,
+    /// The address being paired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy: Option<String>,
+    /// A passkey to confirm: the one thing that turns the lamp red here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<Confirm>,
+    /// A code to type on the device (`DisplayPasskey`, `DisplayPinCode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<Confirm>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Nearby {
+    pub address: String,
+    pub name: String,
+    pub kind: Kind,
+}
+
+/// A device asking for a passkey to be confirmed or typed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Confirm {
+    pub address: String,
+    pub name: String,
+    /// Six digits, zero padded (or a PIN code).
+    pub passkey: String,
 }
 
 impl Snapshot {

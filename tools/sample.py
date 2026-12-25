@@ -45,6 +45,14 @@ snap = {
     "lamp": "hid:1038:12e0",
     "thresholds": {"amber": 25, "red": 10, "amber_hours": 8},
     "bluetooth": True,
+    "pairing": {
+        "discovering": True,
+        "nearby": [
+            {"address": "C4:11:22:33:44:55", "name": "MX Keys S", "kind": "keyboard"},
+            {"address": "D0:11:22:33:44:66", "name": "Xbox Wireless Controller", "kind": "controller"},
+        ],
+        "confirm": {"address": "C4:11:22:33:44:55", "name": "MX Keys S", "passkey": "042917"},
+    },
     "calls": [{
         "device": "hid:1038:12e0", "name": "Arctis Nova Pro", "hours_left": 5.6,
         "call": {"uid": "c", "title": "Stand up", "start": now + 2 * hour, "end": now + 6 * hour},

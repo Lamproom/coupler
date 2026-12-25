@@ -33,6 +33,8 @@ pub struct State {
     /// The session the last click came from, to start the drawer in.
     session: Option<Session>,
     next_sub: u64,
+    /// The Pair tab's state as last sent.
+    pairing: coupler_core::model::Pairing,
 }
 
 pub struct Daemon {
@@ -124,6 +126,13 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
     let now = now_ms();
     let changes = st.yard.refresh(now);
     if changes.is_empty() {
+        // Nothing listed changed, but a device nearby may have: the Pair
+        // tab shows those.
+        let pairing = st.yard.pairing();
+        if pairing.discovering && pairing != st.pairing {
+            st.pairing = pairing;
+            refresh(&mut st);
+        }
         return;
     }
     for c in &changes {
@@ -391,6 +400,21 @@ fn handle(d: Shared, stream: Stream) {
                     }
                 }
                 Err(e) => Reply::err(e),
+            },
+            Request::Discover { on } => match crate::pair::discover(&d, on) {
+                Ok(()) => Reply::ok(),
+                Err(e) => Reply::err(format!("cannot look for devices: {e:#}")),
+            },
+            Request::Pair { address } => match crate::pair::pair(&d, &address) {
+                Ok(()) => Reply {
+                    message: Some("paired and connected".into()),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(format!("cannot pair: {e:#}")),
+            },
+            Request::Confirm { accept } => match crate::pair::confirm(accept) {
+                Ok(()) => Reply::ok(),
+                Err(e) => Reply::err(format!("{e:#}")),
             },
             Request::Connect { id } => connect(&d, &id, true),
             Request::Disconnect { id } => connect(&d, &id, false),
@@ -681,6 +705,7 @@ pub fn run() -> Result<i32> {
             board_started: None,
             session: Session::current(),
             next_sub: 0,
+            pairing: Default::default(),
         }),
         store: store_tx,
         lights: lights_tx,
