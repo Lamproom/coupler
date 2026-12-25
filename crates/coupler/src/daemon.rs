@@ -415,6 +415,7 @@ fn store_thread(d: Shared, store: Store, rx: mpsc::Receiver<StoreOp>) {
     if let Ok(ids) = store.device_ids() {
         refit(&ids, now_ms());
     }
+    let mut notifier = crate::alerts::Notifier::new();
     for op in rx {
         let r = match op {
             StoreOp::Record(changes, now) => {
@@ -426,9 +427,63 @@ fn store_thread(d: Shared, store: Store, rx: mpsc::Receiver<StoreOp>) {
                     .map(|c| c.device.id.clone())
                     .collect();
                 refit(&ids, now);
+                let ids: Vec<&str> = changes.iter().map(|c| c.device.id.as_str()).collect();
+                alert(&d, &store, &mut notifier, &ids, now);
                 r
             }
             StoreOp::Prune(before) => store.prune(before).map(|_| ()),
+        };
+        if let Err(e) = r {
+            eprintln!("coupler: history: {e:#}");
+        }
+    }
+}
+
+/// One low-battery notification per device per discharge: the store keeps
+/// which devices alerted, so a restart or a reconnect stays quiet, and
+/// forgets one once it charges.
+fn alert(
+    d: &Shared,
+    store: &Store,
+    notifier: &mut crate::alerts::Notifier,
+    ids: &[&str],
+    now: u64,
+) {
+    use coupler_core::alert::{Step, message, step, urgency};
+    let (devices, t, on) = {
+        let st = d.lock();
+        let cfg = st.yard.config();
+        let devices: Vec<_> = st
+            .yard
+            .devices()
+            .iter()
+            .filter(|x| ids.contains(&x.id.as_str()))
+            .cloned()
+            .collect();
+        (devices, cfg.thresholds(), cfg.battery.notify)
+    };
+    for dev in devices {
+        let alerted = match store.alerted(&dev.id) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("coupler: history: {e:#}");
+                continue;
+            }
+        };
+        let r = match step(&dev, &t, alerted) {
+            Step::Nothing => Ok(()),
+            Step::Rearm => store.set_alerted(&dev.id, None),
+            Step::Alert { percent } => {
+                if on {
+                    let (summary, body) = message(&dev, &t);
+                    if let Err(e) = notifier.send(&summary, &body, urgency(&dev, &t)) {
+                        eprintln!("coupler: cannot notify: {e:#}");
+                    }
+                }
+                // Kept even when notifications are off, so turning them on
+                // does not alert for a discharge already under way.
+                store.set_alerted(&dev.id, Some((now, percent)))
+            }
         };
         if let Err(e) = r {
             eprintln!("coupler: history: {e:#}");

@@ -8,6 +8,9 @@ red = 10
 # Under this many hours left at the device's own drain (fit from the
 # history) the lamp turns amber whatever the percent. 0 turns it off.
 amber_hours = 8
+# One notification per device per discharge when it turns amber or red,
+# re-armed once it charges. Reconnects never notify.
+notify = true
 
 [headset]
 # Read an Arctis Nova Pro base station over hidraw.

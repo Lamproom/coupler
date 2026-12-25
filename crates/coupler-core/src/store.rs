@@ -36,6 +36,12 @@ CREATE TABLE events (
   what    TEXT NOT NULL
 );
 CREATE INDEX events_at ON events(at);
+", "
+CREATE TABLE alerts (
+  device   TEXT PRIMARY KEY,
+  at       INTEGER NOT NULL,
+  percent  INTEGER NOT NULL
+);
 "];
 
 pub struct Store {
@@ -187,6 +193,30 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The percent a device alerted at this discharge, if it did.
+    pub fn alerted(&self, device: &str) -> Result<Option<u8>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .prepare_cached("SELECT percent FROM alerts WHERE device = ?1")?
+            .query_row(params![device], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Remembers an alert, or forgets it (`None`: it charged).
+    pub fn set_alerted(&self, device: &str, alert: Option<(u64, u8)>) -> Result<()> {
+        match alert {
+            Some((at, percent)) => self.conn.execute(
+                "INSERT OR REPLACE INTO alerts (device, at, percent) VALUES (?1, ?2, ?3)",
+                params![device, at as i64, percent],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM alerts WHERE device = ?1", params![device])?,
+        };
+        Ok(())
+    }
+
     /// Every device the history has seen.
     pub fn device_ids(&self) -> Result<Vec<String>> {
         let mut st = self.conn.prepare_cached("SELECT id FROM devices ORDER BY id")?;
@@ -280,6 +310,21 @@ mod tests {
         // Reopening keeps the schema.
         drop(s);
         Store::open(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn alerts_survive_a_restart() {
+        let d = dir("alerts");
+        let path = d.join("h.db");
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.alerted("bt:aa").unwrap(), None);
+        s.set_alerted("bt:aa", Some((5, 24))).unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.alerted("bt:aa").unwrap(), Some(24));
+        s.set_alerted("bt:aa", None).unwrap();
+        assert_eq!(s.alerted("bt:aa").unwrap(), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

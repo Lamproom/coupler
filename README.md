@@ -53,6 +53,9 @@ away. Coupler replaces all of that with one daemon.
   from weeks of its readings, so the drawer says "19 days left, charge by
   3 Jan" and the lamp turns amber when a battery won't last the day (under
   8 hours left), whatever its percent.
+- **One notification per discharge.** When a battery turns amber, Coupler
+  tells your notification server (Telegraph) once, and not again until the
+  device has charged: no alert every morning when the mouse wakes up.
 - **The mouse costs nothing.** BlueZ and UPower announce every change on
   the system bus, so Coupler listens instead of polling. One mouse is one
   device, whichever of BlueZ or UPower saw it first.

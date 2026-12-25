@@ -3,6 +3,7 @@
 //! one list (`yard`), the headset's and the key lights' protocols, the
 //! history store, the socket protocol and the bar lines.
 
+pub mod alert;
 pub mod bar;
 pub mod config;
 pub mod elgato;

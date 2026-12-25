@@ -43,6 +43,9 @@ pub struct BatteryConfig {
     /// Under this many hours left (at the device's own drain) the lamp
     /// turns amber whatever the percent: it will not last the day. 0 is off.
     pub amber_hours: u16,
+    /// One notification per device per discharge when it turns amber or
+    /// red, through the desktop's notification server (Telegraph).
+    pub notify: bool,
 }
 
 impl Default for BatteryConfig {
@@ -51,6 +54,7 @@ impl Default for BatteryConfig {
             amber: 25,
             red: 10,
             amber_hours: 8,
+            notify: true,
         }
     }
 }

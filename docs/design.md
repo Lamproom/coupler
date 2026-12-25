@@ -174,6 +174,8 @@ SQLite in WAL mode at `~/.local/state/coupler/history.db`, migrated by
   and on each connect.
 - `events`: `connected` or `disconnected`, written on each change except
   the first sight of a device after the daemon starts.
+- `alerts` (version 2): the devices that sent their low-battery
+  notification this discharge, and the percent they sent it at.
 
 Lights are not recorded. Rows older than `[history] keep_days` (400) are
 pruned at start and once a day. The store has its own thread; the daemon
@@ -198,6 +200,18 @@ changes, and every device at start, and hands the fit to the yard
 date it reaches `red` (`charge by Tue`, within a fortnight), the tooltip
 with each device, and the lamp turns amber under `[battery] amber_hours`
 and shows the device that runs out first.
+
+## Alerts
+
+One notification per device per discharge (`alert.rs`), through
+`org.freedesktop.Notifications` on the session bus (Telegraph). A device
+alerts when it is connected, not charging and at the lamp's amber or red
+(a low percent, or under `amber_hours` left); urgency is critical at red,
+else normal. Then it stays quiet, through reconnects and restarts (the
+`alerts` table), until it charges: seen charging, or back with a higher
+percent than it alerted at. Reconnects never notify: they are in the
+drawer's Log. `[battery] notify = false` stops the notifications but keeps
+the bookkeeping, so turning them back on does not alert mid-discharge.
 
 ## Config
 

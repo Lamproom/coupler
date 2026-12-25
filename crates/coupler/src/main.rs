@@ -1,5 +1,6 @@
 //! `coupler`: the device daemon, the CLI and the waybar modules.
 
+mod alerts;
 mod cli;
 mod daemon;
 mod dbus;
