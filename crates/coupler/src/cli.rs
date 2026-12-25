@@ -230,7 +230,9 @@ fn watch(json: bool) -> Result<i32> {
             // starts.
             Err(_) if !waiting => {
                 waiting = true;
-                eprintln!("coupler: waiting for the daemon (systemctl --user start coupler.service)");
+                eprintln!(
+                    "coupler: waiting for the daemon (systemctl --user start coupler.service)"
+                );
             }
             Err(_) => {}
         }

@@ -20,8 +20,8 @@ use crate::config::{Config, LightConfig};
 use crate::forecast::Drain;
 use crate::headset::Reading;
 use crate::model::{
-    Confirm, Device, Drift, Kind, Level, LightState, Lights, Nearby, Pairing, PresetInfo,
-    Snapshot, Via,
+    Confirm, Device, Drift, Kind, Level, LightState, Lights, Nearby, Pairing, PresetInfo, Snapshot,
+    Via,
 };
 use crate::sources::{BtDevice, Props, UpDevice};
 use std::collections::{BTreeMap, HashMap};
@@ -498,10 +498,7 @@ impl Yard {
                 summary: p.summary(),
             })
             .collect();
-        let applied = self
-            .applied
-            .as_deref()
-            .and_then(|n| self.cfg.preset(n));
+        let applied = self.applied.as_deref().and_then(|n| self.cfg.preset(n));
         let drift = applied
             .map(|p| crate::elgato::drift(&self.cfg, p, &states))
             .unwrap_or_default()
@@ -535,7 +532,12 @@ impl Yard {
         let t = self.cfg.thresholds();
         let devices = self.last.clone();
         let calls = if self.cfg.calls.enabled {
-            crate::calls::warnings(&devices, self.call.as_ref(), &self.cfg.calls.kinds, self.now)
+            crate::calls::warnings(
+                &devices,
+                self.call.as_ref(),
+                &self.cfg.calls.kinds,
+                self.now,
+            )
         } else {
             vec![]
         };
@@ -835,7 +837,11 @@ mod tests {
         });
         y.refresh(1);
         let s = y.snapshot();
-        let headsets: Vec<&Device> = s.devices.iter().filter(|d| d.kind == Kind::Headset).collect();
+        let headsets: Vec<&Device> = s
+            .devices
+            .iter()
+            .filter(|d| d.kind == Kind::Headset)
+            .collect();
         assert_eq!(headsets.len(), 1);
         let h = headsets[0];
         assert_eq!(h.id, "hid:1038:12e0");
@@ -848,7 +854,14 @@ mod tests {
         y2.bluez_reset(y.bt.values().cloned().collect(), Some(true));
         y2.base_station(Some("Arctis Nova Pro"));
         y2.refresh(1);
-        assert_eq!(y2.snapshot().devices.iter().filter(|d| d.kind == Kind::Headset).count(), 2);
+        assert_eq!(
+            y2.snapshot()
+                .devices
+                .iter()
+                .filter(|d| d.kind == Kind::Headset)
+                .count(),
+            2
+        );
     }
 
     fn y_cfg() -> Config {
@@ -879,7 +892,14 @@ mod tests {
         y.refresh(1);
         // Not discovering: nothing to offer, and nothing unpaired listed.
         assert!(y.snapshot().pairing.nearby.is_empty());
-        assert_eq!(y.snapshot().devices.iter().filter(|d| d.via == Via::Bluetooth).count(), 1);
+        assert_eq!(
+            y.snapshot()
+                .devices
+                .iter()
+                .filter(|d| d.via == Via::Bluetooth)
+                .count(),
+            1
+        );
         y.set_discovering(true);
         let p = y.snapshot().pairing;
         assert_eq!(p.nearby.len(), 1);
@@ -893,7 +913,9 @@ mod tests {
         }));
         assert_eq!(y.snapshot().level, Level::Red);
         assert_eq!(
-            y.bt_by_path("/org/bluez/hci0/dev_AA_00_00_00_00_01").unwrap().1,
+            y.bt_by_path("/org/bluez/hci0/dev_AA_00_00_00_00_01")
+                .unwrap()
+                .1,
             "MX Keys"
         );
     }
@@ -969,7 +991,10 @@ mod tests {
         });
         y.refresh(3);
         let s = y.snapshot();
-        assert_eq!(s.device(&crate::headset::device_id()).unwrap().hours_left, None);
+        assert_eq!(
+            s.device(&crate::headset::device_id()).unwrap().hours_left,
+            None
+        );
         assert_eq!(s.lamp.as_deref(), Some(mouse));
     }
 

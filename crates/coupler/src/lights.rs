@@ -223,7 +223,10 @@ mod tests {
         };
         let (sets, what) = plan(&c, &LightAction::Custom(p), &[]).unwrap();
         assert_eq!(what, "tuned");
-        assert_eq!((sets[0].brightness, sets[1].brightness), (Some(40), Some(12)));
+        assert_eq!(
+            (sets[0].brightness, sets[1].brightness),
+            (Some(40), Some(12))
+        );
         assert!(sets.iter().all(|s| s.on && s.mireds == Some(300)));
     }
 

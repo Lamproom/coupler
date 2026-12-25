@@ -180,17 +180,33 @@ mod tests {
 
     #[test]
     fn reads_the_lamps() {
-        let l = logbook(r#"{"text":"x","class":["recording","meeting"],"alt":"recording"}"#).unwrap();
-        assert_eq!(l, set(&["logbook.meeting", "logbook.on-air", "logbook.recording"]));
+        let l =
+            logbook(r#"{"text":"x","class":["recording","meeting"],"alt":"recording"}"#).unwrap();
+        assert_eq!(
+            l,
+            set(&["logbook.meeting", "logbook.on-air", "logbook.recording"])
+        );
         let l = logbook(r#"{"class":["mic"],"alt":"mic"}"#).unwrap();
         assert_eq!(l, set(&["logbook.mic", "logbook.on-air"]));
-        assert!(logbook(r#"{"class":["dictating"]}"#).unwrap().contains("logbook.dictating"));
-        assert!(!logbook(r#"{"class":["dictating"]}"#).unwrap().contains("logbook.on-air"));
+        assert!(
+            logbook(r#"{"class":["dictating"]}"#)
+                .unwrap()
+                .contains("logbook.dictating")
+        );
+        assert!(
+            !logbook(r#"{"class":["dictating"]}"#)
+                .unwrap()
+                .contains("logbook.on-air")
+        );
         assert!(logbook(r#"{"class":["off"]}"#).unwrap().is_empty());
         assert!(logbook("nope").is_none());
         let l = layover(r#"{"text":"x","alt":"dark","class":"dark"}"#).unwrap();
         assert_eq!(l, set(&["layover.away", "layover.dark"]));
-        assert!(layover(r#"{"alt":"armed","class":"armed"}"#).unwrap().is_empty());
+        assert!(
+            layover(r#"{"alt":"armed","class":"armed"}"#)
+                .unwrap()
+                .is_empty()
+        );
         for t in TRIGGERS {
             assert!(matches!(source(t), "logbook" | "layover"));
         }
@@ -206,8 +222,14 @@ mod tests {
             Some(LightAction::Preset("camera".into()))
         );
         // Still on air: nothing new.
-        assert_eq!(f.update(&c, &set(&["logbook.on-air"]), true, Some("camera")), None);
-        assert_eq!(f.update(&c, &set(&[]), true, Some("camera")), Some(LightAction::Off));
+        assert_eq!(
+            f.update(&c, &set(&["logbook.on-air"]), true, Some("camera")),
+            None
+        );
+        assert_eq!(
+            f.update(&c, &set(&[]), true, Some("camera")),
+            Some(LightAction::Off)
+        );
     }
 
     #[test]
@@ -230,7 +252,10 @@ mod tests {
             Some(LightAction::Off)
         );
         // Away wins over a call.
-        assert_eq!(f.update(&c, &set(&["layover.away", "logbook.on-air"]), false, None), None);
+        assert_eq!(
+            f.update(&c, &set(&["layover.away", "logbook.on-air"]), false, None),
+            None
+        );
         assert_eq!(
             f.update(&c, &set(&[]), false, None),
             Some(LightAction::Preset("camera".into()))

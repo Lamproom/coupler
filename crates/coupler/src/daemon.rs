@@ -545,7 +545,11 @@ fn check_wear(d: &Shared, store: &Store, now: u64) {
             w.charge_now,
             paths::tilde(&paths::db_file())
         );
-        let fill = |a: &String| a.replace("{name}", &name).replace("{id}", &id).replace("{note}", &note);
+        let fill = |a: &String| {
+            a.replace("{name}", &name)
+                .replace("{id}", &id)
+                .replace("{note}", &note)
+        };
         let argv: Vec<String> = cmd.iter().map(fill).collect();
         match std::process::Command::new(&argv[0])
             .args(&argv[1..])

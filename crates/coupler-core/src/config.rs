@@ -462,7 +462,11 @@ mod tests {
         assert!(Config::parse("[[preset]]\nname = \"off\"").is_err());
         assert!(Config::parse("[lights]\ndefault = \"nope\"").is_err());
         assert!(Config::parse("[battery]\namber = 10\nred = 20").is_err());
-        assert!(Config::parse("[lights]\noff_when = [\"layover.gone\"]").unwrap_err().contains("not a trigger"));
+        assert!(
+            Config::parse("[lights]\noff_when = [\"layover.gone\"]")
+                .unwrap_err()
+                .contains("not a trigger")
+        );
     }
 
     #[test]

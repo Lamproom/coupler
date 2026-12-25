@@ -16,7 +16,9 @@ use crate::model::{Device, Kind, Level, Thresholds};
 pub enum Step {
     Nothing,
     /// Notify, and remember it alerted at this percent.
-    Alert { percent: u8 },
+    Alert {
+        percent: u8,
+    },
     /// It charged: forget the alert.
     Rearm,
 }
@@ -118,6 +120,9 @@ mod tests {
         );
         assert_eq!(urgency(&h, &t), 1);
         assert_eq!(urgency(&mouse(8, None), &t), 2);
-        assert_eq!(message(&mouse(8, None), &t).1, "Nearly empty. Charge it now.");
+        assert_eq!(
+            message(&mouse(8, None), &t).1,
+            "Nearly empty. Charge it now."
+        );
     }
 }

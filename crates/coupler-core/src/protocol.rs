@@ -215,7 +215,9 @@ impl Request {
                 BLUETOOTH_WAIT + Duration::from_secs(5)
             }
             // Pairing waits for the device, a passkey, then a connect.
-            Request::Pair { .. } => Duration::from_secs(60) + BLUETOOTH_WAIT + Duration::from_secs(5),
+            Request::Pair { .. } => {
+                Duration::from_secs(60) + BLUETOOTH_WAIT + Duration::from_secs(5)
+            }
             _ => Duration::from_secs(5),
         }
     }

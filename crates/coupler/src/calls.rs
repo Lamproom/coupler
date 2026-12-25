@@ -37,7 +37,9 @@ fn output(argv: &[String], timeout: Duration) -> Result<String, String> {
             Err(e) => return Err(e.to_string()),
         }
     }
-    reader.join().map_err(|_| "reading the agenda failed".to_string())
+    reader
+        .join()
+        .map_err(|_| "reading the agenda failed".to_string())
 }
 
 pub fn run(d: Shared) {

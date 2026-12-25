@@ -88,7 +88,12 @@ pub fn next_call(json: &str, now: u64, lookahead_ms: u64) -> Result<Option<Call>
 
 /// The devices that will not last `call`: of `kinds`, connected, not
 /// charging, with fewer hours left than until its end.
-pub fn warnings(devices: &[Device], call: Option<&Call>, kinds: &[Kind], now: u64) -> Vec<CallWarning> {
+pub fn warnings(
+    devices: &[Device],
+    call: Option<&Call>,
+    kinds: &[Kind],
+    now: u64,
+) -> Vec<CallWarning> {
     let Some(call) = call else {
         return vec![];
     };
@@ -132,7 +137,10 @@ mod tests {
         assert_eq!(c.uid, "c");
         assert_eq!(c.start, 1798122600 * S);
         // Running: still the call.
-        assert_eq!(next_call(AGENDA, 1798123000 * S, 0).unwrap().unwrap().uid, "c");
+        assert_eq!(
+            next_call(AGENDA, 1798123000 * S, 0).unwrap().unwrap().uid,
+            "c"
+        );
         // Too far ahead.
         assert!(next_call(AGENDA, now, 3600 * S).unwrap().is_none());
         assert!(next_call("[]", now, 1).unwrap().is_none());

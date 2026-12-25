@@ -402,7 +402,12 @@ impl Board {
         let was = self.view.replace(v);
         // Discovery runs while the Pair tab is open.
         if was != v && (v == View::Pair || was == View::Pair) && !self.shooting.get() {
-            self.send(Request::Discover { on: v == View::Pair }, Some("discover".into()));
+            self.send(
+                Request::Discover {
+                    on: v == View::Pair,
+                },
+                Some("discover".into()),
+            );
         }
         self.tabs.select(v);
         self.selected.set(None);
@@ -459,11 +464,7 @@ impl Board {
                 ("l", "lights"),
                 ("Esc", ""),
             ],
-            View::Pair => &[
-                ("j/k", "move"),
-                ("\u{23ce}", "pair"),
-                ("Esc", ""),
-            ],
+            View::Pair => &[("j/k", "move"), ("\u{23ce}", "pair"), ("Esc", "")],
             View::Log => &[("l", "lights"), ("Esc", "")],
         });
         let sig = format!(
@@ -659,10 +660,7 @@ impl Board {
             if let Some(by) = d.charge_by(&s.thresholds, now)
                 && by < now + 14 * 86_400_000
             {
-                sub.push(format!(
-                    "charge by {}",
-                    coupler_core::time::ahead(now, by)
-                ));
+                sub.push(format!("charge by {}", coupler_core::time::ahead(now, by)));
             }
         }
         text.append(&label(&sub.join(" \u{b7} "), &["sub"]));
@@ -765,11 +763,18 @@ impl Board {
         let n = drift.len();
         let save = gtk::Button::with_label(&format!(
             "Save {} to {preset}",
-            if n == 1 { "it".to_string() } else { n.to_string() }
+            if n == 1 {
+                "it".to_string()
+            } else {
+                n.to_string()
+            }
         ));
         save.add_css_class("flat-chip");
         save.set_sensitive(!busy);
-        describe(&save, &format!("Write these levels into the {preset} preset in config.toml"));
+        describe(
+            &save,
+            &format!("Write these levels into the {preset} preset in config.toml"),
+        );
         let lights: Vec<(String, coupler_core::model::LightState)> =
             drift.iter().map(|d| (d.light.clone(), d.state)).collect();
         let (w, name) = (Rc::downgrade(self), preset.to_string());
@@ -782,7 +787,11 @@ impl Board {
         row.append(&save);
         let back = gtk::Button::with_label(&format!(
             "Put {} back",
-            if n == 1 { "it".to_string() } else { n.to_string() }
+            if n == 1 {
+                "it".to_string()
+            } else {
+                n.to_string()
+            }
         ));
         back.add_css_class("flat-chip");
         back.set_sensitive(!busy);
@@ -851,7 +860,12 @@ impl Board {
             let (summary, warn, cfg) = (summary.clone(), warn.clone(), cfg.clone());
             move |p: &Preset| {
                 let mut parts = vec![];
-                for (role, v) in [("key", p.key), ("fill", p.fill), ("back", p.back), ("level", p.brightness)] {
+                for (role, v) in [
+                    ("key", p.key),
+                    ("fill", p.fill),
+                    ("back", p.back),
+                    ("level", p.brightness),
+                ] {
                     if let Some(v) = v {
                         parts.push(format!("{role} {v}"));
                     }
@@ -888,7 +902,12 @@ impl Board {
             let mut probe = start.clone();
             let v = slot(&mut probe, role.as_deref()).unwrap_or(20);
             let name = role.clone().unwrap_or_else(|| "level".into());
-            sliders.push((name, gtk::Scale::with_range(gtk::Orientation::Horizontal, 1.0, 100.0, 1.0), v as u16, 0));
+            sliders.push((
+                name,
+                gtk::Scale::with_range(gtk::Orientation::Horizontal, 1.0, 100.0, 1.0),
+                v as u16,
+                0,
+            ));
         }
         sliders.push((
             "temp".into(),
@@ -915,7 +934,11 @@ impl Board {
                 };
                 let v = sc.value().round();
                 let mut t = b.tune.borrow().clone().unwrap_or_else(|| {
-                    b.snap.borrow().as_ref().map(|s| b.tune_start(s)).unwrap_or_default()
+                    b.snap
+                        .borrow()
+                        .as_ref()
+                        .map(|s| b.tune_start(s))
+                        .unwrap_or_default()
                 });
                 match role.as_str() {
                     "temp" => t.mireds = Some(v as u16),
@@ -924,8 +947,9 @@ impl Board {
                 }
                 show(&t);
                 *b.tune.borrow_mut() = Some(t);
-                b.tuning_until
-                    .set(Some(std::time::Instant::now() + std::time::Duration::from_secs(3)));
+                b.tuning_until.set(Some(
+                    std::time::Instant::now() + std::time::Duration::from_secs(3),
+                ));
                 let seq = b.tune_gen.get() + 1;
                 b.tune_gen.set(seq);
                 let w = Rc::downgrade(&b);
@@ -934,7 +958,15 @@ impl Board {
                         && b.tune_gen.get() == seq
                         && let Some(t) = b.tune.borrow().clone()
                     {
-                        b.send(Request::Light { action: LightAction::Custom(Preset { name: String::new(), ..t }) }, Some("tune".into()));
+                        b.send(
+                            Request::Light {
+                                action: LightAction::Custom(Preset {
+                                    name: String::new(),
+                                    ..t
+                                }),
+                            },
+                            Some("tune".into()),
+                        );
                     }
                 });
             });
@@ -947,7 +979,11 @@ impl Board {
         let entry = gtk::Entry::new();
         entry.set_hexpand(true);
         entry.set_placeholder_text(Some("preset name"));
-        entry.set_text(if start.name.is_empty() { "custom" } else { &start.name });
+        entry.set_text(if start.name.is_empty() {
+            "custom"
+        } else {
+            &start.name
+        });
         save.append(&entry);
         let b = gtk::Button::with_label("Save as preset");
         b.add_css_class("flat-chip");
@@ -957,11 +993,18 @@ impl Board {
             if let Some(board) = w.upgrade() {
                 let name = entry.text().trim().to_string();
                 if name.is_empty() {
-                    board.notice.flash("Name the preset first", Tone::Error, Tone::Error.lasts());
+                    board
+                        .notice
+                        .flash("Name the preset first", Tone::Error, Tone::Error.lasts());
                     return;
                 }
                 let t = board.tune.borrow().clone().unwrap_or_else(|| {
-                    board.snap.borrow().as_ref().map(|s| board.tune_start(s)).unwrap_or_default()
+                    board
+                        .snap
+                        .borrow()
+                        .as_ref()
+                        .map(|s| board.tune_start(s))
+                        .unwrap_or_default()
                 });
                 board.save_preset(Preset { name, ..t });
             }
@@ -1046,16 +1089,17 @@ impl Board {
             let tile = gtk::Box::new(gtk::Orientation::Vertical, 6);
             tile.add_css_class("tile");
             tile.add_css_class("passkey");
-            tile.append(&label(&format!("Type this on {}, then Enter", c.name), &["name"]));
+            tile.append(&label(
+                &format!("Type this on {}, then Enter", c.name),
+                &["name"],
+            ));
             tile.append(&label(&c.passkey, &["passkey-digits"]));
             self.list.append(&tile);
         }
-        let busy = p.busy.clone().or_else(|| {
-            self.busy
-                .borrow()
-                .contains("pair")
-                .then(String::new)
-        });
+        let busy = p
+            .busy
+            .clone()
+            .or_else(|| self.busy.borrow().contains("pair").then(String::new));
         self.section(if p.discovering {
             "NEARBY \u{b7} LOOKING"
         } else {
@@ -1081,14 +1125,20 @@ impl Board {
             let name = label(&n.name, &["name"]);
             name.set_ellipsize(gtk::pango::EllipsizeMode::End);
             text.append(&name);
-            text.append(&label(&format!("{} \u{b7} not paired", n.kind.as_str()), &["sub"]));
+            text.append(&label(
+                &format!("{} \u{b7} not paired", n.kind.as_str()),
+                &["sub"],
+            ));
             row.append(&text);
             let this = busy.as_deref() == Some(n.address.as_str());
             let b = gtk::Button::with_label(if this { "Pairing\u{2026}" } else { "Pair" });
             b.add_css_class("flat-chip");
             b.set_valign(gtk::Align::Center);
             b.set_sensitive(busy.is_none());
-            describe(&b, &format!("Pair, trust and connect {} (\u{23ce})", n.name));
+            describe(
+                &b,
+                &format!("Pair, trust and connect {} (\u{23ce})", n.name),
+            );
             let (w, a) = (Rc::downgrade(self), n.address.clone());
             b.connect_clicked(move |_| {
                 if let Some(board) = w.upgrade() {

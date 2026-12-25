@@ -74,7 +74,10 @@ mod tests {
         )
         .unwrap();
         assert!(out.starts_with("# my lights\n"));
-        assert!(out.contains("key = 40\nfill = 11\nmireds = 300     # 344 turned skin orange\n"), "{out}");
+        assert!(
+            out.contains("key = 40\nfill = 11\nmireds = 300     # 344 turned skin orange\n"),
+            "{out}"
+        );
         let c = Config::parse(&out).unwrap();
         assert_eq!(c.preset("camera").unwrap().key, Some(40));
         assert_eq!(c.history.keep_days, 400);
@@ -97,7 +100,15 @@ mod tests {
         assert_eq!(c.preset.len(), 2);
         assert_eq!(c.preset("late").unwrap().fill, Some(6));
         // Into an empty file too.
-        let out = save_preset("", &Preset { name: "a".into(), key: Some(5), ..Default::default() }).unwrap();
+        let out = save_preset(
+            "",
+            &Preset {
+                name: "a".into(),
+                key: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(Config::parse(&out).unwrap().preset.len(), 1);
     }
 

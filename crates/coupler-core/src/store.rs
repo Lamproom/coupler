@@ -14,7 +14,8 @@ use rusqlite::{Connection, OpenFlags, params};
 use std::path::Path;
 
 /// The schema, one migration per version.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
 CREATE TABLE devices (
   id          TEXT PRIMARY KEY,
   kind        TEXT NOT NULL,
@@ -36,18 +37,21 @@ CREATE TABLE events (
   what    TEXT NOT NULL
 );
 CREATE INDEX events_at ON events(at);
-", "
+",
+    "
 CREATE TABLE alerts (
   device   TEXT PRIMARY KEY,
   at       INTEGER NOT NULL,
   percent  INTEGER NOT NULL
 );
-", "
+",
+    "
 CREATE TABLE wear_reported (
   device  TEXT PRIMARY KEY,
   at      INTEGER NOT NULL
 );
-"];
+",
+];
 
 pub struct Store {
     conn: Connection,
@@ -246,7 +250,9 @@ impl Store {
 
     /// Every device the history has seen.
     pub fn device_ids(&self) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached("SELECT id FROM devices ORDER BY id")?;
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT id FROM devices ORDER BY id")?;
         let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
