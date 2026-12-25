@@ -24,12 +24,12 @@ fn source(name: &str) -> Option<(PathBuf, &'static str, fn(&str) -> Option<BTree
         "logbook" => Some((
             runtime().join("logbook/logbook.sock"),
             "{\"cmd\":\"subscribe\",\"kind\":\"bar\"}\n",
-            follow::logbook,
+            follow::logbook as fn(&str) -> Option<BTreeSet<String>>,
         )),
         "layover" => Some((
             runtime().join("layover/daemon.sock"),
             "{\"cmd\":\"watch\"}\n",
-            follow::layover,
+            follow::layover as fn(&str) -> Option<BTreeSet<String>>,
         )),
         _ => None,
     }
@@ -60,10 +60,10 @@ fn reader(d: Shared, name: &'static str, tx: mpsc::Sender<(&'static str, BTreeSe
         {
             for line in BufReader::new(s).lines() {
                 let Ok(line) = line else { break };
-                if let Some(t) = parse(&line) {
-                    if tx.send((name, t)).is_err() {
-                        return;
-                    }
+                if let Some(t) = parse(&line)
+                    && tx.send((name, t)).is_err()
+                {
+                    return;
                 }
                 if !wanted(&d).contains(name) {
                     break;

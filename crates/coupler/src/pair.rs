@@ -202,6 +202,7 @@ pub fn pair(d: &Shared, address: &str) -> Result<()> {
         .bt_path(address)
         .map(String::from)
         .ok_or_else(|| anyhow!("BlueZ no longer sees {address}"))?;
+    let started = Instant::now();
     update(d, |y| y.set_pair_busy(Some(address.to_ascii_uppercase())));
     refresh(&mut d.lock());
     let r = (|| -> Result<()> {
@@ -251,7 +252,6 @@ pub fn pair(d: &Shared, address: &str) -> Result<()> {
         );
         r
     })();
-    let started = Instant::now();
     update(d, |y| {
         y.set_pair_busy(None);
         y.set_display(None);

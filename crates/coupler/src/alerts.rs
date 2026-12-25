@@ -8,13 +8,14 @@ use std::time::Duration;
 use zbus::Connection;
 use zbus::zvariant::Value;
 
+#[derive(Default)]
 pub struct Notifier {
     conn: Option<Connection>,
 }
 
 impl Notifier {
     pub fn new() -> Notifier {
-        Notifier { conn: None }
+        Notifier::default()
     }
 
     fn conn(&mut self) -> Result<&Connection> {
