@@ -85,6 +85,11 @@ pub enum Request {
     Disconnect {
         id: String,
     },
+    /// Writes a preset into config.toml: the settings it carries replace
+    /// that preset's, or it is added.
+    SavePreset {
+        preset: crate::config::Preset,
+    },
     /// Stops the daemon, for `coupler restart`.
     Quit,
 }

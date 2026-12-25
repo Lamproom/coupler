@@ -113,6 +113,16 @@ its levels for the next on. Toggle is off when any light is on, else the
 default preset. The lights' `preset` in the snapshot is the first preset whose
 levels and mireds match every lit light exactly, or none.
 
+Coupler remembers the preset it last set (`applied`; at start, the one the
+lights are found on). A lit light that no longer matches it (changed from
+the Elgato app or its buttons) is `drift` in the snapshot, caught at the
+next poll. The Lights tab shows it with **Save to PRESET**, which writes
+the drifted lights' levels and mireds into that preset (`save_preset`),
+and **Put back**, which applies the preset again. Writing the config
+(`config_edit.rs`) uses `toml_edit`, so comments and order stay; a
+symlinked config has the file it points at rewritten, and a result that
+would not load is refused.
+
 ## Socket protocol
 
 Newline-delimited JSON over the socket, one request per connection except
@@ -128,6 +138,7 @@ when there is something to say, `message`:
 | `hide` | | `ok` |
 | `light` | `action`: `on`, `off`, `toggle` or `{"preset":"NAME"}` | `ok` and a `message` |
 | `connect`, `disconnect` | `id` (`bt:...`) | `ok` and a `message` once BlueZ answers |
+| `save_preset` | `preset`: `name` and any of `key`, `fill`, `back`, `brightness`, `mireds` | `ok` once config.toml is written |
 | `quit` | | `ok`, then the daemon exits |
 
 A `bar` subscriber gets its waybar line at once and again only when it

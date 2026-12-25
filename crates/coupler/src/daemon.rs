@@ -375,6 +375,17 @@ fn handle(d: Shared, stream: Stream) {
                     Err(_) => Reply::err("the lights did not answer in time"),
                 }
             }
+            Request::SavePreset { preset } => match save_preset(&preset) {
+                Ok(()) => {
+                    // The lights are on it now.
+                    d.lock().yard.set_applied(Some(preset.name.clone()));
+                    Reply {
+                        message: Some(format!("saved {}", preset.name)),
+                        ..Reply::ok()
+                    }
+                }
+                Err(e) => Reply::err(e),
+            },
             Request::Connect { id } => connect(&d, &id, true),
             Request::Disconnect { id } => connect(&d, &id, false),
         };
@@ -385,6 +396,27 @@ fn handle(d: Shared, stream: Stream) {
             return;
         }
     }
+}
+
+/// Writes a preset into config.toml, keeping its comments. A stowed
+/// symlink stays a symlink: the file it points at is rewritten (through a
+/// temporary file beside it). The config watch applies it.
+fn save_preset(p: &coupler_core::config::Preset) -> Result<(), String> {
+    let link = paths::config_file();
+    let file = std::fs::canonicalize(&link).unwrap_or(link);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
+    };
+    let out = coupler_core::config_edit::save_preset(&text, p)?;
+    if let Some(dir) = file.parent() {
+        let _ = paths::private_dir(dir);
+    }
+    let tmp = file.with_extension("toml.coupler-tmp");
+    std::fs::write(&tmp, out)
+        .and_then(|_| std::fs::rename(&tmp, &file))
+        .map_err(|e| format!("cannot write {}: {e}", file.display()))
 }
 
 /// How often the history is pruned while the daemon runs.

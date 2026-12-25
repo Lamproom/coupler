@@ -669,6 +669,82 @@ impl Board {
         self.render();
     }
 
+    /// Lights changed outside Coupler (the Elgato app): keep what they are
+    /// now as the preset, or put the preset back.
+    fn drift_tile(self: &Rc<Self>, preset: &str, drift: &[coupler_core::model::Drift]) {
+        let busy = self.lights_busy.get();
+        let tile = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        tile.add_css_class("tile");
+        tile.add_css_class("drift");
+        tile.add_css_class("caution");
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.append(&label("Changed outside Coupler", &["name"]));
+        let what: Vec<String> = drift
+            .iter()
+            .map(|d| {
+                format!(
+                    "{} {}% {}K",
+                    d.name,
+                    d.state.brightness,
+                    coupler_core::config::kelvin(d.state.mireds)
+                )
+            })
+            .collect();
+        let sub = label(&format!("{}, not {preset}", what.join(", ")), &["sub"]);
+        sub.set_wrap(true);
+        text.append(&sub);
+        tile.append(&text);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let n = drift.len();
+        let save = gtk::Button::with_label(&format!(
+            "Save {} to {preset}",
+            if n == 1 { "it".to_string() } else { n.to_string() }
+        ));
+        save.add_css_class("flat-chip");
+        save.set_sensitive(!busy);
+        describe(&save, &format!("Write these levels into the {preset} preset in config.toml"));
+        let lights: Vec<(String, coupler_core::model::LightState)> =
+            drift.iter().map(|d| (d.light.clone(), d.state)).collect();
+        let (w, name) = (Rc::downgrade(self), preset.to_string());
+        save.connect_clicked(move |_| {
+            if let Some(board) = w.upgrade() {
+                let p = coupler_core::elgato::preset_from(&board.cfg.borrow(), &name, &lights);
+                board.save_preset(p);
+            }
+        });
+        row.append(&save);
+        let back = gtk::Button::with_label(&format!(
+            "Put {} back",
+            if n == 1 { "it".to_string() } else { n.to_string() }
+        ));
+        back.add_css_class("flat-chip");
+        back.set_sensitive(!busy);
+        describe(&back, &format!("Set the lights to {preset} again (Enter)"));
+        let (w, name) = (Rc::downgrade(self), preset.to_string());
+        back.connect_clicked(move |_| {
+            if let Some(board) = w.upgrade() {
+                board.light_action(LightAction::Preset(name.clone()));
+            }
+        });
+        row.append(&back);
+        tile.append(&row);
+        self.push_tile(format!("preset:{preset}"), &tile);
+    }
+
+    fn save_preset(self: &Rc<Self>, preset: coupler_core::config::Preset) {
+        if self.lights_busy.replace(true) {
+            return;
+        }
+        self.notice.flash(
+            &format!("Saved to {} in config.toml", preset.name),
+            Tone::Info,
+            Tone::Info.lasts(),
+        );
+        self.send(Request::SavePreset { preset }, None);
+        self.rendered.borrow_mut().clear();
+        self.render();
+    }
+
     fn build_lights(self: &Rc<Self>, s: &Snapshot) {
         widgets::clear(&self.list);
         self.tiles.borrow_mut().clear();
@@ -734,6 +810,9 @@ impl Board {
         });
         switch.append(&b);
         self.push_tile("switch".into(), &switch);
+        if let (Some(preset), false) = (&l.applied, l.drift.is_empty()) {
+            self.drift_tile(preset, &l.drift);
+        }
 
         if !l.presets.is_empty() {
             self.section("PRESETS");

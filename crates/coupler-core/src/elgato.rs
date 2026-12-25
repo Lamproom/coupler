@@ -105,6 +105,51 @@ pub fn matching_preset<'a>(
     })
 }
 
+/// The lit lights that no longer match `preset` (changed from the Elgato
+/// app or the light's buttons), with what they are now.
+pub fn drift(
+    cfg: &Config,
+    preset: &Preset,
+    states: &[(String, Option<LightState>)],
+) -> Vec<(String, LightState)> {
+    states
+        .iter()
+        .filter_map(|(name, st)| {
+            let st = st.filter(|s| s.on)?;
+            let l = cfg.light.iter().find(|l| &l.name == name)?;
+            let want = preset_set(l, preset);
+            let off = want.brightness.is_some_and(|b| b != st.brightness)
+                || want.mireds.is_some_and(|m| m != st.mireds);
+            off.then(|| (name.clone(), st))
+        })
+        .collect()
+}
+
+/// `preset` with the levels the drifted lights have now: what Save to the
+/// preset writes. A light without a role sets `brightness`.
+pub fn preset_from(cfg: &Config, name: &str, lights: &[(String, LightState)]) -> Preset {
+    let mut p = Preset {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    for (light, st) in lights {
+        let role = cfg
+            .light
+            .iter()
+            .find(|l| &l.name == light)
+            .and_then(|l| l.role.as_deref());
+        let slot = match role {
+            Some("key") => &mut p.key,
+            Some("fill") => &mut p.fill,
+            Some("back") => &mut p.back,
+            _ => &mut p.brightness,
+        };
+        *slot = Some(st.brightness.clamp(1, 100));
+        p.mireds = Some(st.mireds.clamp(143, 344));
+    }
+    p
+}
+
 /// One HTTP exchange with a light. `body` makes it a PUT.
 pub fn request(light: &LightConfig, body: Option<&str>) -> Result<String> {
     let addr = (light.address.as_str(), light.port)

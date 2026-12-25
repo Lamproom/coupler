@@ -115,7 +115,15 @@ fn apply(d: &Shared, cfg: &Config, action: &LightAction) -> Result<String, Strin
         elgato::put(l, &set)
     });
     let mut failed = vec![];
+    // The preset they are on now, to catch later changes made elsewhere.
+    let applied = cfg
+        .preset(&what)
+        .filter(|_| pairs.iter().any(|(_, s)| s.on))
+        .map(|p| p.name.clone());
     update(d, |y| {
+        if applied.is_some() {
+            y.set_applied(applied);
+        }
         for (l, r) in lights.iter().zip(&results) {
             match r {
                 Ok(s) => y.light(&l.name, Some(*s)),

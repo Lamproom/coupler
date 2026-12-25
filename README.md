@@ -68,7 +68,9 @@ away. Coupler replaces all of that with one daemon.
   headset's battery and whether it is on are in the lamp and the drawer.
 - **Key lights from one file.** Your presets live in one TOML file with
   the lights' addresses, and `coupler light camera` sets them. A right-click
-  on the lamp turns the lights on to your default preset or off.
+  on the lamp turns the lights on to your default preset or off. Change a
+  light from the Elgato app and the Lights tab notices: save its levels
+  into the preset, or put the preset back.
 - **History from day one.** Every battery reading and every connect and
   disconnect goes into SQLite and stays for 400 days, so time left and wear
   (0.2 and 0.3) have something to fit.

@@ -19,7 +19,7 @@
 use crate::config::{Config, LightConfig};
 use crate::forecast::Drain;
 use crate::headset::Reading;
-use crate::model::{Device, Kind, Level, LightState, Lights, PresetInfo, Snapshot, Via};
+use crate::model::{Device, Drift, Kind, Level, LightState, Lights, PresetInfo, Snapshot, Via};
 use crate::sources::{BtDevice, Props, UpDevice};
 use std::collections::{BTreeMap, HashMap};
 
@@ -64,6 +64,8 @@ pub struct Yard {
     call: Option<crate::calls::Call>,
     /// When the last refresh ran.
     now: u64,
+    /// The preset Coupler last set, to catch lights changed outside it.
+    applied: Option<String>,
 }
 
 impl Yard {
@@ -202,6 +204,11 @@ impl Yard {
         }
     }
 
+    /// Coupler set the lights to this preset.
+    pub fn set_applied(&mut self, preset: Option<String>) {
+        self.applied = preset;
+    }
+
     pub fn light_states(&self) -> Vec<(String, Option<LightState>)> {
         self.lights
             .iter()
@@ -327,6 +334,12 @@ impl Yard {
     /// refresh.
     pub fn refresh(&mut self, now: u64) -> Vec<Change> {
         self.now = now;
+        // Found on a preset at the start (or after a restart): that is the
+        // one they should stay on.
+        if self.applied.is_none() {
+            self.applied = crate::elgato::matching_preset(&self.cfg, &self.light_states())
+                .map(|p| p.name.clone());
+        }
         let mut devices = self.merged();
         let mut changes = vec![];
         for d in &mut devices {
@@ -396,7 +409,29 @@ impl Yard {
                 summary: p.summary(),
             })
             .collect();
+        let applied = self
+            .applied
+            .as_deref()
+            .and_then(|n| self.cfg.preset(n));
+        let drift = applied
+            .map(|p| crate::elgato::drift(&self.cfg, p, &states))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(light, state)| Drift {
+                name: self
+                    .cfg
+                    .light
+                    .iter()
+                    .find(|l| l.name == light)
+                    .map(light_name)
+                    .unwrap_or_else(|| light.clone()),
+                light,
+                state,
+            })
+            .collect();
         Lights {
+            applied: applied.map(|p| p.name.clone()),
+            drift,
             configured: self.lights.len(),
             reachable: states.iter().filter(|(_, s)| s.is_some()).count(),
             on: states.iter().any(|(_, s)| s.is_some_and(|s| s.on)),
@@ -788,10 +823,24 @@ mod tests {
         assert_eq!(s.lights.preset.as_deref(), Some("camera"));
         // The lights sort last, after everything with a battery.
         assert_eq!(s.devices.last().unwrap().kind, Kind::Lights);
-        // A brightness change outside Coupler is a change.
+        // A brightness change outside Coupler is a change, and drift from
+        // the preset they were found on.
         y.light("left", on(52));
         assert_eq!(y.refresh(2).len(), 1);
-        assert_eq!(y.snapshot().lights.preset, None);
+        let l = y.snapshot().lights;
+        assert_eq!(l.preset, None);
+        assert_eq!(l.applied.as_deref(), Some("camera"));
+        assert_eq!(l.drift.len(), 1);
+        assert_eq!(l.drift[0].light, "left");
+        assert_eq!(l.drift[0].name, "Left light");
+        assert_eq!(l.drift[0].state.brightness, 52);
+        // Put back: no drift.
+        y.light("left", on(36));
+        y.refresh(3);
+        assert!(y.snapshot().lights.drift.is_empty());
+        // Coupler set evening: now camera levels are drift.
+        y.set_applied(Some("evening".into()));
+        assert_eq!(y.snapshot().lights.drift.len(), 2);
     }
 
     #[test]

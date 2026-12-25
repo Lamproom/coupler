@@ -265,6 +265,22 @@ pub struct Lights {
     /// The preset `coupler light on` and the toggle use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_preset: Option<String>,
+    /// The preset Coupler last set (or found the lights on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<String>,
+    /// Lit lights that no longer match `applied`: changed outside Coupler.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drift: Vec<Drift>,
+}
+
+/// A light changed outside Coupler, and what it is now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Drift {
+    /// Its config name (`left`).
+    pub light: String,
+    /// What to show (`Left light`).
+    pub name: String,
+    pub state: LightState,
 }
 
 /// Everything the bar, the drawer and the CLI read from the daemon.

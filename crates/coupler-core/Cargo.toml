@@ -14,6 +14,8 @@ bar-anchor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+# Writes a preset back into the config, keeping its comments.
+toml_edit = "0.25"
 anyhow.workspace = true
 libc.workspace = true
 # The history: one SQLite file, built in so every machine has the same one.

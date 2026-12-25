@@ -7,6 +7,7 @@ pub mod alert;
 pub mod bar;
 pub mod calls;
 pub mod config;
+pub mod config_edit;
 pub mod elgato;
 pub mod forecast;
 pub mod headset;
