@@ -15,7 +15,7 @@ pub fn main() -> glib::ExitCode {
         return glib::ExitCode::SUCCESS;
     }
     let app = boot::application("io.github.nathanielinman.Coupler");
-    // `--shot <png> <snapshot.json> [devices|lights|log]`: draws the drawer
+    // `--shot <png> <snapshot.json> [devices|lights|pair|log]`: draws the drawer
     // for a saved snapshot into a PNG and exits, in a plain window, without
     // the daemon. A snapshot may carry a `log` list for the Log view.
     let args: Vec<String> = std::env::args().collect();

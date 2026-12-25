@@ -41,8 +41,10 @@ change it there and copy it back. Turn it on once per clone with
 `git config core.hooksPath .githooks`.
 
 To look at the drawer without a daemon:
-`coupler-board --shot out.png snapshot.json [devices|lights|log]` draws it
-into a plain window and saves a PNG (`tools/sample.py` writes a snapshot).
+`coupler-board --shot out.png snapshot.json [devices|lights|pair|log]` draws it
+into a plain window and saves a PNG (`tools/sample.py` writes a snapshot);
+`tools/shot.sh` does the same under GTK's broadway backend, with no
+window on the desktop at all.
 The window has the app id `io.github.nathanielinman.Coupler`: on Nate's
 desktop put it on workspace 10 with a Hyprland window rule first, and turn
 the rule off afterward.
