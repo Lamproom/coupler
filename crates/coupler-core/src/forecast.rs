@@ -76,7 +76,7 @@ pub fn fit(readings: &[Reading]) -> Option<Drain> {
     }
     close(&mut first, &mut last);
     let hours = ms as f64 / 3_600_000.0;
-    (drop >= MIN_DROP && hours >= MIN_HOURS).then(|| Drain {
+    (drop >= MIN_DROP && hours >= MIN_HOURS).then_some(Drain {
         per_hour: drop / hours,
         hours,
     })
@@ -102,7 +102,7 @@ pub fn charge_hours(readings: &[Reading]) -> Option<f64> {
             _ => {}
         }
     }
-    (gained >= 20.0).then(|| ms as f64 / 3_600_000.0 * 100.0 / gained)
+    (gained >= 20.0).then_some(ms as f64 / 3_600_000.0 * 100.0 / gained)
 }
 
 /// A battery that is wearing: it drains faster and charges slower than it
