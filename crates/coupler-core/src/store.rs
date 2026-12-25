@@ -42,6 +42,11 @@ CREATE TABLE alerts (
   at       INTEGER NOT NULL,
   percent  INTEGER NOT NULL
 );
+", "
+CREATE TABLE wear_reported (
+  device  TEXT PRIMARY KEY,
+  at      INTEGER NOT NULL
+);
 "];
 
 pub struct Store {
@@ -215,6 +220,28 @@ impl Store {
                 .execute("DELETE FROM alerts WHERE device = ?1", params![device])?,
         };
         Ok(())
+    }
+
+    /// Whether a device's wear was reported already.
+    pub fn wear_reported(&self, device: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM wear_reported WHERE device = ?1")?
+            .exists(params![device])?)
+    }
+
+    pub fn set_wear_reported(&self, device: &str, at: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO wear_reported (device, at) VALUES (?1, ?2)",
+            params![device, at as i64],
+        )?;
+        Ok(())
+    }
+
+    /// A device's wear over the last months, if it is wearing.
+    pub fn wear(&self, device: &str, now: u64) -> Result<Option<crate::forecast::Wear>> {
+        let since = now.saturating_sub(crate::forecast::WEAR_SPAN_MS);
+        Ok(crate::forecast::wear(&self.readings(device, since)?, now))
     }
 
     /// Every device the history has seen.

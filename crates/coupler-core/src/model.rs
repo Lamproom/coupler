@@ -125,6 +125,10 @@ pub struct Device {
     /// history only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hours_left: Option<f64>,
+    /// How much faster it drains than months ago, in percent, when its
+    /// battery is wearing (`forecast::wear`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wear_percent: Option<u16>,
 }
 
 impl Device {

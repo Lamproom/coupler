@@ -76,6 +76,9 @@ away. Coupler replaces all of that with one daemon.
   [Logbook](https://github.com/Lamproom/logbook) is on air, and the lights
   go off while [Layover](https://github.com/Lamproom/layover)'s saver or
   dark runs, then back as they were.
+- **Wear, from the same history.** When a battery drains a fifth faster
+  and charges a fifth slower than it did months ago, the drawer says so and
+  `[battery] wear_command` can file a task about it.
 - **History from day one.** Every battery reading and every connect and
   disconnect goes into SQLite and stays for 400 days, so time left and wear
   (0.2 and 0.3) have something to fit.

@@ -454,6 +454,7 @@ fn store_thread(d: Shared, store: Store, rx: mpsc::Receiver<StoreOp>) {
         refit(&ids, now_ms());
     }
     let mut notifier = crate::alerts::Notifier::new();
+    check_wear(&d, &store, now_ms());
     for op in rx {
         let r = match op {
             StoreOp::Record(changes, now) => {
@@ -469,12 +470,80 @@ fn store_thread(d: Shared, store: Store, rx: mpsc::Receiver<StoreOp>) {
                 alert(&d, &store, &mut notifier, &ids, now);
                 r
             }
-            StoreOp::Prune(before) => store.prune(before).map(|_| ()),
+            StoreOp::Prune(before) => {
+                check_wear(&d, &store, now_ms());
+                store.prune(before).map(|_| ())
+            }
         };
         if let Err(e) = r {
             eprintln!("coupler: history: {e:#}");
         }
     }
+}
+
+/// Wear, at start and once a day: shown on the device, and reported once
+/// through `[battery] wear_command` (Nate's files a Waybill task).
+fn check_wear(d: &Shared, store: &Store, now: u64) {
+    let Ok(ids) = store.device_ids() else {
+        return;
+    };
+    let (cmd, names) = {
+        let st = d.lock();
+        let names: std::collections::HashMap<String, String> = st
+            .yard
+            .devices()
+            .iter()
+            .map(|x| (x.id.clone(), x.name.clone()))
+            .collect();
+        (st.yard.config().battery.wear_command.clone(), names)
+    };
+    let mut found = vec![];
+    for id in ids {
+        let w = match store.wear(&id, now) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("coupler: history: {e:#}");
+                continue;
+            }
+        };
+        let percent = w.map(|w| ((w.drain_now / w.drain_then - 1.0) * 100.0).round() as u16);
+        found.push((id.clone(), percent));
+        let Some(w) = w else { continue };
+        if cmd.is_empty() || store.wear_reported(&id).unwrap_or(true) {
+            continue;
+        }
+        let name = names.get(&id).cloned().unwrap_or_else(|| id.clone());
+        let note = format!(
+            "Coupler sees {name}'s battery wearing ({id}). Over the last 180 days it went from \
+             {:.1}% to {:.1}% a day of drain, and from {:.1} to {:.1} hours for a full charge \
+             (first 60 days against the last 60). History: {}.",
+            w.drain_then,
+            w.drain_now,
+            w.charge_then,
+            w.charge_now,
+            paths::tilde(&paths::db_file())
+        );
+        let fill = |a: &String| a.replace("{name}", &name).replace("{id}", &id).replace("{note}", &note);
+        let argv: Vec<String> = cmd.iter().map(fill).collect();
+        match std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .status()
+        {
+            Ok(s) if s.success() => {
+                eprintln!("coupler: reported {name}'s battery wear");
+                let _ = store.set_wear_reported(&id, now);
+            }
+            Ok(s) => eprintln!("coupler: wear_command exited with {s}"),
+            Err(e) => eprintln!("coupler: cannot run wear_command: {e}"),
+        }
+    }
+    update(d, |y| {
+        for (id, p) in &found {
+            y.set_wear(id, *p);
+        }
+    });
 }
 
 /// One low-battery notification per device per discharge: the store keeps

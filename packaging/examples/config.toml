@@ -11,6 +11,11 @@ amber_hours = 8
 # One notification per device per discharge when it turns amber or red,
 # re-armed once it charges. Reconnects never notify.
 notify = true
+# Run once per device when its battery starts wearing (drain per day and
+# charge time both up a fifth over months). {name}, {id} and {note} are
+# filled in. Empty is off. For example, to file a Waybill task:
+# wear_command = ["waybill", "add", "--project", "coupler", "--note", "{note}", "--", "Check {name} battery wear"]
+wear_command = []
 
 [calls]
 # Warn when the headset or the mouse won't last the next call on the

@@ -217,6 +217,8 @@ SQLite in WAL mode at `~/.local/state/coupler/history.db`, migrated by
   the first sight of a device after the daemon starts.
 - `alerts` (version 2): the devices that sent their low-battery
   notification this discharge, and the percent they sent it at.
+- `wear_reported` (version 3): the devices whose wear `wear_command` has
+  reported.
 
 Lights are not recorded. Rows older than `[history] keep_days` (400) are
 pruned at start and once a day. The store has its own thread; the daemon
@@ -241,6 +243,18 @@ changes, and every device at start, and hands the fit to the yard
 date it reaches `red` (`charge by Tue`, within a fortnight), the tooltip
 with each device, and the lamp turns amber under `[battery] amber_hours`
 and shows the device that runs out first.
+
+## Wear
+
+At start and once a day the store thread compares each device's first 60
+days of the last 180 with its last 60 (`forecast::wear`): drain per day
+(the time-left fit) and hours for a full charge (`charge_hours`: from the
+first charging reading to the one that stops or reaches 100%, over the
+percent gained). Both up by a fifth is wear: the device tile says
+"battery wearing: drains N% faster", and `[battery] wear_command` runs
+once per device (`wear_reported`, version 3 of the store), with `{name}`,
+`{id}` and `{note}` (the numbers) filled in. Nate's config files a Waybill
+task with it.
 
 ## Alerts
 

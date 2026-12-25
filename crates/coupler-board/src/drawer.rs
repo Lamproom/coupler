@@ -615,6 +615,9 @@ impl Board {
         if d.charging == Some(true) {
             sub.push("charging".into());
         }
+        if let Some(w) = d.wear_percent {
+            sub.push(format!("battery wearing: drains {w}% faster"));
+        }
         if let Some(h) = d.hours_left {
             sub.push(format!("{} left", coupler_core::forecast::words(h)));
             // A date is worth reading within a fortnight.

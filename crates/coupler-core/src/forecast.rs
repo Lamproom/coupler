@@ -82,6 +82,68 @@ pub fn fit(readings: &[Reading]) -> Option<Drain> {
     })
 }
 
+/// Hours a full charge takes, averaged over the charges in `readings`:
+/// from the first reading that says charging to the first that says it
+/// stopped (or reached 100%), over the percent gained. `None` without a
+/// charge of at least 20%.
+pub fn charge_hours(readings: &[Reading]) -> Option<f64> {
+    let (mut gained, mut ms) = (0.0f64, 0u64);
+    let mut start: Option<Reading> = None;
+    for r in readings {
+        match (start, r.charging == Some(true)) {
+            (None, true) => start = Some(*r),
+            (Some(s), charging) if !charging || r.percent >= 100 => {
+                if r.percent > s.percent && r.at > s.at {
+                    gained += (r.percent - s.percent) as f64;
+                    ms += r.at - s.at;
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    (gained >= 20.0).then(|| ms as f64 / 3_600_000.0 * 100.0 / gained)
+}
+
+/// A battery that is wearing: it drains faster and charges slower than it
+/// did months ago, both by at least a fifth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wear {
+    /// Percent per day, then and now.
+    pub drain_then: f64,
+    pub drain_now: f64,
+    /// Hours for a full charge, then and now.
+    pub charge_then: f64,
+    pub charge_now: f64,
+}
+
+/// How far back wear looks, and how long each end of it is.
+pub const WEAR_SPAN_MS: u64 = 180 * 86_400_000;
+const WEAR_END_MS: u64 = 60 * 86_400_000;
+
+/// Compares the first and last 60 days of the last 180: wear when drain
+/// per day and charge time both climbed by a fifth.
+pub fn wear(readings: &[Reading], now: u64) -> Option<Wear> {
+    let from = now.saturating_sub(WEAR_SPAN_MS);
+    let then: Vec<Reading> = readings
+        .iter()
+        .filter(|r| r.at >= from && r.at < from + WEAR_END_MS)
+        .copied()
+        .collect();
+    let recent: Vec<Reading> = readings
+        .iter()
+        .filter(|r| r.at >= now.saturating_sub(WEAR_END_MS))
+        .copied()
+        .collect();
+    let w = Wear {
+        drain_then: fit(&then)?.per_hour * 24.0,
+        drain_now: fit(&recent)?.per_hour * 24.0,
+        charge_then: charge_hours(&then)?,
+        charge_now: charge_hours(&recent)?,
+    };
+    (w.drain_now >= w.drain_then * 1.2 && w.charge_now >= w.charge_then * 1.2).then_some(w)
+}
+
 /// `40 minutes`, `5 hours`, `3 days`: how long, in the largest unit that
 /// reads naturally.
 pub fn words(hours: f64) -> String {
@@ -160,6 +222,43 @@ mod tests {
         // A day, not enough drop.
         assert!(fit(&[r(0, 100, None), r(1, 95, None), r(40, 90, None)]).is_none());
         assert!(fit(&[r(0, 100, None), r(1, 95, None), r(40, 85, None)]).is_some());
+    }
+
+    #[test]
+    fn charges_and_wear() {
+        // 20 to 100 in 2 hours: 2.5 hours a full charge.
+        let rs = vec![
+            r(0, 20, Some(true)),
+            r(1, 60, Some(true)),
+            r(2, 100, Some(true)),
+            r(3, 100, Some(false)),
+        ];
+        assert!((charge_hours(&rs).unwrap() - 2.5).abs() < 1e-9);
+        assert!(charge_hours(&rs[..2]).is_none());
+        // A month of use 180 days ago, and one now that drains and
+        // charges 50% slower.
+        let day = 24;
+        let month = |start: u64, step_hours: u64, charge_hours: u64| {
+            let mut v = vec![r(start, 100, Some(false))];
+            for i in 1..=8u64 {
+                v.push(r(start + i * step_hours, 100 - 10 * i as u8, Some(false)));
+            }
+            let c = start + 9 * step_hours;
+            v.push(r(c, 20, Some(true)));
+            v.push(r(c + charge_hours, 100, Some(false)));
+            v
+        };
+        let now_h = 200 * day;
+        let mut rs = month(now_h - 175 * day, 48, 2);
+        rs.extend(month(now_h - 40 * day, 32, 3));
+        let w = wear(&rs, now_h * H).unwrap();
+        assert!((w.drain_then - 5.0).abs() < 1e-9, "{w:?}");
+        assert!((w.drain_now - 7.5).abs() < 1e-9, "{w:?}");
+        assert!(w.charge_now > w.charge_then);
+        // Same pace now: no wear.
+        let mut rs = month(now_h - 175 * day, 48, 2);
+        rs.extend(month(now_h - 40 * day, 48, 2));
+        assert!(wear(&rs, now_h * H).is_none());
     }
 
     #[test]

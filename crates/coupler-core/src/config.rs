@@ -76,6 +76,10 @@ pub struct BatteryConfig {
     /// One notification per device per discharge when it turns amber or
     /// red, through the desktop's notification server (Telegraph).
     pub notify: bool,
+    /// Run once per device when its battery starts wearing (drain per day
+    /// and charge time both up a fifth over months), with `{name}`,
+    /// `{id}` and `{note}` filled in: to file a task, say. Empty is off.
+    pub wear_command: Vec<String>,
 }
 
 impl Default for BatteryConfig {
@@ -85,6 +89,7 @@ impl Default for BatteryConfig {
             red: 10,
             amber_hours: 8,
             notify: true,
+            wear_command: vec![],
         }
     }
 }

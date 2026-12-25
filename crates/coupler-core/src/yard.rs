@@ -66,6 +66,8 @@ pub struct Yard {
     now: u64,
     /// The preset Coupler last set, to catch lights changed outside it.
     applied: Option<String>,
+    /// Devices whose battery is wearing: how much faster they drain.
+    wear: HashMap<String, u16>,
 }
 
 impl Yard {
@@ -226,6 +228,14 @@ impl Yard {
         };
     }
 
+    /// A device's wear, from the history (`None`: not wearing).
+    pub fn set_wear(&mut self, id: &str, percent: Option<u16>) {
+        match percent {
+            Some(p) => self.wear.insert(id.to_string(), p),
+            None => self.wear.remove(id),
+        };
+    }
+
     /// The next call on the calendar, from Timetable.
     pub fn set_call(&mut self, call: Option<crate::calls::Call>) {
         self.call = call;
@@ -349,6 +359,7 @@ impl Yard {
                 self.since.insert(d.id.clone(), now);
             }
             d.since = self.since.get(&d.id).copied().unwrap_or(now);
+            d.wear_percent = self.wear.get(&d.id).copied();
             d.hours_left = match (self.drains.get(&d.id), d.battery_percent) {
                 (Some(drain), Some(p)) if d.connected && d.charging != Some(true) => {
                     Some(drain.hours_left(p, 0))
@@ -359,7 +370,10 @@ impl Yard {
                 o.battery_percent != d.battery_percent || o.charging != d.charging
             });
             let other = before.is_some_and(|o| {
-                o.name != d.name || o.light != d.light || o.hours_left != d.hours_left
+                o.name != d.name
+                    || o.light != d.light
+                    || o.hours_left != d.hours_left
+                    || o.wear_percent != d.wear_percent
             });
             if connection || battery || other {
                 changes.push(Change {
