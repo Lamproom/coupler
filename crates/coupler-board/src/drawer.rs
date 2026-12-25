@@ -1,11 +1,12 @@
 //! The drawer: every device on the desk, from the bar's lamp.
 //!
-//! Three views: Devices (batteries and Bluetooth, connected first, with
+//! Four views: Devices (batteries and Bluetooth, connected first, with
 //! Connect and Disconnect for paired Bluetooth devices), Lights (on, off,
-//! the presets and each light) and Log (connects and disconnects from the
-//! history, read off the GTK thread). The keys are bar-anchor's convention
-//! plus j and k to move, Enter to connect or disconnect, and l for the
-//! lights.
+//! the presets, drift, sliders and each light), Pair (nearby Bluetooth
+//! devices and passkey confirmation) and Log (connects and disconnects
+//! from the history, read off the GTK thread). The keys are bar-anchor's
+//! convention plus j and k to move, Enter to connect or disconnect, and l
+//! for the lights.
 
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{Close, Drawer, Opening, Options, ToggleAction};
@@ -257,6 +258,15 @@ impl Board {
             }
         });
         let w = Rc::downgrade(self);
+        self.drawer.on_close(move |_| {
+            if let Some(b) = w.upgrade()
+                && b.view.get() == View::Pair
+                && !b.shooting.get()
+            {
+                b.send(Request::Discover { on: false }, Some("discover".into()));
+            }
+        });
+        let w = Rc::downgrade(self);
         keys::attach(self.drawer.window(), move |press| match w.upgrade() {
             Some(b) => b.key(press),
             None => glib::Propagation::Proceed,
@@ -375,6 +385,9 @@ impl Board {
         if opening == Opening::Fresh {
             self.selected.set(None);
             self.scroll.vadjustment().set_value(0.0);
+            if self.view.get() == View::Pair && !self.shooting.get() {
+                self.send(Request::Discover { on: true }, Some("discover".into()));
+            }
             self.rendered.borrow_mut().clear();
             self.want_log();
             self.render();
@@ -501,11 +514,15 @@ impl Board {
             None if s.bluetooth == Some(false) => coupler_core::bar::BLUETOOTH_OFF,
             None => coupler_core::bar::BLUETOOTH,
         });
-        let (status, chip) = match s.level {
-            Level::Red => (Status::Stop, "nearly empty"),
-            Level::Amber => (Status::Caution, "charge soon"),
-            Level::Frost => (Status::Frost, "charging"),
-            Level::Quiet => (Status::Idle, "all good"),
+        let (status, chip) = if s.pairing.confirm.is_some() {
+            (Status::Stop, "confirm passkey")
+        } else {
+            match s.level {
+                Level::Red => (Status::Stop, "nearly empty"),
+                Level::Amber => (Status::Caution, "charge soon"),
+                Level::Frost => (Status::Frost, "charging"),
+                Level::Quiet => (Status::Idle, "all good"),
+            }
         };
         self.header.set_tone(status, chip);
         let devices: Vec<&Device> = s
@@ -560,7 +577,7 @@ impl Board {
             let text = match s.bluetooth {
                 None => "Bluetooth is not running, and no batteries are in sight.",
                 Some(false) => "Bluetooth is off. Pair or connect devices once it is on.",
-                Some(true) => "No devices yet. Pair one with bluetoothctl and it shows here.",
+                Some(true) => "No devices yet. Open the Pair tab to pair one.",
             };
             self.list.append(&widgets::empty(text));
             return;
@@ -909,12 +926,12 @@ impl Board {
                 *b.tune.borrow_mut() = Some(t);
                 b.tuning_until
                     .set(Some(std::time::Instant::now() + std::time::Duration::from_secs(3)));
-                let gen = b.tune_gen.get() + 1;
-                b.tune_gen.set(gen);
+                let seq = b.tune_gen.get() + 1;
+                b.tune_gen.set(seq);
                 let w = Rc::downgrade(&b);
                 glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
                     if let Some(b) = w.upgrade()
-                        && b.tune_gen.get() == gen
+                        && b.tune_gen.get() == seq
                         && let Some(t) = b.tune.borrow().clone()
                     {
                         b.send(Request::Light { action: LightAction::Custom(Preset { name: String::new(), ..t }) }, Some("tune".into()));
@@ -963,6 +980,7 @@ impl Board {
             Tone::Info,
             Tone::Info.lasts(),
         );
+        *self.tune.borrow_mut() = None;
         self.send(Request::SavePreset { preset }, None);
         self.rendered.borrow_mut().clear();
         self.render();
@@ -1364,6 +1382,9 @@ impl Board {
                 Nav::Filter => {}
             }
             return glib::Propagation::Stop;
+        }
+        if press.in_entry {
+            return glib::Propagation::Proceed;
         }
         match press.key {
             gdk::Key::Down | gdk::Key::j => self.step(1),

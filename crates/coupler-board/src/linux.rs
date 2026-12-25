@@ -42,7 +42,7 @@ pub fn main() -> glib::ExitCode {
                 .as_ref()
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
             let Some(snap) = snap else {
-                eprintln!("coupler-board: --shot <png> <snapshot.json> [devices|lights|log]");
+                eprintln!("coupler-board: --shot <png> <snapshot.json> [devices|lights|pair|log]");
                 app.quit();
                 return;
             };
