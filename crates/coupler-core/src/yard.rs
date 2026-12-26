@@ -313,6 +313,11 @@ impl Yard {
         self.call = call;
     }
 
+    /// Advances the yard's clock without a device change (for calendar polls).
+    pub fn set_now(&mut self, now: u64) {
+        self.now = self.now.max(now);
+    }
+
     pub fn call(&self) -> Option<&crate::calls::Call> {
         self.call.as_ref()
     }
@@ -974,6 +979,53 @@ mod tests {
         assert_eq!(s.level, Level::Amber);
         y.set_call(None);
         assert!(y.snapshot().calls.is_empty());
+    }
+
+    #[test]
+    fn call_warnings_use_updated_now() {
+        let mut y = yard();
+        // Disable amber_hours so only call warnings turn the lamp amber at 5h left.
+        let mut cfg = y.config().clone();
+        cfg.battery.amber_hours = 0;
+        y.set_config(cfg);
+        y.base_station(Some("Arctis Nova Pro"));
+        y.headset(Reading {
+            linked: true,
+            battery: Some(50),
+            charging: false,
+        });
+        // 5 hours left at 10% per hour.
+        y.set_drain(
+            &crate::headset::device_id(),
+            Some(crate::forecast::Drain {
+                per_hour: 10.0,
+                hours: 100.0,
+            }),
+        );
+        y.refresh(0);
+        // At t = 18h, a call ending at 20h needs 2h (< 5h): no warning.
+        // A stale clock at t = 0 would have demanded 20h and warned falsely.
+        y.set_now(18 * 3_600_000);
+        y.set_call(Some(crate::calls::Call {
+            uid: "soon".into(),
+            title: "Sync".into(),
+            start: 19 * 3_600_000,
+            end: 20 * 3_600_000,
+        }));
+        assert!(y.call_warnings().is_empty());
+        assert_eq!(y.snapshot().level, Level::Quiet);
+        // A call ending at 24h needs 6h (> 5h) at 18h, then 4h (< 5h) at 20h.
+        y.set_call(Some(crate::calls::Call {
+            uid: "long".into(),
+            title: "Review".into(),
+            start: 19 * 3_600_000,
+            end: 24 * 3_600_000,
+        }));
+        assert_eq!(y.call_warnings().len(), 1);
+        assert_eq!(y.snapshot().level, Level::Amber);
+        y.set_now(20 * 3_600_000);
+        assert!(y.call_warnings().is_empty());
+        assert_eq!(y.snapshot().level, Level::Quiet);
     }
 
     #[test]

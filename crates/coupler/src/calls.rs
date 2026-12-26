@@ -162,10 +162,10 @@ pub fn run(d: Shared) {
             std::thread::sleep(every);
             continue;
         }
-        let now = coupler_core::now_ms();
         let lookahead = cfg.calls.lookahead_hours as u64 * 3_600_000;
-        let call = output(&cfg.calls.command, Duration::from_secs(15))
-            .and_then(|out| coupler_core::calls::next_call(&out, now, lookahead));
+        let out = output(&cfg.calls.command, Duration::from_secs(15));
+        let now = coupler_core::now_ms();
+        let call = out.and_then(|out| coupler_core::calls::next_call(&out, now, lookahead));
         let call = match call {
             Ok(c) => {
                 last_error.clear();
@@ -181,14 +181,10 @@ pub fn run(d: Shared) {
         };
         let warnings = {
             let mut st = d.lock();
-            let before_call = st.yard.call().cloned();
-            let before_warnings = st.yard.call_warnings();
+            st.yard.set_now(now);
             st.yard.set_call(call);
-            let now_warnings = st.yard.call_warnings();
-            if st.yard.call() != before_call.as_ref() || now_warnings != before_warnings {
-                refresh(&mut st);
-            }
-            now_warnings
+            refresh(&mut st);
+            st.yard.call_warnings()
         };
         for w in warnings {
             if !told.insert((w.device.clone(), w.call.uid.clone())) || !cfg.battery.notify {
