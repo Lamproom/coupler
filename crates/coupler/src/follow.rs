@@ -49,15 +49,20 @@ fn wanted(d: &Shared) -> BTreeSet<String> {
         .collect()
 }
 
-/// Reads one source for as long as the config wants it, reconnecting
-/// every 5 seconds while it is gone.
+/// Reads one source for as long as the config wants it, parking when no
+/// trigger names it and reconnecting every 5 seconds while it is wanted
+/// but not running.
 fn reader(d: Shared, name: &'static str, tx: mpsc::Sender<(&'static str, BTreeSet<String>)>) {
     let Some((path, ask, parse)) = source(name) else {
         return;
     };
     loop {
-        if wanted(&d).contains(name)
-            && let Ok(mut s) = UnixStream::connect(&path)
+        let seen = d.follow.generation();
+        if !wanted(&d).contains(name) {
+            d.follow.wait_changed(seen);
+            continue;
+        }
+        if let Ok(mut s) = UnixStream::connect(&path)
             && s.write_all(ask.as_bytes()).is_ok()
         {
             for line in BufReader::new(s).lines() {
@@ -76,7 +81,7 @@ fn reader(d: Shared, name: &'static str, tx: mpsc::Sender<(&'static str, BTreeSe
                 return;
             }
         }
-        std::thread::sleep(Duration::from_secs(5));
+        d.follow.wait_changed_timeout(seen, Duration::from_secs(5));
     }
 }
 

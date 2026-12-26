@@ -5,7 +5,109 @@
 use crate::daemon::{Shared, refresh, update};
 use std::collections::HashSet;
 use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::process::Child;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+fn pidfd_open(pid: u32) -> Option<OwnedFd> {
+    // SAFETY: plain syscall on our unreaped child pid; fd is checked >= 0.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
+    if fd < 0 {
+        None
+    } else {
+        Some(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pidfd_open(_pid: u32) -> Option<OwnedFd> {
+    None
+}
+
+fn set_nonblock(fd: RawFd) -> bool {
+    // SAFETY: standard fcntl on a pipe fd we own.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0
+}
+
+/// Drains whatever bytes are currently ready on a non-blocking pipe.
+/// Returns `false` once EOF or a fatal read error is reached.
+fn drain_stdout(stdout: &mut impl Read, buf: &mut Vec<u8>) -> bool {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+fn wait_with_pidfd(
+    cmd: &str,
+    child: &mut Child,
+    pidfd: OwnedFd,
+    stdout: &mut std::process::ChildStdout,
+    timeout: Duration,
+) -> Result<String, String> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut stdout_open = true;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{cmd} took longer than {}s", timeout.as_secs()));
+        }
+        let ms = left.as_millis().min(i32::MAX as u128) as i32;
+        let mut pfds = [
+            libc::pollfd {
+                fd: if stdout_open { stdout.as_raw_fd() } else { -1 },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: polling two descriptors we own.
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ms) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.to_string());
+        }
+        if n == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{cmd} took longer than {}s", timeout.as_secs()));
+        }
+        if stdout_open && pfds[0].revents != 0 {
+            stdout_open = drain_stdout(stdout, &mut buf);
+        }
+        if pfds[1].revents != 0 {
+            if stdout_open {
+                let _ = drain_stdout(stdout, &mut buf);
+            }
+            let status = child.wait().map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("{cmd} exited with {status}"));
+            }
+            return String::from_utf8(buf).map_err(|e| e.to_string());
+        }
+    }
+}
 
 /// Runs `argv` and returns its output, giving up after `timeout`.
 fn output(argv: &[String], timeout: Duration) -> Result<String, String> {
@@ -18,28 +120,31 @@ fn output(argv: &[String], timeout: Duration) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("cannot run {cmd}: {e}"))?;
     let mut stdout = child.stdout.take().ok_or("no stdout")?;
-    let reader = std::thread::spawn(move || {
+    if let Some(pidfd) = pidfd_open(child.id())
+        && set_nonblock(stdout.as_raw_fd())
+    {
+        return wait_with_pidfd(cmd, &mut child, pidfd, &mut stdout, timeout);
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
+        let res = stdout.read_to_string(&mut s).map(|_| s);
+        let _ = tx.send(res);
     });
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(status)) => return Err(format!("{cmd} exited with {status}")),
-            Ok(None) if Instant::now() > deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{cmd} took longer than {}s", timeout.as_secs()));
+    match rx.recv_timeout(timeout) {
+        Ok(res) => {
+            let status = child.wait().map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("{cmd} exited with {status}"));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return Err(e.to_string()),
+            res.map_err(|e| e.to_string())
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("{cmd} took longer than {}s", timeout.as_secs()))
         }
     }
-    reader
-        .join()
-        .map_err(|_| "reading the agenda failed".to_string())
 }
 
 pub fn run(d: Shared) {
@@ -51,7 +156,9 @@ pub fn run(d: Shared) {
         let cfg = d.lock().yard.config().clone();
         let every = Duration::from_secs(cfg.calls.poll_minutes.max(1) as u64 * 60);
         if !cfg.calls.enabled {
-            update(&d, |y| y.set_call(None));
+            if d.lock().yard.call().is_some() {
+                update(&d, |y| y.set_call(None));
+            }
             std::thread::sleep(every);
             continue;
         }
@@ -74,9 +181,14 @@ pub fn run(d: Shared) {
         };
         let warnings = {
             let mut st = d.lock();
+            let before_call = st.yard.call().cloned();
+            let before_warnings = st.yard.call_warnings();
             st.yard.set_call(call);
-            refresh(&mut st);
-            st.yard.snapshot().calls
+            let now_warnings = st.yard.call_warnings();
+            if st.yard.call() != before_call.as_ref() || now_warnings != before_warnings {
+                refresh(&mut st);
+            }
+            now_warnings
         };
         for w in warnings {
             if !told.insert((w.device.clone(), w.call.uid.clone())) || !cfg.battery.notify {
@@ -92,5 +204,24 @@ pub fn run(d: Shared) {
             }
         }
         std::thread::sleep(every);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn output_captures_status_and_times_out() {
+        let out = output(&argv(&["sh", "-c", "printf hello"]), Duration::from_secs(2)).unwrap();
+        assert_eq!(out, "hello");
+        let err = output(&argv(&["sh", "-c", "exit 7"]), Duration::from_secs(2)).unwrap_err();
+        assert!(err.contains("7"), "{err}");
+        let err = output(&argv(&["sh", "-c", "sleep 10"]), Duration::from_millis(120)).unwrap_err();
+        assert!(err.contains("longer than"), "{err}");
     }
 }

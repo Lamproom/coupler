@@ -78,8 +78,15 @@ pub fn main() -> glib::ExitCode {
             boot::run_loop(rx, (), move |msg| keep.handle(msg));
             return;
         }
-        // One drawer open at a time across the apps.
-        let drawers = boot::join_drawers("coupler", &tx, || Msg::OtherDrawerOpened);
+        // One drawer open at a time across the apps; stay asleep while closed.
+        let drawers = boot::join_drawers_when("coupler", board.drawer.open_flag(), &tx, || {
+            Msg::OtherDrawerOpened
+        });
+        const IDLE_EXIT: std::time::Duration = std::time::Duration::from_secs(600);
+        let weak_board = std::rc::Rc::downgrade(&board);
+        board.drawer.enable_idle_exit(app, IDLE_EXIT, move || {
+            weak_board.upgrade().is_none_or(|b| b.can_idle_exit())
+        });
         boot::on_terminate({
             let (drawer, app) = (board.drawer.clone(), app.clone());
             move || drawer.quit(&app)

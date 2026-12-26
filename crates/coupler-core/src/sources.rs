@@ -91,6 +91,17 @@ impl BtDevice {
         })
     }
 
+    /// Whether a Device1 PropertiesChanged map carries any field Coupler tracks
+    /// (skipping RSSI, TxPower and advertisement churn).
+    pub fn affects(changed: &Props) -> bool {
+        changed.keys().any(|k| {
+            matches!(
+                k.as_str(),
+                "Alias" | "Icon" | "Paired" | "Trusted" | "Connected" | "Bonded"
+            )
+        })
+    }
+
     /// Applies a PropertiesChanged on Device1.
     pub fn update(&mut self, changed: &Props) {
         if let Some(n) = changed
@@ -315,6 +326,24 @@ mod tests {
         d.update(&props(&[("Connected", Value::Bool(false))]));
         assert!(!d.connected);
         assert_eq!(d.name, "MX Master 3S");
+    }
+
+    #[test]
+    fn rssi_only_does_not_affect_device() {
+        assert!(!BtDevice::affects(&Props::new()));
+        assert!(!BtDevice::affects(&props(&[("RSSI", Value::Int(-62))])));
+        assert!(!BtDevice::affects(&props(&[
+            ("RSSI", Value::Int(-58)),
+            ("TxPower", Value::Int(4)),
+        ])));
+        assert!(BtDevice::affects(&props(&[
+            ("RSSI", Value::Int(-60)),
+            ("Connected", Value::Bool(true)),
+        ])));
+        assert!(BtDevice::affects(&props(&[(
+            "Alias",
+            Value::Str("Renamed".into()),
+        )])));
     }
 
     #[test]

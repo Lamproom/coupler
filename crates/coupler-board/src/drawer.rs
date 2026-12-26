@@ -338,7 +338,7 @@ impl Board {
             }
             Msg::Log(events) => {
                 *self.log.borrow_mut() = events;
-                if self.view.get() == View::Log {
+                if self.view.get() == View::Log && (self.drawer.is_open() || self.shooting.get()) {
                     self.rendered.borrow_mut().clear();
                     self.render();
                 }
@@ -375,23 +375,33 @@ impl Board {
         *self.log.borrow_mut() = events;
     }
 
+    /// Whether the drawer is idle enough to exit while closed.
+    pub fn can_idle_exit(&self) -> bool {
+        !self.lights_busy.get()
+            && self.busy.borrow().is_empty()
+            && self
+                .snap
+                .borrow()
+                .as_ref()
+                .is_none_or(|s| s.pairing.busy.is_none() && s.pairing.confirm.is_none())
+    }
+
     pub fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
         let w = Rc::downgrade(self);
-        let opening = self.drawer.open(anchor, move |_| {
+        self.drawer.open(anchor, move |opening| {
             if let Some(b) = w.upgrade() {
+                if opening == Opening::Fresh {
+                    b.selected.set(None);
+                    b.scroll.vadjustment().set_value(0.0);
+                    if b.view.get() == View::Pair && !b.shooting.get() {
+                        b.send(Request::Discover { on: true }, Some("discover".into()));
+                    }
+                    b.rendered.borrow_mut().clear();
+                    b.want_log();
+                }
                 b.render();
             }
         });
-        if opening == Opening::Fresh {
-            self.selected.set(None);
-            self.scroll.vadjustment().set_value(0.0);
-            if self.view.get() == View::Pair && !self.shooting.get() {
-                self.send(Request::Discover { on: true }, Some("discover".into()));
-            }
-            self.rendered.borrow_mut().clear();
-            self.want_log();
-            self.render();
-        }
     }
 
     fn hide(self: &Rc<Self>) {
@@ -420,7 +430,7 @@ impl Board {
     }
 
     fn want_log(&self) {
-        if self.shooting.get() {
+        if !should_load_log(self.view.get(), self.shooting.get()) {
             return;
         }
         let tx = self.tx.clone();
@@ -1481,6 +1491,10 @@ impl Board {
     }
 }
 
+fn should_load_log(view: View, shooting: bool) -> bool {
+    !shooting && view == View::Log
+}
+
 /// The level a preset gives `role`: key, fill, back, or brightness for a
 /// light without one.
 fn slot<'a>(p: &'a mut Preset, role: Option<&str>) -> &'a mut Option<u8> {
@@ -1489,5 +1503,19 @@ fn slot<'a>(p: &'a mut Preset, role: Option<&str>) -> &'a mut Option<u8> {
         Some("fill") => &mut p.fill,
         Some("back") => &mut p.back,
         _ => &mut p.brightness,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn want_log_only_on_log_tab_outside_shot() {
+        assert!(!should_load_log(View::Devices, false));
+        assert!(!should_load_log(View::Lights, false));
+        assert!(!should_load_log(View::Pair, false));
+        assert!(!should_load_log(View::Log, true));
+        assert!(should_load_log(View::Log, false));
     }
 }

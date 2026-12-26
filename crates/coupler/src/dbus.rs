@@ -1,8 +1,8 @@
-//! The system bus: BlueZ and UPower. zbus is async; every function here
-//! drives its call to the end on the calling thread (`zbus::block_on`), and
-//! signal streams are plain blocking iterators ([`Signals`]) for the
-//! watcher threads. Values become `coupler_core::sources::Value`s here, so
-//! everything after this file is testable without a bus.
+//! The system bus: BlueZ and UPower. zbus is async; every call here drives
+//! to completion on the calling thread (`zbus::block_on`), and all signal
+//! streams are polled together on one loop ([`next_signal`]). Values become
+//! `coupler_core::sources::Value`s here, so everything after this file is
+//! testable without a bus.
 
 use anyhow::Result;
 use coupler_core::sources::{Props, Value};
@@ -10,6 +10,7 @@ use futures_core::Stream;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
 use zbus::{
     Connection, DynamicType, MatchRule, Message, MessageStream, OwnedObjectPath, OwnedVariant,
@@ -49,27 +50,50 @@ where
     zbus::block_on(conn.call_method(Some(bus), path, Some(iface), method, body))
 }
 
-/// The signals a match rule selects, as a blocking iterator. Ends when the
-/// connection does.
-pub struct Signals(MessageStream);
-
-impl Iterator for Signals {
-    type Item = zbus::Result<Message>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let stream = &mut self.0;
-        zbus::block_on(std::future::poll_fn(|cx| {
-            Pin::new(&mut *stream).poll_next(cx)
-        }))
-    }
+/// Subscribes to every rule on `conn` before reading initial state.
+pub fn subscribe_all(
+    conn: &Connection,
+    rules: Vec<MatchRule<'static>>,
+) -> Result<Vec<MessageStream>> {
+    zbus::block_on(async {
+        let mut streams = Vec::with_capacity(rules.len());
+        for rule in rules {
+            streams.push(MessageStream::for_match_rule(rule, conn, NonZeroUsize::new(256)).await?);
+        }
+        Ok(streams)
+    })
 }
 
-pub fn signals(conn: &Connection, rule: MatchRule<'static>) -> Result<Signals> {
-    Ok(Signals(zbus::block_on(MessageStream::for_match_rule(
-        rule,
-        conn,
-        NonZeroUsize::new(256),
-    ))?))
+/// Waits for the next signal from any stream in `streams`, polling them
+/// round-robin on one async loop. Returns `None` once all streams have ended.
+pub fn next_signal(streams: &mut Vec<MessageStream>, start: &mut usize) -> Option<Message> {
+    if streams.is_empty() {
+        return None;
+    }
+    zbus::block_on(std::future::poll_fn(|cx| {
+        let mut i = 0;
+        while i < streams.len() {
+            let idx = (*start + i) % streams.len();
+            match Pin::new(&mut streams[idx]).poll_next(cx) {
+                Poll::Ready(Some(Ok(msg))) => {
+                    *start = (idx + 1) % streams.len();
+                    return Poll::Ready(Some(msg));
+                }
+                // Re-poll after an error so this stream registers its waker.
+                Poll::Ready(Some(Err(_))) => continue,
+                Poll::Ready(None) => {
+                    drop(streams.swap_remove(idx));
+                    if streams.is_empty() {
+                        return Poll::Ready(None);
+                    }
+                    *start %= streams.len();
+                    i = 0;
+                }
+                Poll::Pending => i += 1,
+            }
+        }
+        Poll::Pending
+    }))
 }
 
 /// The rules the watcher follows: properties under BlueZ's and UPower's
@@ -80,20 +104,38 @@ pub fn rules() -> Result<Vec<MatchRule<'static>>> {
     let sig = || MatchRule::builder().msg_type(Type::Signal);
     Ok(vec![
         sig()
+            .sender(BLUEZ)
             .interface(PROPERTIES)
             .member("PropertiesChanged")
             .path_namespace("/org/bluez")
             .build()?,
         sig()
+            .sender(UPOWER)
             .interface(PROPERTIES)
             .member("PropertiesChanged")
             .path_namespace("/org/freedesktop/UPower/devices")
             .build()?,
-        sig().interface(OBJECT_MANAGER).path("/").build()?,
-        sig().interface(UPOWER).path(UPOWER_PATH).build()?,
+        sig()
+            .sender(BLUEZ)
+            .interface(OBJECT_MANAGER)
+            .path("/")
+            .build()?,
+        sig()
+            .sender(UPOWER)
+            .interface(UPOWER)
+            .path(UPOWER_PATH)
+            .build()?,
         sig()
             .sender("org.freedesktop.DBus")
+            .interface("org.freedesktop.DBus")
             .member("NameOwnerChanged")
+            .add_arg(BLUEZ)
+            .build()?,
+        sig()
+            .sender("org.freedesktop.DBus")
+            .interface("org.freedesktop.DBus")
+            .member("NameOwnerChanged")
+            .add_arg(UPOWER)
             .build()?,
     ])
 }
@@ -222,4 +264,29 @@ pub fn object_path(m: &Message) -> Option<String> {
 /// NameOwnerChanged: the name, its old owner and its new one.
 pub fn name_owner_changed(m: &Message) -> Option<(String, String, String)> {
     m.body().deserialize().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_filter_name_owner_changed_and_senders() {
+        let rules = rules().unwrap();
+        let noc: Vec<_> = rules
+            .iter()
+            .filter(|r| r.member().is_some_and(|m| m.as_str() == "NameOwnerChanged"))
+            .collect();
+        assert_eq!(noc.len(), 2);
+        let mut args: Vec<_> = noc
+            .iter()
+            .map(|r| {
+                assert_eq!(r.sender().map(|s| s.as_str()), Some("org.freedesktop.DBus"));
+                r.args().first().map(|(_, a)| a.as_str()).unwrap()
+            })
+            .collect();
+        args.sort();
+        assert_eq!(args, vec![BLUEZ, UPOWER]);
+        assert!(rules.iter().all(|r| r.sender().is_some()));
+    }
 }

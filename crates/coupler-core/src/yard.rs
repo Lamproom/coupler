@@ -56,6 +56,8 @@ pub struct Yard {
     lights: Vec<(LightConfig, Option<LightState>)>,
     cfg: Config,
     bluetooth: Option<bool>,
+    /// First BlueZ adapter object path, cached from BlueZ signals.
+    adapter: Option<String>,
     /// Devices as of the last refresh, by id, in order.
     last: Vec<Device>,
     /// UPower-only devices seen this run, kept when UPower drops them.
@@ -122,6 +124,7 @@ impl Yard {
             d.battery = None;
         }
         self.bluetooth = None;
+        self.adapter = None;
     }
 
     pub fn bluez_device(&mut self, d: BtDevice) {
@@ -150,6 +153,14 @@ impl Yard {
 
     pub fn adapter_powered(&mut self, on: bool) {
         self.bluetooth = Some(on);
+    }
+
+    pub fn set_adapter(&mut self, path: Option<String>) {
+        self.adapter = path;
+    }
+
+    pub fn adapter(&self) -> Option<&str> {
+        self.adapter.as_deref()
     }
 
     pub fn bt_path(&self, address: &str) -> Option<&str> {
@@ -239,6 +250,10 @@ impl Yard {
         self.pairing.discovering = on;
     }
 
+    pub fn discovering(&self) -> bool {
+        self.pairing.discovering
+    }
+
     pub fn set_pair_busy(&mut self, address: Option<String>) {
         self.pairing.busy = address;
     }
@@ -296,6 +311,23 @@ impl Yard {
     /// The next call on the calendar, from Timetable.
     pub fn set_call(&mut self, call: Option<crate::calls::Call>) {
         self.call = call;
+    }
+
+    pub fn call(&self) -> Option<&crate::calls::Call> {
+        self.call.as_ref()
+    }
+
+    pub fn call_warnings(&self) -> Vec<crate::calls::CallWarning> {
+        if self.cfg.calls.enabled {
+            crate::calls::warnings(
+                &self.last,
+                self.call.as_ref(),
+                &self.cfg.calls.kinds,
+                self.now,
+            )
+        } else {
+            vec![]
+        }
     }
 
     // ---- the merge
@@ -531,16 +563,7 @@ impl Yard {
     pub fn snapshot(&self) -> Snapshot {
         let t = self.cfg.thresholds();
         let devices = self.last.clone();
-        let calls = if self.cfg.calls.enabled {
-            crate::calls::warnings(
-                &devices,
-                self.call.as_ref(),
-                &self.cfg.calls.kinds,
-                self.now,
-            )
-        } else {
-            vec![]
-        };
+        let calls = self.call_warnings();
         let mut level = devices
             .iter()
             .map(|d| d.level(&t))

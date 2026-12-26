@@ -17,16 +17,56 @@ use coupler_core::store::Store;
 use coupler_core::transport::{Listener, Stream};
 use coupler_core::yard::{Change, Yard};
 use coupler_core::{now_ms, paths};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// Wakes parked `follow` threads when config reloads.
+pub struct FollowSignal {
+    mu: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl FollowSignal {
+    fn new() -> Self {
+        Self {
+            mu: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        *self.mu.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn notify(&self) {
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        *g += 1;
+        self.cv.notify_all();
+    }
+
+    pub fn wait_changed(&self, seen: u64) {
+        let g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.cv.wait_while(g, |cur| *cur == seen));
+    }
+
+    pub fn wait_changed_timeout(&self, seen: u64, timeout: Duration) {
+        let g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.cv.wait_timeout_while(g, timeout, |cur| *cur == seen);
+    }
+}
 
 pub struct State {
     pub yard: Yard,
     bars: Vec<(Sub, Lamp, String)>,
     boards: Vec<Sub>,
+    /// The last Snapshot event line broadcast to `boards`.
+    last_board: String,
     watches: Vec<Sub>,
+    /// The last Public value emitted for each device to `watches`.
+    last_watches: HashMap<String, coupler_core::model::Public>,
     /// A show the drawer has not received yet because it is still starting.
     pending: Option<Event>,
     board_started: Option<Instant>,
@@ -41,6 +81,7 @@ pub struct Daemon {
     state: Mutex<State>,
     store: mpsc::Sender<StoreOp>,
     lights: mpsc::Sender<crate::lights::Cmd>,
+    pub follow: FollowSignal,
     /// Starts `coupler-board`; off in tests (`COUPLER_NO_BOARD=1`).
     board: bool,
 }
@@ -59,10 +100,7 @@ impl Daemon {
     }
 }
 
-enum StoreOp {
-    Record(Vec<Change>, u64),
-    Prune(u64),
-}
+struct StoreOp(Vec<Change>, u64);
 
 fn send_line(s: &mut Stream, line: &str) -> bool {
     s.write_all(line.as_bytes())
@@ -105,6 +143,52 @@ fn broadcast(subs: &mut Vec<Sub>, line: &str) -> usize {
     subs.len()
 }
 
+/// Sends a snapshot event line to `boards` only when it differs from the last
+/// one broadcast. Clears the cached line when no board is connected.
+fn broadcast_board(st: &mut State, line: &str) -> bool {
+    if st.boards.is_empty() {
+        st.last_board.clear();
+        return false;
+    }
+    if st.last_board == line {
+        return false;
+    }
+    if broadcast(&mut st.boards, line) > 0 {
+        st.last_board.clear();
+        st.last_board.push_str(line);
+        true
+    } else {
+        st.last_board.clear();
+        false
+    }
+}
+
+/// Sends each device's public JSON to `watches` only when `Device::public()`
+/// actually changed.
+fn emit_watches(st: &mut State, changes: &[Change]) {
+    if st.watches.is_empty() {
+        st.last_watches.clear();
+        return;
+    }
+    for c in changes {
+        let public = c.device.public();
+        if st.last_watches.get(&c.device.id) == Some(&public) {
+            continue;
+        }
+        let line = serde_json::to_string(&public).unwrap_or_default();
+        if broadcast(&mut st.watches, &line) == 0 {
+            st.last_watches.clear();
+            return;
+        }
+        let gone = !c.device.connected && !st.yard.devices().iter().any(|d| d.id == c.device.id);
+        if gone {
+            st.last_watches.remove(&c.device.id);
+        } else {
+            st.last_watches.insert(c.device.id.clone(), public);
+        }
+    }
+}
+
 fn event_line(e: &Event) -> String {
     serde_json::to_string(e).unwrap_or_default()
 }
@@ -135,38 +219,44 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
         }
         return;
     }
-    for c in &changes {
-        let line = serde_json::to_string(&c.device.public()).unwrap_or_default();
-        broadcast(&mut st.watches, &line);
-    }
+    emit_watches(&mut st, &changes);
     refresh(&mut st);
-    let _ = d.store.send(StoreOp::Record(changes, now));
+    let _ = d.store.send(StoreOp(changes, now));
 }
 
-/// Sends each bar its line (when it changed) and the drawer a snapshot.
+/// Sends each bar its line (when it changed) and the drawer a snapshot (when
+/// it changed).
 pub fn refresh(st: &mut State) {
+    if st.bars.is_empty() && st.boards.is_empty() {
+        st.last_board.clear();
+        return;
+    }
     let snap = st.yard.snapshot();
-    let mut bars = std::mem::take(&mut st.bars);
-    bars.retain_mut(|(sub, lamp, last)| {
-        let line = serde_json::to_string(&coupler_core::bar::line(
-            &snap,
-            *lamp,
-            &st.yard.config().bar,
-        ))
-        .unwrap_or_default();
-        if line == *last {
-            return true;
-        }
-        *last = line;
-        sub.send(last)
-    });
-    st.bars = bars;
-    broadcast(
-        &mut st.boards,
-        &event_line(&Event::Snapshot {
+    if !st.bars.is_empty() {
+        let mut bars = std::mem::take(&mut st.bars);
+        bars.retain_mut(|(sub, lamp, last)| {
+            let line = serde_json::to_string(&coupler_core::bar::line(
+                &snap,
+                *lamp,
+                &st.yard.config().bar,
+            ))
+            .unwrap_or_default();
+            if line == *last {
+                return true;
+            }
+            *last = line;
+            sub.send(last)
+        });
+        st.bars = bars;
+    }
+    if st.boards.is_empty() {
+        st.last_board.clear();
+    } else {
+        let line = event_line(&Event::Snapshot {
             snapshot: Box::new(snap),
-        }),
-    );
+        });
+        broadcast_board(st, &line);
+    }
 }
 
 /// Starts `coupler-board`, preferring the one installed next to `coupler`,
@@ -247,13 +337,19 @@ fn subscribe(d: &Shared, kind: SubKind, lamp: Option<Lamp>, w: Stream) -> Option
     let sub = Sub::new(id, w);
     match kind {
         SubKind::Board => {
-            let mut ok = sub.send(&event_line(&Event::Snapshot {
+            let line = event_line(&Event::Snapshot {
                 snapshot: Box::new(st.yard.snapshot()),
-            }));
+            });
+            let mut ok = sub.send(&line);
             if let Some(p) = st.pending.take() {
                 ok &= sub.send(&event_line(&p));
             }
-            ok.then(|| st.boards.push(sub))?;
+            if ok {
+                st.last_board = line;
+                st.boards.push(sub);
+            } else {
+                return None;
+            }
         }
         SubKind::Bar => {
             let lamp = lamp.unwrap_or_default();
@@ -263,10 +359,23 @@ fn subscribe(d: &Shared, kind: SubKind, lamp: Option<Lamp>, w: Stream) -> Option
         SubKind::Watch => {
             // Every device first, then one line per change.
             let mut ok = true;
+            let seed = st.watches.is_empty();
+            let mut seeded = Vec::new();
             for dev in st.yard.devices() {
-                ok &= sub.send(&serde_json::to_string(&dev.public()).unwrap_or_default());
+                let public = dev.public();
+                ok &= sub.send(&serde_json::to_string(&public).unwrap_or_default());
+                if seed {
+                    seeded.push((dev.id.clone(), public));
+                }
             }
-            ok.then(|| st.watches.push(sub))?;
+            if ok {
+                if seed {
+                    st.last_watches = seeded.into_iter().collect();
+                }
+                st.watches.push(sub);
+            } else {
+                return None;
+            }
         }
     }
     Some(id)
@@ -276,7 +385,13 @@ fn unsubscribe(d: &Shared, id: u64) {
     let mut st = d.lock();
     st.bars.retain(|(s, _, _)| s.id != id);
     st.boards.retain(|s| s.id != id);
+    if st.boards.is_empty() {
+        st.last_board.clear();
+    }
     st.watches.retain(|s| s.id != id);
+    if st.watches.is_empty() {
+        st.last_watches.clear();
+    }
 }
 
 fn retire(st: &mut State) -> ! {
@@ -479,9 +594,17 @@ fn store_thread(d: Shared, store: Store, rx: mpsc::Receiver<StoreOp>) {
     }
     let mut notifier = crate::alerts::Notifier::new();
     check_wear(&d, &store, now_ms());
-    for op in rx {
-        let r = match op {
-            StoreOp::Record(changes, now) => {
+    let mut next_prune = Instant::now() + PRUNE_EVERY;
+    let prune = || {
+        let now = now_ms();
+        let keep = d.lock().yard.config().history.keep_days as u64 * 86_400_000;
+        check_wear(&d, &store, now);
+        store.prune(now.saturating_sub(keep)).map(|_| ())
+    };
+    loop {
+        let wait = next_prune.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait) {
+            Ok(StoreOp(changes, now)) => {
                 let r = store.record(&changes, now);
                 let ids: Vec<String> = changes
                     .iter()
@@ -492,15 +615,23 @@ fn store_thread(d: Shared, store: Store, rx: mpsc::Receiver<StoreOp>) {
                 refit(&ids, now);
                 let ids: Vec<&str> = changes.iter().map(|c| c.device.id.as_str()).collect();
                 alert(&d, &store, &mut notifier, &ids, now);
-                r
+                if let Err(e) = r {
+                    eprintln!("coupler: history: {e:#}");
+                }
             }
-            StoreOp::Prune(before) => {
-                check_wear(&d, &store, now_ms());
-                store.prune(before).map(|_| ())
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Err(e) = prune() {
+                    eprintln!("coupler: history: {e:#}");
+                }
+                next_prune = Instant::now() + PRUNE_EVERY;
             }
-        };
-        if let Err(e) = r {
-            eprintln!("coupler: history: {e:#}");
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if Instant::now() >= next_prune {
+            if let Err(e) = prune() {
+                eprintln!("coupler: history: {e:#}");
+            }
+            next_prune = Instant::now() + PRUNE_EVERY;
         }
     }
 }
@@ -667,6 +798,7 @@ fn watch_config(d: Shared) {
                     .lights
                     .send(crate::lights::Cmd::Config(Box::new(cfg.clone())));
                 update(&d, |y| y.set_config(cfg));
+                d.follow.notify();
                 // A changed preset or threshold changes the lamp without
                 // changing a device.
                 refresh(&mut d.lock());
@@ -702,7 +834,9 @@ pub fn run() -> Result<i32> {
             yard,
             bars: vec![],
             boards: vec![],
+            last_board: String::new(),
             watches: vec![],
+            last_watches: HashMap::new(),
             pending: None,
             board_started: None,
             session: Session::current(),
@@ -711,6 +845,7 @@ pub fn run() -> Result<i32> {
         }),
         store: store_tx,
         lights: lights_tx,
+        follow: FollowSignal::new(),
         board,
     });
     {
@@ -745,16 +880,6 @@ pub fn run() -> Result<i32> {
         let d = d.clone();
         std::thread::spawn(move || crate::calls::run(d));
     }
-    {
-        let d = d.clone();
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(PRUNE_EVERY);
-                let keep = d.lock().yard.config().history.keep_days as u64 * 86_400_000;
-                let _ = d.store.send(StoreOp::Prune(now_ms().saturating_sub(keep)));
-            }
-        });
-    }
     loop {
         match listener.accept() {
             Ok(stream) => {
@@ -766,5 +891,167 @@ pub fn run() -> Result<i32> {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use tests::test_shared;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coupler_core::model::{Device, Kind, LightState, Via};
+    use std::io::Read;
+
+    #[cfg(test)]
+    pub(crate) fn test_shared() -> Shared {
+        let (store_tx, _store_rx) = mpsc::channel();
+        let (lights_tx, _lights_rx) = mpsc::channel();
+        Arc::new(Daemon {
+            state: Mutex::new(tests::test_state()),
+            store: store_tx,
+            lights: lights_tx,
+            follow: FollowSignal::new(),
+            board: false,
+        })
+    }
+
+    fn test_state() -> State {
+        State {
+            yard: Yard::new(Config::default()),
+            bars: vec![],
+            boards: vec![],
+            last_board: String::new(),
+            watches: vec![],
+            last_watches: HashMap::new(),
+            pending: None,
+            board_started: None,
+            session: None,
+            next_sub: 0,
+            pairing: Default::default(),
+        }
+    }
+
+    fn sub_pair(id: u64) -> (Sub, Stream) {
+        let (a, b) = Stream::pair().unwrap();
+        b.set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        (Sub::new(id, a), b)
+    }
+
+    fn drain_lines(s: &mut Stream) -> Vec<String> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => panic!("unexpected read error: {e}"),
+            }
+        }
+        String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn board_broadcast_deduplicates_and_clears_when_empty() {
+        let mut st = test_state();
+        assert!(!broadcast_board(&mut st, r#"{"event":"snapshot","a":1}"#));
+        assert!(st.last_board.is_empty());
+
+        let (sub, mut rx) = sub_pair(1);
+        st.boards.push(sub);
+        assert!(broadcast_board(&mut st, r#"{"event":"snapshot","a":1}"#));
+        assert!(!broadcast_board(&mut st, r#"{"event":"snapshot","a":1}"#));
+        assert!(broadcast_board(&mut st, r#"{"event":"snapshot","a":2}"#));
+        assert_eq!(
+            drain_lines(&mut rx),
+            vec![
+                r#"{"event":"snapshot","a":1}"#,
+                r#"{"event":"snapshot","a":2}"#,
+            ]
+        );
+        st.boards.clear();
+        assert!(!broadcast_board(&mut st, r#"{"event":"snapshot","a":2}"#));
+        assert!(st.last_board.is_empty());
+    }
+
+    #[test]
+    fn watch_emits_only_when_public_changes() {
+        let mut st = test_state();
+        let (sub, mut rx) = sub_pair(1);
+        st.watches.push(sub);
+
+        let mut dev = Device {
+            id: "bt:aa".into(),
+            kind: Kind::Mouse,
+            name: "Mouse".into(),
+            connected: true,
+            battery_percent: Some(80),
+            charging: Some(false),
+            via: Via::Bluetooth,
+            hours_left: Some(12.31),
+            ..Default::default()
+        };
+        let mk = |d: &Device| {
+            vec![Change {
+                device: d.clone(),
+                connection: false,
+                battery: false,
+                first: false,
+            }]
+        };
+
+        emit_watches(&mut st, &mk(&dev));
+        // Non-public fields and rounding jitter must not emit.
+        dev.bt_connected = Some(false);
+        dev.wear_percent = Some(15);
+        dev.light = Some(LightState {
+            on: true,
+            brightness: 50,
+            mireds: 300,
+        });
+        dev.hours_left = Some(12.34);
+        emit_watches(&mut st, &mk(&dev));
+
+        // A real public change emits.
+        dev.battery_percent = Some(79);
+        emit_watches(&mut st, &mk(&dev));
+
+        // Forgetting a device emits disconnected and clears its cache entry.
+        dev.connected = false;
+        dev.battery_percent = None;
+        dev.charging = None;
+        emit_watches(&mut st, &mk(&dev));
+        assert!(!st.last_watches.contains_key("bt:aa"));
+
+        let lines = drain_lines(&mut rx);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        let pcts: Vec<_> = lines
+            .iter()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                (v["connected"].as_bool(), v["battery_percent"].as_u64())
+            })
+            .collect();
+        assert_eq!(
+            pcts,
+            vec![
+                (Some(true), Some(80)),
+                (Some(true), Some(79)),
+                (Some(false), None)
+            ]
+        );
     }
 }

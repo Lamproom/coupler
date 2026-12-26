@@ -95,8 +95,12 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some("bar") => bar(rest),
         Some(cmd @ ("toggle" | "show")) => open(cmd == "toggle", rest),
         Some("hide") => {
-            if coupler_core::transport::daemon_alive() {
-                send(&Request::Hide)?;
+            if let Ok(s) = coupler_core::transport::connect() {
+                let mut reader = std::io::BufReader::new(s);
+                let r = coupler_core::protocol::request_on(&mut reader, &Request::Hide)?;
+                if let Some(e) = r.error {
+                    return Err(anyhow!(e));
+                }
             }
             Ok(0)
         }
@@ -121,8 +125,7 @@ fn send(req: &Request) -> Result<Reply> {
 
 /// A snapshot from the daemon, starting it when it is not running.
 fn snapshot() -> Result<Snapshot> {
-    ensure_daemon()?;
-    Ok(send(&Request::Snapshot)?
+    Ok(send_ensured(&Request::Snapshot)?
         .snapshot
         .map(|s| *s)
         .unwrap_or_default())
@@ -277,8 +280,7 @@ fn light(arg: Option<&str>) -> Result<i32> {
         Some("toggle") => LightAction::Toggle,
         Some(p) => LightAction::Preset(p.to_string()),
     };
-    ensure_daemon()?;
-    let r = send(&Request::Light { action })?;
+    let r = send_ensured(&Request::Light { action })?;
     println!("lights {}", r.message.unwrap_or_default());
     Ok(0)
 }
@@ -565,7 +567,7 @@ fn restart() -> Result<i32> {
         println!("coupler: restarted coupler.service");
         return Ok(0);
     }
-    if coupler_core::transport::daemon_alive() && !stop_daemon() {
+    if !stop_daemon() {
         return Err(anyhow!("the running daemon did not quit"));
     }
     start_daemon()?;
@@ -579,24 +581,55 @@ fn restart() -> Result<i32> {
 /// so it never lands in the caller's cgroup (waybar's, or Points' when it
 /// runs `coupler watch`) and the unit never finds a stray daemon.
 fn ensure_daemon() -> Result<()> {
-    let systemd = systemd_owns();
-    if coupler_core::transport::daemon_alive() {
-        let stale = coupler_core::protocol::request_within(&Request::Ping, Duration::from_secs(1))
-            .is_ok_and(|r| r.stale);
-        if !stale {
-            return Ok(());
+    use coupler_core::protocol::Probe;
+    match coupler_core::protocol::probe(Duration::from_secs(1)) {
+        Probe::Ready(_) | Probe::Unresponsive => return Ok(()),
+        Probe::Stale => {
+            if systemd_owns() {
+                return systemctl_and_wait("restart");
+            }
+            if !stop_daemon() {
+                return Ok(());
+            }
+            return start_daemon();
         }
-        if systemd {
-            return systemctl_and_wait("restart");
-        }
-        if !stop_daemon() {
-            return Ok(());
-        }
+        Probe::Down => {}
     }
-    if systemd {
+    if systemd_owns() {
         return systemctl_and_wait("start");
     }
     start_daemon()
+}
+
+/// Probes with Ping first and reuses that socket for `req` when the daemon
+/// is already running and current, avoiding `systemctl` and extra connects.
+fn send_ensured(req: &Request) -> Result<Reply> {
+    use coupler_core::protocol::Probe;
+    match coupler_core::protocol::probe(Duration::from_secs(1)) {
+        Probe::Ready(mut reader) => {
+            let r = coupler_core::protocol::request_on(&mut reader, req)?;
+            return match r.error {
+                Some(e) => Err(anyhow!(e)),
+                None => Ok(r),
+            };
+        }
+        Probe::Stale => {
+            if systemd_owns() {
+                systemctl_and_wait("restart")?;
+            } else if stop_daemon() {
+                start_daemon()?;
+            }
+        }
+        Probe::Down => {
+            if systemd_owns() {
+                systemctl_and_wait("start")?;
+            } else {
+                start_daemon()?;
+            }
+        }
+        Probe::Unresponsive => {}
+    }
+    send(req)
 }
 
 /// `systemctl --user ACTION coupler.service`, then waits until the daemon
@@ -669,20 +702,34 @@ fn start_daemon() -> Result<()> {
     Err(anyhow!("the daemon did not start; see {}", log.display()))
 }
 
-fn open(toggle: bool, args: &[String]) -> Result<i32> {
-    let (cfg, _) = Config::load();
-    // Ask the compositor first: the cursor is still on the lamp.
+/// Reads waybar's layout only when a compositor needs a `BarHint` (sway, niri).
+fn anchor(namespace: &str, center: bool) -> Option<bar_anchor::Anchor> {
+    if !center && let Some(a) = bar_anchor::handoff::read_click(false) {
+        return Some(a);
+    }
+    let hypr_only = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
+        && std::env::var_os("SWAYSOCK").is_none_or(|v| v.is_empty())
+        && std::env::var_os("NIRI_SOCKET").is_none_or(|v| v.is_empty());
+    if hypr_only && let Some(a) = bar_anchor::hypr::anchor(namespace, center) {
+        return Some(a);
+    }
     let hint = coupler_core::waybar::load_layout()
         .unwrap_or_default()
         .hint();
-    let anchor = bar_anchor::anchor(&cfg.bar.namespace, hint, flag(args, "--center"));
+    bar_anchor::anchor(namespace, hint, center)
+}
+
+fn open(toggle: bool, args: &[String]) -> Result<i32> {
+    let (cfg, _) = Config::load();
+    // Ask the compositor first: the cursor is still on the lamp.
+    let anchor = anchor(&cfg.bar.namespace, flag(args, "--center"));
     let session = Session::current();
-    ensure_daemon()?;
-    send(&if toggle {
+    let req = if toggle {
         Request::Toggle { anchor, session }
     } else {
         Request::Show { anchor, session }
-    })?;
+    };
+    send_ensured(&req)?;
     Ok(0)
 }
 

@@ -7,7 +7,6 @@ use crate::daemon::{Shared, update};
 use crate::dbus;
 use anyhow::{Result, anyhow};
 use coupler_core::sources::{self, BtDevice, UpDevice, Value};
-use std::sync::mpsc;
 use std::time::Duration;
 use zbus::{Connection, Message};
 
@@ -29,11 +28,22 @@ fn load_bluez(conn: &Connection, d: &Shared) -> Option<String> {
                     devices.push(b);
                 }
                 if let Some(a) = ifaces.get(dbus::ADAPTER1) {
-                    adapters.push(a.get("Powered").and_then(Value::as_bool).unwrap_or(false));
+                    adapters.push((
+                        path.clone(),
+                        a.get("Powered").and_then(Value::as_bool).unwrap_or(false),
+                    ));
                 }
             }
-            let powered = Some(adapters.iter().any(|p| *p));
-            update(d, |y| y.bluez_reset(devices, powered));
+            let powered = Some(adapters.iter().any(|(_, p)| *p));
+            let adapter = adapters
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .min()
+                .map(String::from);
+            update(d, |y| {
+                y.bluez_reset(devices, powered);
+                y.set_adapter(adapter);
+            });
         }
         Err(e) => eprintln!("coupler: BlueZ: {e:#}"),
     }
@@ -99,7 +109,11 @@ fn handle(conn: &Connection, d: &Shared, m: &Message, owners: &mut Owners) {
                 return;
             };
             match iface.as_str() {
-                dbus::DEVICE1 => update(d, |y| y.bluez_changed(&path, &changed)),
+                dbus::DEVICE1 => {
+                    if BtDevice::affects(&changed) {
+                        update(d, |y| y.bluez_changed(&path, &changed));
+                    }
+                }
                 dbus::BATTERY1 => {
                     if let Some(p) = sources::battery_percent(&changed) {
                         update(d, |y| y.bluez_battery(&path, Some(p)));
@@ -134,7 +148,12 @@ fn handle(conn: &Connection, d: &Shared, m: &Message, owners: &mut Owners) {
             }
             if let Some(a) = ifaces.get(dbus::ADAPTER1) {
                 let on = a.get("Powered").and_then(Value::as_bool).unwrap_or(false);
-                update(d, |y| y.adapter_powered(on));
+                update(d, |y| {
+                    if y.adapter().is_none_or(|cur| obj.as_str() < cur) {
+                        y.set_adapter(Some(obj.clone()));
+                    }
+                    y.adapter_powered(on);
+                });
             }
         }
         "InterfacesRemoved" if from(&owners.bluez) => {
@@ -170,25 +189,14 @@ fn handle(conn: &Connection, d: &Shared, m: &Message, owners: &mut Owners) {
 
 fn watch(d: &Shared) -> Result<()> {
     let conn = dbus::system(Duration::from_secs(5))?;
-    let (tx, rx) = mpsc::channel::<Message>();
     // Subscribe before reading, so nothing that changes in between is lost.
-    for rule in dbus::rules()? {
-        let signals = dbus::signals(&conn, rule)?;
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            for m in signals.flatten() {
-                if tx.send(m).is_err() {
-                    return;
-                }
-            }
-        });
-    }
-    drop(tx);
+    let mut streams = dbus::subscribe_all(&conn, dbus::rules()?)?;
     let mut owners = Owners {
         bluez: load_bluez(&conn, d),
         upower: load_upower(&conn, d),
     };
-    for m in rx {
+    let mut next = 0;
+    while let Some(m) = dbus::next_signal(&mut streams, &mut next) {
         handle(&conn, d, &m, &mut owners);
     }
     Err(anyhow!("the system bus closed"))

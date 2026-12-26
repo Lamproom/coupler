@@ -223,6 +223,44 @@ impl Request {
     }
 }
 
+/// Result of probing the daemon socket with [`Request::Ping`].
+pub enum Probe {
+    /// Cannot connect to the socket: the daemon is not running.
+    Down,
+    /// Connected, and the daemon reported its binary was replaced.
+    Stale,
+    /// Connected, current, and ready to reuse for the next request.
+    Ready(BufReader<crate::transport::Stream>),
+    /// Connected, but the ping itself failed or timed out.
+    Unresponsive,
+}
+
+/// Connects and sends [`Request::Ping`], keeping the socket open when the
+/// daemon is running and current so callers avoid reconnecting.
+pub fn probe(timeout: Duration) -> Probe {
+    let path = crate::paths::socket_path();
+    let Ok(s) = crate::transport::connect_to(&path, Some(timeout)) else {
+        return Probe::Down;
+    };
+    let mut reader = BufReader::new(s);
+    match exchange_on(&mut reader, &Request::Ping) {
+        Ok(r) if r.stale => Probe::Stale,
+        Ok(_) => Probe::Ready(reader),
+        Err(_) => Probe::Unresponsive,
+    }
+}
+
+/// Sends one request on an already connected stream returned by [`probe`].
+pub fn request_on(
+    reader: &mut BufReader<crate::transport::Stream>,
+    req: &Request,
+) -> Result<Reply> {
+    let s = reader.get_ref();
+    s.set_read_timeout(Some(req.reply_within()))?;
+    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    exchange_on(reader, req)
+}
+
 /// Sends one request and reads one reply, waiting at most `timeout`.
 pub fn request_within(req: &Request, timeout: Duration) -> Result<Reply> {
     let path = crate::paths::socket_path();
@@ -238,11 +276,15 @@ pub fn request(req: &Request) -> Result<Reply> {
     exchange(s, req)
 }
 
-fn exchange(mut s: crate::transport::Stream, req: &Request) -> Result<Reply> {
+fn exchange(s: crate::transport::Stream, req: &Request) -> Result<Reply> {
+    let mut reader = BufReader::new(s);
+    exchange_on(&mut reader, req)
+}
+
+fn exchange_on(reader: &mut BufReader<crate::transport::Stream>, req: &Request) -> Result<Reply> {
     let mut line = serde_json::to_string(req)?;
     line.push('\n');
-    s.write_all(line.as_bytes())?;
-    let mut reader = BufReader::new(s);
+    reader.get_mut().write_all(line.as_bytes())?;
     let mut out = String::new();
     reader.read_line(&mut out).map_err(|e| match e.kind() {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
