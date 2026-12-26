@@ -324,11 +324,23 @@ impl Board {
                 *self.cfg.borrow_mut() = cfg;
             }
             Msg::Done { id, said } => {
-                match &id {
+                match id.as_deref() {
+                    None => self.lights_busy.set(false),
+                    Some("save") => {
+                        self.lights_busy.set(false);
+                        if let Ok(ref m) = said {
+                            *self.tune.borrow_mut() = None;
+                            let name = m.strip_prefix("saved ").unwrap_or(m);
+                            self.notice.flash(
+                                &format!("Saved to {name} in config.toml"),
+                                Tone::Info,
+                                Tone::Info.lasts(),
+                            );
+                        }
+                    }
                     Some(id) => {
                         self.busy.borrow_mut().remove(id);
                     }
-                    None => self.lights_busy.set(false),
                 }
                 if let Err(e) = said {
                     self.notice.flash(&e, Tone::Error, Tone::Error.lasts());
@@ -742,6 +754,7 @@ impl Board {
         }
         // A preset or the switch: the sliders follow the lights again.
         *self.tune.borrow_mut() = None;
+        self.tuning_until.set(None);
         self.send(Request::Light { action }, None);
         self.rendered.borrow_mut().clear();
         self.render();
@@ -1032,13 +1045,8 @@ impl Board {
         if self.lights_busy.replace(true) {
             return;
         }
-        self.notice.flash(
-            &format!("Saved to {} in config.toml", preset.name),
-            Tone::Info,
-            Tone::Info.lasts(),
-        );
-        *self.tune.borrow_mut() = None;
-        self.send(Request::SavePreset { preset }, None);
+        self.tuning_until.set(None);
+        self.send(Request::SavePreset { preset }, Some("save".into()));
         self.rendered.borrow_mut().clear();
         self.render();
     }
