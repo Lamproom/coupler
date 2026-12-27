@@ -707,15 +707,13 @@ fn anchor(namespace: &str, center: bool) -> Option<bar_anchor::Anchor> {
     if !center && let Some(a) = bar_anchor::handoff::read_click(false) {
         return Some(a);
     }
-    let hypr_only = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
-        && std::env::var_os("SWAYSOCK").is_none_or(|v| v.is_empty())
-        && std::env::var_os("NIRI_SOCKET").is_none_or(|v| v.is_empty());
-    if hypr_only && let Some(a) = bar_anchor::hypr::anchor(namespace, center) {
-        return Some(a);
-    }
-    let hint = coupler_core::waybar::load_layout()
-        .unwrap_or_default()
-        .hint();
+    let hint = if bar_anchor::compositor_kind() == Some(bar_anchor::Compositor::Hyprland) {
+        bar_anchor::BarHint::default()
+    } else {
+        coupler_core::waybar::load_layout()
+            .unwrap_or_default()
+            .hint()
+    };
     bar_anchor::anchor(namespace, hint, center)
 }
 
