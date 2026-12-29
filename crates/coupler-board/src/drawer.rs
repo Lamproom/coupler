@@ -9,12 +9,14 @@
 //! for the lights.
 
 use bar_anchor::Anchor;
-use bar_anchor::drawer::{Close, Drawer, Opening, Options, ToggleAction};
+use bar_anchor::drawer::{Close, Drawer, Opening, Options, Presence, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
 use bar_anchor::link::Link;
 use bar_anchor::widgets::{self, Footer, Header, Notice, Status, Tabs, Tone, label};
 use coupler_core::config::{Config, Preset, kelvin};
-use coupler_core::model::{Device, Kind, Level, Snapshot, Via};
+use coupler_core::model::{
+    AdapterState, Device, Kind, Level, LinkRole, LinkTransport, Nearby, Snapshot, Via,
+};
 use coupler_core::protocol::{Event, LightAction, Request};
 use coupler_core::store::Event as LogEvent;
 use gtk::prelude::*;
@@ -22,6 +24,7 @@ use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::time::Instant;
 
 pub enum Msg {
     /// Another app's drawer opened: close this one.
@@ -36,6 +39,14 @@ pub enum Msg {
     },
     /// The log, read off the GTK thread.
     Log(Vec<LogEvent>),
+    /// History for one device (Device Details view).
+    DeviceLog(String, Vec<LogEvent>),
+}
+
+struct HeldForget {
+    id: String,
+    hold: widgets::Hold<u32>,
+    bar: gtk::ProgressBar,
 }
 
 /// Coupler's own widgets, over bar-anchor's look.
@@ -132,6 +143,13 @@ struct Tile {
     root: gtk::Box,
 }
 
+#[derive(Default)]
+struct ClockLabels {
+    scan: Option<(gtk::Label, u64)>,
+    confirm: Option<(gtk::Label, u64)>,
+    pin: Option<(gtk::Label, u64)>,
+}
+
 pub struct Board {
     pub drawer: Rc<Drawer>,
     tx: async_channel::Sender<Msg>,
@@ -149,7 +167,9 @@ pub struct Board {
     footer: Footer,
 
     tiles: RefCell<Vec<Tile>>,
-    selected: Cell<Option<usize>>,
+    selected: RefCell<Option<String>>,
+    /// Tracks whether a passkey confirmation was already shown so arrival clears selection once.
+    had_confirm: Cell<bool>,
     /// Devices a connect or disconnect is under way for.
     busy: RefCell<HashSet<String>>,
     /// The lights are being switched.
@@ -166,6 +186,26 @@ pub struct Board {
     tune_gen: Cell<u64>,
     /// Until then the Lights tab is not rebuilt, so a drag is not cut off.
     tuning_until: Cell<Option<std::time::Instant>>,
+    /// Active Device Details view id (shown inline on the Devices tab).
+    detail: RefCell<Option<String>>,
+    /// Per-device connect history shown in Device Details.
+    detail_log: RefCell<Vec<LogEvent>>,
+    /// Auto-trust paired devices toggle (Pair tab).
+    auto_trust: Cell<bool>,
+    /// Whether unnamed BLE devices are expanded on the Pair tab.
+    show_unnamed: Cell<bool>,
+    /// Kept alive across snapshot redraws while a PIN/passkey prompt is open.
+    pin_entry: RefCell<Option<((String, bool), gtk::Entry)>>,
+    /// Active hold-to-forget guard on Device Details.
+    hold: RefCell<Option<HeldForget>>,
+    /// The Forget button's visible progress bar, for keyboard `f` holds.
+    forget_bar: RefCell<Option<gtk::ProgressBar>>,
+    /// Tick source id for hold-to-forget progress animation.
+    hold_tick: Cell<bool>,
+    /// Active countdown labels updated in place without rebuilding the list.
+    clock_labels: RefCell<ClockLabels>,
+    /// Periodic countdown tick while a timed passkey/PIN/scan is live.
+    clock_tick: Cell<bool>,
 }
 
 impl Board {
@@ -236,7 +276,8 @@ impl Board {
             panel,
             footer,
             tiles: RefCell::new(vec![]),
-            selected: Cell::new(None),
+            selected: RefCell::new(None),
+            had_confirm: Cell::new(false),
             busy: RefCell::new(HashSet::new()),
             lights_busy: Cell::new(false),
             rendered: RefCell::new(String::new()),
@@ -245,6 +286,16 @@ impl Board {
             tune: RefCell::new(None),
             tune_gen: Cell::new(0),
             tuning_until: Cell::new(None),
+            detail: RefCell::new(None),
+            detail_log: RefCell::new(vec![]),
+            auto_trust: Cell::new(true),
+            show_unnamed: Cell::new(false),
+            pin_entry: RefCell::new(None),
+            hold: RefCell::new(None),
+            forget_bar: RefCell::new(None),
+            hold_tick: Cell::new(false),
+            clock_labels: RefCell::new(ClockLabels::default()),
+            clock_tick: Cell::new(false),
         });
         b.connect();
         b
@@ -259,23 +310,48 @@ impl Board {
         });
         let w = Rc::downgrade(self);
         self.drawer.on_close(move |_| {
+            if let Some(b) = w.upgrade() {
+                b.cancel_hold();
+                if !b.shooting.get() && b.view.get() == View::Pair {
+                    b.send(Request::Discover { on: false }, Some("discover".into()));
+                }
+            }
+        });
+        if !self.shooting.get() {
+            self.drawer.set_presence(Presence::new(|open| {
+                let _ = coupler_core::protocol::request(&Request::BoardVisible { open });
+            }));
+        }
+        let w = Rc::downgrade(self);
+        let keys = keys::attach(self.drawer.window(), move |press| match w.upgrade() {
+            Some(b) => b.key(press),
+            None => glib::Propagation::Proceed,
+        });
+        let w = Rc::downgrade(self);
+        keys.connect_released(move |code| {
             if let Some(b) = w.upgrade()
-                && b.view.get() == View::Pair
-                && !b.shooting.get()
+                && b.hold
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|h| h.hold.held_by(&code))
             {
-                b.send(Request::Discover { on: false }, Some("discover".into()));
+                b.cancel_hold();
             }
         });
         let w = Rc::downgrade(self);
-        keys::attach(self.drawer.window(), move |press| match w.upgrade() {
-            Some(b) => b.key(press),
-            None => glib::Propagation::Proceed,
+        keys.connect_inactive(move || {
+            if let Some(b) = w.upgrade() {
+                b.cancel_hold();
+            }
         });
     }
 
     /// Sends a request off the GTK thread; what it did comes back as
     /// [`Msg::Done`].
     fn send(&self, req: Request, id: Option<String>) {
+        if self.shooting.get() {
+            return;
+        }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let said = match coupler_core::protocol::request(&req) {
@@ -338,12 +414,35 @@ impl Board {
                             );
                         }
                     }
+                    Some("diag") => {}
+                    Some(id) if id.starts_with("forget:") => {
+                        self.busy.borrow_mut().remove(id);
+                        if let Ok(ref m) = said {
+                            *self.detail.borrow_mut() = None;
+                            self.notice.flash(m, Tone::Info, Tone::Info.lasts());
+                        }
+                    }
                     Some(id) => {
                         self.busy.borrow_mut().remove(id);
+                        if let Ok(ref m) = said
+                            && !m.is_empty()
+                            && matches!(id, "reset" | "force_central" | "trust" | "repair" | "pair")
+                        {
+                            self.notice.flash(m, Tone::Info, Tone::Info.lasts());
+                        }
                     }
                 }
-                if let Err(e) = said {
-                    self.notice.flash(&e, Tone::Error, Tone::Error.lasts());
+                if let Err(e) = said
+                    && id.as_deref() != Some("diag")
+                {
+                    if matches!(id.as_deref(), Some("pair") | Some("repair"))
+                        && e.contains("pairing cancelled")
+                    {
+                        self.notice
+                            .flash("Pairing cancelled", Tone::Info, Tone::Info.lasts());
+                    } else {
+                        self.notice.flash(&e, Tone::Error, Tone::Error.lasts());
+                    }
                 }
                 self.rendered.borrow_mut().clear();
                 self.render();
@@ -351,6 +450,13 @@ impl Board {
             Msg::Log(events) => {
                 *self.log.borrow_mut() = events;
                 if self.view.get() == View::Log && (self.drawer.is_open() || self.shooting.get()) {
+                    self.rendered.borrow_mut().clear();
+                    self.render();
+                }
+            }
+            Msg::DeviceLog(dev_id, events) => {
+                if self.detail.borrow().as_deref() == Some(dev_id.as_str()) {
+                    *self.detail_log.borrow_mut() = events;
                     self.rendered.borrow_mut().clear();
                     self.render();
                 }
@@ -391,11 +497,22 @@ impl Board {
     pub fn can_idle_exit(&self) -> bool {
         !self.lights_busy.get()
             && self.busy.borrow().is_empty()
-            && self
-                .snap
-                .borrow()
-                .as_ref()
-                .is_none_or(|s| s.pairing.busy.is_none() && s.pairing.confirm.is_none())
+            && self.hold.borrow().is_none()
+            && self.snap.borrow().as_ref().is_none_or(|s| {
+                s.pairing.busy.is_none() && s.pairing.confirm.is_none() && s.pairing.pin.is_none()
+            })
+    }
+
+    fn focus_pin_entry(&self) {
+        if self.view.get() != View::Pair {
+            return;
+        }
+        if let Some((_, entry)) = self.pin_entry.borrow().as_ref()
+            && entry.root().is_some()
+        {
+            entry.grab_focus();
+            entry.set_position(-1);
+        }
     }
 
     pub fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
@@ -403,10 +520,26 @@ impl Board {
         self.drawer.open(anchor, move |opening| {
             if let Some(b) = w.upgrade() {
                 if opening == Opening::Fresh {
-                    b.selected.set(None);
+                    let has_prompt =
+                        b.snap.borrow().as_ref().is_some_and(|s| {
+                            s.pairing.pin.is_some() || s.pairing.confirm.is_some()
+                        });
+                    if has_prompt && !b.shooting.get() {
+                        *b.detail.borrow_mut() = None;
+                        *b.forget_bar.borrow_mut() = None;
+                        b.view.set(View::Pair);
+                        b.tabs.select(View::Pair);
+                    }
+                    *b.selected.borrow_mut() = None;
                     b.scroll.vadjustment().set_value(0.0);
-                    if b.view.get() == View::Pair && !b.shooting.get() {
-                        b.send(Request::Discover { on: true }, Some("discover".into()));
+                    if !b.shooting.get() {
+                        b.send(Request::RefreshDiagnostics, Some("diag".into()));
+                        let allow_scan = b.snap.borrow().as_ref().is_none_or(|s| {
+                            s.pairing.busy.is_none() && s.pairing.error.is_none() && !has_prompt
+                        });
+                        if b.view.get() == View::Pair && allow_scan {
+                            b.send(Request::Discover { on: true }, Some("discover".into()));
+                        }
                     }
                     b.rendered.borrow_mut().clear();
                     b.want_log();
@@ -414,31 +547,178 @@ impl Board {
                 b.render();
             }
         });
+        // bar-anchor clears focus after mapping; restore PIN focus afterwards.
+        self.focus_pin_entry();
     }
 
     fn hide(self: &Rc<Self>) {
+        self.cancel_hold();
         self.drawer.close(Close::Asked);
     }
 
     pub fn set_view(self: &Rc<Self>, v: View) {
+        self.set_view_inner(v, true);
+    }
+
+    fn set_view_inner(self: &Rc<Self>, v: View, send_discover: bool) {
+        self.cancel_hold();
+        if v != View::Devices {
+            *self.detail.borrow_mut() = None;
+            *self.forget_bar.borrow_mut() = None;
+        }
         let was = self.view.replace(v);
-        // Discovery runs while the Pair tab is open.
-        if was != v && (v == View::Pair || was == View::Pair) && !self.shooting.get() {
-            self.send(
-                Request::Discover {
-                    on: v == View::Pair,
-                },
-                Some("discover".into()),
-            );
+        // Discovery runs while the Pair tab is open (unless busy or showing an unread error).
+        if send_discover
+            && was != v
+            && (v == View::Pair || was == View::Pair)
+            && !self.shooting.get()
+        {
+            let on = v == View::Pair;
+            let allow_scan = !on
+                || self
+                    .snap
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|s| s.pairing.busy.is_none() && s.pairing.error.is_none());
+            if allow_scan {
+                self.send(Request::Discover { on }, Some("discover".into()));
+            }
         }
         self.tabs.select(v);
-        self.selected.set(None);
+        *self.selected.borrow_mut() = None;
         self.scroll.vadjustment().set_value(0.0);
         if v == View::Log {
             self.want_log();
         }
         self.rendered.borrow_mut().clear();
         self.render();
+        if v == View::Pair {
+            self.focus_pin_entry();
+        }
+    }
+
+    fn open_detail(self: &Rc<Self>, id: String) {
+        self.cancel_hold();
+        *self.detail.borrow_mut() = Some(id.clone());
+        self.detail_log.borrow_mut().clear();
+        *self.selected.borrow_mut() = None;
+        self.scroll.vadjustment().set_value(0.0);
+        if !self.shooting.get() {
+            self.send(Request::RefreshDiagnostics, Some("diag".into()));
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let since = coupler_core::now_ms().saturating_sub(LOG_DAYS * 86_400_000);
+                let events = coupler_core::store::Store::open_read(&coupler_core::paths::db_file())
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.events_for(&id, since, 6).ok())
+                    .unwrap_or_default();
+                let _ = tx.send_blocking(Msg::DeviceLog(id, events));
+            });
+        }
+        self.rendered.borrow_mut().clear();
+        self.render();
+    }
+
+    fn close_detail(self: &Rc<Self>) {
+        self.cancel_hold();
+        *self.detail.borrow_mut() = None;
+        *self.forget_bar.borrow_mut() = None;
+        *self.selected.borrow_mut() = None;
+        self.rendered.borrow_mut().clear();
+        self.render();
+    }
+
+    fn start_hold(self: &Rc<Self>, id: String, key: Option<u32>, bar: gtk::ProgressBar) {
+        *self.hold.borrow_mut() = Some(HeldForget {
+            id,
+            hold: widgets::Hold::new(key, Instant::now(), widgets::HOLD),
+            bar,
+        });
+        if !self.hold_tick.replace(true) {
+            let w = Rc::downgrade(self);
+            glib::timeout_add_local(std::time::Duration::from_millis(33), move || {
+                let Some(b) = w.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if b.tick_hold() {
+                    glib::ControlFlow::Continue
+                } else {
+                    b.hold_tick.set(false);
+                    glib::ControlFlow::Break
+                }
+            });
+        }
+    }
+
+    fn cancel_hold(&self) {
+        if let Some(h) = self.hold.borrow_mut().take() {
+            h.bar.set_fraction(0.0);
+        }
+    }
+
+    fn tick_hold(self: &Rc<Self>) -> bool {
+        let done = {
+            let hold = self.hold.borrow();
+            let Some(h) = hold.as_ref() else {
+                return false;
+            };
+            if h.bar.root().is_none() {
+                drop(hold);
+                self.cancel_hold();
+                return false;
+            }
+            let now = Instant::now();
+            h.bar.set_fraction(h.hold.progress(now));
+            h.hold.done(now)
+        };
+        if done && let Some(h) = self.hold.borrow_mut().take() {
+            h.bar.set_fraction(0.0);
+            let tag = format!("forget:{}", h.id);
+            self.busy.borrow_mut().insert(tag.clone());
+            self.send(Request::Forget { id: h.id }, Some(tag));
+            return false;
+        }
+        true
+    }
+
+    fn update_clocks(&self) {
+        let now = coupler_core::now_ms();
+        let clocks = self.clock_labels.borrow();
+        if let Some((lbl, until)) = &clocks.scan {
+            let left = until.saturating_sub(now) / 1000;
+            lbl.set_text(&format!("Scanning \u{b7} {}:{:02}", left / 60, left % 60));
+        }
+        if let Some((lbl, deadline)) = &clocks.confirm {
+            let left = deadline.saturating_sub(now) / 1000;
+            lbl.set_text(&format!("{left}s"));
+        }
+        if let Some((lbl, deadline)) = &clocks.pin {
+            let left = deadline.saturating_sub(now) / 1000;
+            lbl.set_text(&format!("{left}s"));
+        }
+    }
+
+    fn ensure_clock_tick(self: &Rc<Self>, active: bool) {
+        if !active || self.shooting.get() || self.clock_tick.replace(true) {
+            return;
+        }
+        let w = Rc::downgrade(self);
+        glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
+            let Some(b) = w.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let keep = b.drawer.is_open()
+                && b.snap.borrow().as_ref().is_some_and(|s| {
+                    s.pairing.discovering || s.pairing.confirm.is_some() || s.pairing.pin.is_some()
+                });
+            if !keep {
+                b.clock_tick.set(false);
+                return glib::ControlFlow::Break;
+            }
+            b.update_clocks();
+            glib::ControlFlow::Continue
+        });
     }
 
     fn want_log(&self) {
@@ -471,31 +751,56 @@ impl Board {
             s.level == Level::Red,
         );
         self.tabs.set_visible(View::Lights, s.lights.configured > 0);
+        let pair_alert = s.pairing.confirm.is_some() || s.pairing.pin.is_some();
         self.tabs
-            .set_badge(View::Pair, s.pairing.confirm.is_some().then_some(1), true);
-        self.footer.set_hints(match self.view.get() {
-            View::Devices => &[
-                ("j/k", "move"),
-                ("\u{23ce}", "connect"),
-                ("l", "lights"),
-                ("Esc", ""),
-            ],
-            View::Lights => &[
-                ("j/k", "move"),
-                ("\u{23ce}", "set"),
-                ("l", "lights"),
-                ("Esc", ""),
-            ],
-            View::Pair => &[("j/k", "move"), ("\u{23ce}", "pair"), ("Esc", "")],
-            View::Log => &[("l", "lights"), ("Esc", "")],
+            .set_badge(View::Pair, pair_alert.then_some(1), true);
+        let in_detail = self.view.get() == View::Devices && self.detail.borrow().is_some();
+        self.footer.set_hints(if in_detail {
+            &[
+                ("Esc", "back"),
+                ("c", "conn"),
+                ("t", "trust"),
+                ("hold f", "forget"),
+            ]
+        } else {
+            match self.view.get() {
+                View::Devices => &[("j/k", "move"), ("i", "info"), ("p", "pair"), ("Esc", "")],
+                View::Lights => &[
+                    ("j/k", "move"),
+                    ("\u{23ce}", "set"),
+                    ("l", "lights"),
+                    ("Esc", ""),
+                ],
+                View::Pair => &[
+                    ("j/k", "move"),
+                    ("\u{23ce}", "pair"),
+                    ("r", "scan"),
+                    ("u", "ble"),
+                    ("Esc", ""),
+                ],
+                View::Log => &[("l", "lights"), ("Esc", "")],
+            }
         });
+        let tick_needed =
+            s.pairing.discovering || s.pairing.confirm.is_some() || s.pairing.pin.is_some();
+        self.ensure_clock_tick(tick_needed);
+        let has_confirm = s.pairing.confirm.is_some();
+        if has_confirm && !self.had_confirm.replace(true) {
+            *self.selected.borrow_mut() = None;
+        } else if !has_confirm {
+            self.had_confirm.set(false);
+        }
         let sig = format!(
-            "{:?}|{:?}|{:?}|{}|{}",
+            "{:?}|{:?}|{}|{}|{:?}|{:?}|{}|{}|{}",
             self.view.get(),
+            self.detail.borrow(),
+            self.auto_trust.get(),
+            self.show_unnamed.get(),
             s,
             self.busy.borrow(),
             self.lights_busy.get(),
-            self.log.borrow().len()
+            self.log.borrow().len(),
+            self.detail_log.borrow().len()
         );
         // Mid-drag on a slider: rebuild once it settles.
         if let Some(until) = self.tuning_until.get()
@@ -515,17 +820,35 @@ impl Board {
         }
         if *self.rendered.borrow() != sig {
             *self.rendered.borrow_mut() = sig;
+            *self.clock_labels.borrow_mut() = ClockLabels::default();
+            if s.pairing.pin.is_none() {
+                *self.pin_entry.borrow_mut() = None;
+            }
             match self.view.get() {
-                View::Devices => self.build_devices(&s),
+                View::Devices => {
+                    let detail_id = self.detail.borrow().clone();
+                    if let Some(id) = detail_id {
+                        if let Some(d) = s.device(&id).cloned() {
+                            self.build_detail(&d, &s);
+                        } else {
+                            *self.detail.borrow_mut() = None;
+                            *self.forget_bar.borrow_mut() = None;
+                            self.build_devices(&s);
+                        }
+                    } else {
+                        self.build_devices(&s);
+                    }
+                }
                 View::Lights => self.build_lights(&s),
                 View::Pair => self.build_pair(&s),
                 View::Log => self.build_log(),
             }
         }
-        if let Some(i) = self.selected.get()
-            && i >= self.tiles.borrow().len()
+        let sel_id = self.selected.borrow().clone();
+        if let Some(id) = sel_id
+            && !self.tiles.borrow().iter().any(|t| t.id == id)
         {
-            self.selected.set(None);
+            *self.selected.borrow_mut() = None;
         }
         self.mark_selected();
     }
@@ -539,10 +862,22 @@ impl Board {
         });
         let (status, chip) = if s.pairing.confirm.is_some() {
             (Status::Stop, "confirm passkey")
+        } else if s.pairing.pin.is_some() {
+            (Status::Caution, "enter PIN")
+        } else if s.pairing.error.is_some() && self.view.get() == View::Pair {
+            (Status::Stop, "pair failed")
+        } else if s
+            .adapter
+            .as_ref()
+            .is_some_and(|a| a.state == AdapterState::FirmwareStuck)
+        {
+            (Status::Stop, "adapter fault")
+        } else if s.pairing.discovering && self.view.get() == View::Pair {
+            (Status::Frost, "scanning")
         } else {
             match s.level {
                 Level::Red => (Status::Stop, "nearly empty"),
-                Level::Amber => (Status::Caution, "charge soon"),
+                Level::Amber => (Status::Caution, amber_chip(s)),
                 Level::Frost => (Status::Frost, "charging"),
                 Level::Quiet => (Status::Idle, "all good"),
             }
@@ -561,8 +896,7 @@ impl Board {
         };
         match s.low() {
             0 => {}
-            1 => sub.push_str(" \u{b7} 1 needs a charge"),
-            n => sub.push_str(&format!(" \u{b7} {n} need a charge")),
+            n => sub.push_str(&format!(" \u{b7} {n} low")),
         }
         if s.lights.configured > 0 {
             sub.push_str(if s.lights.on {
@@ -588,9 +922,150 @@ impl Board {
         });
     }
 
+    fn adapter_strip(self: &Rc<Self>, s: &Snapshot) {
+        if let Some(a) = &s.adapter
+            && a.state == AdapterState::FirmwareStuck
+        {
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 7);
+            card.add_css_class("tile");
+            card.add_css_class("stop");
+            card.append(&label("UB500 dongle firmware stuck", &["name"]));
+            let msg = label(
+                a.detail
+                    .as_deref()
+                    .unwrap_or("USB 2357:0604 detected, but BlueZ reports no controller."),
+                &["sub"],
+            );
+            msg.set_wrap(true);
+            card.append(&msg);
+            let well = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            well.add_css_class("well");
+            well.add_css_class("error-well");
+            if let Some(off) = a.onboard_disabled {
+                let l = label(
+                    &format!(
+                        "Onboard MediaTek (13d3:3602): {}",
+                        if off { "disabled" } else { "active!" }
+                    ),
+                    if off { &["go"] } else { &["caution"] },
+                );
+                well.append(&l);
+            }
+            if let Some(off) = a.autosuspend_off {
+                let l = label(
+                    &format!("btusb autosuspend: {}", if off { "off" } else { "on" }),
+                    if off { &["go"] } else { &["caution"] },
+                );
+                well.append(&l);
+            }
+            card.append(&well);
+            if a.can_reset_ub500 {
+                let busy = self.busy.borrow().contains("reset");
+                let btn = gtk::Button::with_label(if busy {
+                    "Resetting UB500\u{2026}"
+                } else {
+                    "Reset UB500 Now"
+                });
+                btn.add_css_class("flat-chip");
+                btn.set_sensitive(!busy);
+                describe(&btn, "Run bt-dongle-watchdog.service to replug the UB500");
+                let w = Rc::downgrade(self);
+                btn.connect_clicked(move |_| {
+                    if let Some(b) = w.upgrade() {
+                        b.reset_adapter();
+                    }
+                });
+                card.append(&btn);
+            }
+            self.list.append(&card);
+            return;
+        }
+        if let Some(a) = &s.adapter
+            && a.state == AdapterState::OnboardConflict
+        {
+            let strip = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            strip.add_css_class("strip");
+            strip.add_css_class("caution");
+            let l = label(
+                a.detail
+                    .as_deref()
+                    .unwrap_or("Onboard MediaTek adapter active instead of UB500."),
+                &["note-line", "caution"],
+            );
+            l.set_wrap(true);
+            l.set_hexpand(true);
+            strip.append(&l);
+            self.list.append(&strip);
+        }
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.add_css_class("well");
+        row.add_css_class("health-strip");
+        let (dot_class, text) = match (&s.adapter, s.bluetooth) {
+            (Some(a), Some(true)) if a.state == AdapterState::Healthy => {
+                let hci = a.hci.as_deref().unwrap_or("hci0");
+                let label_text = if a.label == hci {
+                    format!("{hci} \u{b7} up")
+                } else {
+                    format!("{} \u{b7} {hci} \u{b7} up", a.label)
+                };
+                ("", label_text)
+            }
+            (Some(a), _) if a.state == AdapterState::OnboardConflict => {
+                ("caution", format!("{} \u{b7} conflict", a.label))
+            }
+            (_, Some(false)) => ("idle", "Bluetooth off".into()),
+            (None, Some(true)) => ("", "Bluetooth \u{b7} up".into()),
+            _ => ("stop", "No controller".into()),
+        };
+        let dot = label("\u{25cf}", &["health-dot"]);
+        if !dot_class.is_empty() {
+            dot.add_css_class(dot_class);
+        }
+        dot.set_valign(gtk::Align::Center);
+        row.append(&dot);
+        let txt = label(&text, &["health-text"]);
+        txt.set_hexpand(true);
+        txt.set_valign(gtk::Align::Center);
+        txt.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        row.append(&txt);
+        let pair_btn = gtk::Button::with_label("+ Pair device");
+        pair_btn.add_css_class("pair-cta");
+        pair_btn.set_valign(gtk::Align::Center);
+        pair_btn.set_focus_on_click(false);
+        pair_btn.set_sensitive(s.bluetooth == Some(true));
+        describe(&pair_btn, "Open Pair tab to discover and pair a device (p)");
+        let w = Rc::downgrade(self);
+        pair_btn.connect_clicked(move |_| {
+            if let Some(b) = w.upgrade() {
+                b.set_view(View::Pair);
+            }
+        });
+        row.append(&pair_btn);
+        self.list.append(&row);
+    }
+
+    fn reset_adapter(self: &Rc<Self>) {
+        if !self.busy.borrow_mut().insert("reset".into()) {
+            return;
+        }
+        self.send(Request::ResetAdapter, Some("reset".into()));
+        self.rendered.borrow_mut().clear();
+        self.render();
+    }
+
+    fn force_central(self: &Rc<Self>) {
+        if !self.busy.borrow_mut().insert("force_central".into()) {
+            return;
+        }
+        self.send(Request::ForceCentral, Some("force_central".into()));
+        self.rendered.borrow_mut().clear();
+        self.render();
+    }
+
     fn build_devices(self: &Rc<Self>, s: &Snapshot) {
         widgets::clear(&self.list);
         self.tiles.borrow_mut().clear();
+        self.adapter_strip(s);
         let devices: Vec<&Device> = s
             .devices
             .iter()
@@ -600,14 +1075,10 @@ impl Board {
             let text = match s.bluetooth {
                 None => "Bluetooth is not running, and no batteries are in sight.",
                 Some(false) => "Bluetooth is off. Pair or connect devices once it is on.",
-                Some(true) => "No devices yet. Open the Pair tab to pair one.",
+                Some(true) => "No devices yet. Click + Pair device to pair one.",
             };
             self.list.append(&widgets::empty(text));
             return;
-        }
-        if s.bluetooth == Some(false) {
-            self.list
-                .append(&label("Bluetooth is off", &["dim", "note-line"]));
         }
         let now = coupler_core::now_ms();
         for w in &s.calls {
@@ -645,11 +1116,7 @@ impl Board {
         root.add_css_class("tile");
         root.add_css_class("device");
         let level = d.level(&s.thresholds);
-        match level {
-            Level::Red => root.add_css_class("stop"),
-            Level::Amber => root.add_css_class("caution"),
-            _ => {}
-        }
+        apply_level_class(&root, level);
         if !d.connected {
             root.add_css_class("away");
         }
@@ -689,16 +1156,31 @@ impl Board {
         sub_label.set_wrap(true);
         sub_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         text.append(&sub_label);
+        // Keep healthy tiles uncluttered; surface role only when a classic link
+        // flipped to PERIPHERAL (causes A2DP stutter on the UB500).
+        if (d.connected || d.bt_connected == Some(true))
+            && d.transport == Some(LinkTransport::Classic)
+            && d.link_role == Some(LinkRole::Peripheral)
+        {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            row.append(&label("PERIPHERAL", &["badge", "periph"]));
+            text.append(&row);
+        }
         top.append(&text);
+        if d.address.is_some() {
+            text.set_cursor_from_name(Some("pointer"));
+            let click = gtk::GestureClick::new();
+            let (w, id) = (Rc::downgrade(self), d.id.clone());
+            click.connect_released(move |_, _, _, _| {
+                if let Some(board) = w.upgrade() {
+                    board.open_detail(id.clone());
+                }
+            });
+            text.add_controller(click);
+        }
         if let Some(p) = d.battery_percent {
-            let pct = label(&format!("{p}%"), &["percent"]);
+            let pct = percent_label(p, level);
             pct.set_valign(gtk::Align::Center);
-            match level {
-                Level::Red => pct.add_css_class("stop"),
-                Level::Amber => pct.add_css_class("caution"),
-                Level::Frost => pct.add_css_class("frost"),
-                Level::Quiet => {}
-            }
             top.append(&pct);
         }
         if d.address.is_some() {
@@ -727,9 +1209,7 @@ impl Board {
         }
         root.append(&top);
         if let Some(p) = d.battery_percent {
-            let m = widgets::meter(p as f64 / 100.0, false);
-            widgets::set_status(&m, status_of(level));
-            root.append(&m);
+            root.append(&battery_meter(p, level));
         }
         root
     }
@@ -1051,8 +1531,344 @@ impl Board {
         self.render();
     }
 
+    /// Inline radio/bond diagnostics card for one Bluetooth device.
+    /// Keeps audio routing and active codecs strictly in Points.
+    fn build_detail(self: &Rc<Self>, d: &Device, s: &Snapshot) {
+        widgets::clear(&self.list);
+        self.tiles.borrow_mut().clear();
+        let now = coupler_core::now_ms();
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let back = gtk::Button::with_label("\u{2190} Devices");
+        back.add_css_class("flat-chip");
+        back.set_focus_on_click(false);
+        let w = Rc::downgrade(self);
+        back.connect_clicked(move |_| {
+            if let Some(b) = w.upgrade() {
+                b.close_detail();
+            }
+        });
+        head.append(&back);
+        let title = label(&d.name, &["detail-title"]);
+        title.set_hexpand(true);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        head.append(&title);
+        if let Some(trusted) = d.trusted {
+            let b = label(
+                if trusted { "Trusted" } else { "Untrusted" },
+                if trusted {
+                    &["badge", "go"]
+                } else {
+                    &["badge"]
+                },
+            );
+            b.set_valign(gtk::Align::Center);
+            head.append(&b);
+        }
+        self.list.append(&head);
+
+        if let Some(addr) = &d.address {
+            let id_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let mut text = addr.clone();
+            if d.via == Via::BaseStation {
+                text.push_str(" \u{b7} base station");
+            }
+            let mac = label(&text, &["detail-mac"]);
+            mac.set_hexpand(true);
+            id_row.append(&mac);
+            let copy = gtk::Button::with_label("Copy");
+            copy.add_css_class("escape-link");
+            copy.set_focus_on_click(false);
+            let addr_copy = addr.clone();
+            let w = Rc::downgrade(self);
+            copy.connect_clicked(move |_| {
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(&addr_copy);
+                }
+                if let Some(b) = w.upgrade() {
+                    b.notice
+                        .flash("Copied MAC address", Tone::Info, Tone::Info.lasts());
+                }
+            });
+            id_row.append(&copy);
+            self.list.append(&id_row);
+        }
+
+        if let Some(p) = d.battery_percent {
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            tile.add_css_class("tile");
+            tile.add_css_class("device");
+            let level = d.level(&s.thresholds);
+            apply_level_class(&tile, level);
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let lbl = label("BATTERY & FORECAST", &["metric-key"]);
+            lbl.set_hexpand(true);
+            top.append(&lbl);
+            top.append(&percent_label(p, level));
+            tile.append(&top);
+            tile.append(&battery_meter(p, level));
+            let mut parts = vec![];
+            if d.charging == Some(true) {
+                parts.push("charging".into());
+            }
+            if let Some(h) = d.hours_left {
+                parts.push(format!("{} left", coupler_core::forecast::words(h)));
+                if let Some(by) = d.charge_by(&s.thresholds, now)
+                    && by < now + 14 * 86_400_000
+                {
+                    parts.push(format!("charge by {}", coupler_core::time::ahead(now, by)));
+                }
+            }
+            if let Some(w) = d.wear_percent {
+                parts.push(format!("wear: +{w}% drain"));
+            }
+            if !parts.is_empty() {
+                tile.append(&label(&parts.join(" \u{b7} "), &["sub"]));
+            }
+            self.list.append(&tile);
+        }
+
+        // Pure radio / BlueZ diagnostics grid (no Points route, no audio codec).
+        let diag = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        diag.add_css_class("tile");
+        diag.append(&label("LINK & RADIO DIAGNOSTICS", &["metric-key"]));
+        let grid = gtk::Grid::new();
+        grid.set_column_spacing(6);
+        grid.set_row_spacing(6);
+        grid.set_column_homogeneous(true);
+
+        let cell = |k: &str, v: &str, v_class: Option<&str>, sub: &str| {
+            let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            b.add_css_class("metrics-cell");
+            b.append(&label(k, &["metric-key"]));
+            let vl = match v_class {
+                Some(c) => label(v, &["metric-val", c]),
+                None => label(v, &["metric-val"]),
+            };
+            b.append(&vl);
+            b.append(&label(sub, &["metric-sub"]));
+            b
+        };
+        let bt_on = d.bt_connected.unwrap_or(d.connected);
+        let (role_val, role_cls, role_sub) = match (bt_on, d.link_role) {
+            (true, Some(LinkRole::Central)) => ("CENTRAL", Some("go"), "host controls link"),
+            (true, Some(LinkRole::Peripheral)) => {
+                ("PERIPHERAL", Some("caution"), "may stutter Classic")
+            }
+            (true, None) => ("linked", None, "role unavailable"),
+            (false, _) => ("offline", Some("dim"), "not connected"),
+        };
+        let role_cell = cell("LINK ROLE", role_val, role_cls, role_sub);
+        if bt_on
+            && d.transport == Some(LinkTransport::Classic)
+            && d.link_role == Some(LinkRole::Peripheral)
+        {
+            let fc = gtk::Button::with_label("Force Central");
+            fc.add_css_class("flat-chip");
+            fc.set_focus_on_click(false);
+            let w = Rc::downgrade(self);
+            fc.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    b.force_central();
+                }
+            });
+            role_cell.append(&fc);
+        }
+        grid.attach(&role_cell, 0, 0, 1, 1);
+
+        let (tr_val, tr_sub) = match (d.transport, d.via) {
+            (Some(t), Via::BaseStation) => (t.label(), "2.4 GHz base + BT"),
+            (Some(LinkTransport::Classic), _) => ("Classic", "BR/EDR link"),
+            (Some(LinkTransport::Le), _) => ("LE", "Bluetooth Low Energy"),
+            (Some(LinkTransport::Unknown), _) | (None, _) => ("Unknown", "BlueZ default"),
+        };
+        grid.attach(&cell("TRANSPORT", tr_val, None, tr_sub), 1, 0, 1, 1);
+
+        let (sig_val, sig_sub) = match (bt_on, d.rssi) {
+            (true, Some(r)) => (format!("{r} dBm"), signal_quality(r)),
+            (true, None) => ("active".into(), "RSSI not reported"),
+            (false, _) => ("offline".into(), "not connected"),
+        };
+        grid.attach(&cell("SIGNAL", &sig_val, None, sig_sub), 0, 1, 1, 1);
+
+        let cap_text = if d.capabilities.is_empty() {
+            "none".into()
+        } else {
+            d.capabilities.join(" \u{b7} ")
+        };
+        grid.attach(
+            &cell(
+                "PROFILES (BLUEZ)",
+                &cap_text,
+                Some("frost"),
+                "advertised UUIDs",
+            ),
+            1,
+            1,
+            1,
+            1,
+        );
+        diag.append(&grid);
+        self.list.append(&diag);
+
+        if d.address.is_some() {
+            let ctrls = gtk::Grid::new();
+            ctrls.set_column_spacing(6);
+            ctrls.set_row_spacing(6);
+            ctrls.set_column_homogeneous(true);
+
+            let busy = self.busy.borrow().contains(&d.id);
+            let conn_btn = gtk::Button::with_label(match (busy, bt_on) {
+                (true, false) => "Connecting\u{2026}",
+                (true, true) => "Disconnecting\u{2026}",
+                (false, true) => "Disconnect BT",
+                (false, false) => "Connect BT",
+            });
+            conn_btn.add_css_class("flat-chip");
+            conn_btn.set_focus_on_click(false);
+            conn_btn.set_sensitive(!busy && s.bluetooth == Some(true));
+            let (w, id, on) = (Rc::downgrade(self), d.id.clone(), !bt_on);
+            conn_btn.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    b.connect_device(&id, on);
+                }
+            });
+            ctrls.attach(&conn_btn, 0, 0, 1, 1);
+
+            let trusted = d.trusted.unwrap_or(false);
+            let trust_btn =
+                gtk::Button::with_label(if trusted { "Trust: ON" } else { "Trust: OFF" });
+            trust_btn.add_css_class("flat-chip");
+            trust_btn.set_focus_on_click(false);
+            trust_btn.set_sensitive(!self.busy.borrow().contains("trust"));
+            let (w, id) = (Rc::downgrade(self), d.id.clone());
+            trust_btn.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    b.set_trusted(&id, !trusted);
+                }
+            });
+            ctrls.attach(&trust_btn, 1, 0, 1, 1);
+
+            let repair_busy = self.busy.borrow().contains("repair") || s.pairing.busy.is_some();
+            let repair_btn = gtk::Button::with_label(if repair_busy {
+                "Re-pairing\u{2026}"
+            } else {
+                "Re-pair"
+            });
+            repair_btn.add_css_class("flat-chip");
+            repair_btn.set_focus_on_click(false);
+            repair_btn.set_sensitive(!repair_busy && s.bluetooth == Some(true));
+            let (w, id) = (Rc::downgrade(self), d.id.clone());
+            repair_btn.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    b.re_pair(&id);
+                }
+            });
+            ctrls.attach(&repair_btn, 0, 1, 1, 1);
+
+            let forget = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(2)
+                .accessible_role(gtk::AccessibleRole::Button)
+                .build();
+            forget.add_css_class("hold-btn");
+            let fl = label("Hold to Forget", &[]);
+            fl.set_halign(gtk::Align::Center);
+            forget.append(&fl);
+            let bar = widgets::hold_bar();
+            bar.set_visible(true);
+            *self.forget_bar.borrow_mut() = Some(bar.clone());
+            forget.append(&bar);
+            let press = gtk::GestureClick::new();
+            press.set_button(1);
+            let (w, id, bar2) = (Rc::downgrade(self), d.id.clone(), bar.clone());
+            press.connect_pressed(move |_, _, _, _| {
+                if let Some(b) = w.upgrade() {
+                    b.start_hold(id.clone(), None, bar2.clone());
+                }
+            });
+            let w = Rc::downgrade(self);
+            press.connect_released(move |_, _, _, _| {
+                if let Some(b) = w.upgrade() {
+                    b.cancel_hold();
+                }
+            });
+            let w = Rc::downgrade(self);
+            press.connect_cancel(move |_, _| {
+                if let Some(b) = w.upgrade() {
+                    b.cancel_hold();
+                }
+            });
+            forget.add_controller(press);
+            ctrls.attach(&forget, 1, 1, 1, 1);
+            self.list.append(&ctrls);
+        }
+
+        let log = self.detail_log.borrow();
+        if !log.is_empty() {
+            self.section("RECENT HISTORY");
+            let well = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            well.add_css_class("well");
+            well.add_css_class("hist-box");
+            for e in log.iter() {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                row.add_css_class("hist-row");
+                let when = label(&coupler_core::time::stamp(now, e.at), &["dim", "time"]);
+                when.set_width_chars(15);
+                row.append(&when);
+                let what = label(
+                    &e.what,
+                    if e.what == "connected" {
+                        &["go"]
+                    } else {
+                        &["dim"]
+                    },
+                );
+                row.append(&what);
+                well.append(&row);
+            }
+            self.list.append(&well);
+        }
+    }
+
+    fn set_trusted(self: &Rc<Self>, id: &str, trusted: bool) {
+        if !self.busy.borrow_mut().insert("trust".into()) {
+            return;
+        }
+        self.send(
+            Request::SetTrusted {
+                id: id.to_string(),
+                trusted,
+            },
+            Some("trust".into()),
+        );
+        self.rendered.borrow_mut().clear();
+        self.render();
+    }
+
+    fn re_pair(self: &Rc<Self>, id: &str) {
+        if !self.busy.borrow_mut().insert("repair".into()) {
+            return;
+        }
+        self.send(
+            Request::RePair {
+                id: id.to_string(),
+                auto_trust: self.auto_trust.get(),
+            },
+            Some("repair".into()),
+        );
+        self.set_view_inner(View::Pair, false);
+    }
+
     fn answer(self: &Rc<Self>, accept: bool) {
         self.send(Request::Confirm { accept }, Some("confirm".into()));
+    }
+
+    fn submit_pin(self: &Rc<Self>, value: Option<String>) {
+        self.send(Request::SubmitPin { value }, Some("pin".into()));
+    }
+
+    fn cancel_pair(self: &Rc<Self>) {
+        self.send(Request::CancelPair, Some("cancel_pair".into()));
     }
 
     fn pair_device(self: &Rc<Self>, address: &str) {
@@ -1063,6 +1879,7 @@ impl Board {
         self.send(
             Request::Pair {
                 address: address.to_string(),
+                auto_trust: self.auto_trust.get(),
             },
             Some("pair".into()),
         );
@@ -1070,24 +1887,256 @@ impl Board {
         self.render();
     }
 
-    /// Nearby devices to pair, and the passkey a pairing asks about.
-    fn build_pair(self: &Rc<Self>, s: &Snapshot) {
-        widgets::clear(&self.list);
-        self.tiles.borrow_mut().clear();
-        let p = &s.pairing;
-        if s.bluetooth != Some(true) {
-            self.list.append(&widgets::empty(
-                "Bluetooth is off. Turn it on to pair a device.",
-            ));
+    fn open_external(self: &Rc<Self>, tool: &str) {
+        let (argv, required): (Vec<&str>, Vec<&str>) = match tool {
+            "blueman" => (vec!["blueman-manager"], vec!["blueman-manager"]),
+            "bluetoothctl" => (
+                vec!["kitty", "--class", "float-term", "-e", "bluetoothctl"],
+                vec!["kitty", "bluetoothctl"],
+            ),
+            _ => return,
+        };
+        if !self.shooting.get()
+            && let Some(missing) = required.into_iter().find(|b| !on_path(b))
+        {
+            self.notice.flash(
+                &format!("{missing} is not installed"),
+                Tone::Error,
+                Tone::Error.lasts(),
+            );
             return;
         }
+        self.hide();
+        if self.shooting.get() {
+            return;
+        }
+        let mut cmd = std::process::Command::new("systemd-run");
+        cmd.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--slice=app.slice",
+            "--",
+        ])
+        .args(&argv)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        let spawned = cmd.spawn().or_else(|_| {
+            std::process::Command::new(argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        });
+        if let Ok(mut child) = spawned {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+
+    fn escape_hatch(self: &Rc<Self>, caption: &str) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.add_css_class("escape-row");
+        let cap = label(caption, &["dim"]);
+        cap.set_hexpand(true);
+        row.append(&cap);
+        for (text, key) in [
+            ("blueman-manager \u{2197}", "blueman"),
+            ("bluetoothctl \u{2197}", "bluetoothctl"),
+        ] {
+            let b = gtk::Button::with_label(text);
+            b.add_css_class("escape-link");
+            b.set_focus_on_click(false);
+            let w = Rc::downgrade(self);
+            b.connect_clicked(move |_| {
+                if let Some(board) = w.upgrade() {
+                    board.open_external(key);
+                }
+            });
+            row.append(&b);
+        }
+        row
+    }
+
+    fn nearby_row(self: &Rc<Self>, n: &Nearby, busy: Option<&str>, unnamed: bool) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        row.add_css_class(if unnamed { "unnamed-row" } else { "tile" });
+        if !unnamed {
+            row.add_css_class("device");
+            let glyph = label(n.kind.glyph(), &["glyph"]);
+            glyph.set_valign(gtk::Align::Center);
+            row.append(&glyph);
+        }
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        let name = label(
+            if unnamed { &n.address } else { &n.name },
+            if unnamed { &["unnamed-mac"] } else { &["name"] },
+        );
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.append(&name);
+        let mut sub = vec![];
+        if unnamed {
+            sub.push(n.vendor.as_deref().unwrap_or("Unknown BLE").to_string());
+        } else {
+            sub.push(n.kind.as_str().to_string());
+            if let Some(t) = n.transport {
+                sub.push(t.label().to_string());
+            }
+        }
+        if let Some(r) = n.rssi {
+            sub.push(format!("{r} dBm"));
+        }
+        text.append(&label(
+            &sub.join(" \u{b7} "),
+            if unnamed { &["unnamed-meta"] } else { &["sub"] },
+        ));
+        row.append(&text);
+        if let Some(r) = n.rssi {
+            let bars = label(rssi_bars(r), &["signal"]);
+            if r < -78 {
+                bars.add_css_class("dim");
+            } else if r < -66 {
+                bars.add_css_class("weak");
+            }
+            bars.set_valign(gtk::Align::Center);
+            row.append(&bars);
+        }
+        let this = busy == Some(n.address.as_str());
+        let b = gtk::Button::with_label(if this { "Pairing\u{2026}" } else { "Pair" });
+        b.add_css_class("flat-chip");
+        b.set_valign(gtk::Align::Center);
+        b.set_focus_on_click(false);
+        b.set_sensitive(busy.is_none());
+        describe(&b, &format!("Pair and connect {} (\u{23ce})", n.name));
+        let (w, a) = (Rc::downgrade(self), n.address.clone());
+        b.connect_clicked(move |_| {
+            if let Some(board) = w.upgrade() {
+                board.pair_device(&a);
+            }
+        });
+        row.append(&b);
+        row
+    }
+
+    /// Nearby devices to pair, active Agent1 flows, failures, and escape hatch.
+    fn build_pair(self: &Rc<Self>, s: &Snapshot) {
+        let p = &s.pairing;
+        // Preserve the live PIN entry and its focus/cursor across snapshot rebuilds.
+        let preserved_pin = p.pin.as_ref().and_then(|pin| {
+            let key = (pin.address.clone(), pin.numeric_only);
+            let saved = self.pin_entry.borrow();
+            let (k, existing) = saved.as_ref()?;
+            if *k != key {
+                return None;
+            }
+            let win_focus = gtk::prelude::GtkWindowExt::focus(self.drawer.window());
+            let had_focus = existing.has_focus()
+                || win_focus
+                    .as_ref()
+                    .is_some_and(|f| f == existing || f.is_ancestor(existing));
+            let cursor = existing.position();
+            let sel = existing.selection_bounds();
+            let e = existing.clone();
+            drop(saved);
+            if let Some(parent) = e.parent().and_downcast::<gtk::Box>() {
+                parent.remove(&e);
+            }
+            Some((e, had_focus, cursor, sel))
+        });
+        widgets::clear(&self.list);
+        self.tiles.borrow_mut().clear();
+        if s.bluetooth != Some(true) {
+            self.adapter_strip(s);
+            self.list.append(&widgets::empty(
+                "Bluetooth is off or unavailable. Turn it on or reset the adapter to pair.",
+            ));
+            self.list.append(&self.escape_hatch("Need manual tools?"));
+            return;
+        }
+        let now = coupler_core::now_ms();
+
+        // Scan control bar.
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        bar.add_css_class("well");
+        bar.add_css_class("scan-bar");
+        let dot = label("\u{25cf}", &["scan-dot"]);
+        if !p.discovering {
+            dot.add_css_class("idle");
+        }
+        bar.append(&dot);
+        let scan_words = if p.discovering {
+            if let Some(until) = p.discover_until_ms {
+                let left = until.saturating_sub(now) / 1000;
+                format!("Scanning \u{b7} {}:{:02}", left / 60, left % 60)
+            } else {
+                "Scanning\u{2026}".into()
+            }
+        } else if p.busy.is_some() {
+            "Scan paused while pairing".into()
+        } else {
+            "Scan paused".into()
+        };
+        let scan_lbl = label(&scan_words, &["scan-text"]);
+        scan_lbl.set_hexpand(true);
+        scan_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        if p.discovering
+            && let Some(until) = p.discover_until_ms
+        {
+            self.clock_labels.borrow_mut().scan = Some((scan_lbl.clone(), until));
+        }
+        bar.append(&scan_lbl);
+        let trust_toggle = gtk::Button::with_label(if self.auto_trust.get() {
+            "Trust: ON"
+        } else {
+            "Trust: OFF"
+        });
+        trust_toggle.add_css_class("flat-chip");
+        trust_toggle.set_focus_on_click(false);
+        let w = Rc::downgrade(self);
+        trust_toggle.connect_clicked(move |_| {
+            if let Some(b) = w.upgrade() {
+                b.auto_trust.set(!b.auto_trust.get());
+                b.rendered.borrow_mut().clear();
+                b.render();
+            }
+        });
+        bar.append(&trust_toggle);
+        let scan_btn = gtk::Button::with_label(if p.discovering { "Stop" } else { "Scan" });
+        scan_btn.add_css_class("flat-chip");
+        scan_btn.set_focus_on_click(false);
+        scan_btn.set_sensitive(p.busy.is_none());
+        let (w, next_on) = (Rc::downgrade(self), !p.discovering);
+        scan_btn.connect_clicked(move |_| {
+            if let Some(b) = w.upgrade() {
+                b.send(Request::Discover { on: next_on }, Some("discover".into()));
+            }
+        });
+        bar.append(&scan_btn);
+        self.list.append(&bar);
+
+        // (a) Numeric Comparison.
         if let Some(c) = &p.confirm {
             let tile = gtk::Box::new(gtk::Orientation::Vertical, 8);
             tile.add_css_class("tile");
             tile.add_css_class("stop");
             tile.add_css_class("passkey");
-            tile.append(&label(&format!("{} shows a passkey", c.name), &["name"]));
-            tile.append(&label(&c.passkey, &["passkey-digits"]));
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let title = label(&format!("{} shows a passkey", c.name), &["name"]);
+            title.set_hexpand(true);
+            top.append(&title);
+            if let Some(deadline) = c.deadline_ms {
+                let left = deadline.saturating_sub(now) / 1000;
+                let timer = label(&format!("{left}s"), &["badge", "stop"]);
+                self.clock_labels.borrow_mut().confirm = Some((timer.clone(), deadline));
+                top.append(&timer);
+            }
+            tile.append(&top);
+            tile.append(&label(&format_passkey(&c.passkey), &["passkey-digits"]));
             tile.append(&label(
                 "Confirm only if the device shows the same six digits.",
                 &["sub"],
@@ -1096,6 +2145,7 @@ impl Board {
             for (text, accept) in [("Confirm", true), ("Reject", false)] {
                 let b = gtk::Button::with_label(text);
                 b.add_css_class("flat-chip");
+                b.set_focus_on_click(false);
                 let w = Rc::downgrade(self);
                 b.connect_clicked(move |_| {
                     if let Some(board) = w.upgrade() {
@@ -1107,69 +2157,298 @@ impl Board {
             tile.append(&row);
             self.push_tile("confirm".into(), &tile);
         }
+
+        // (b) DisplayPasskey / DisplayPinCode with live `entered` slots.
         if let Some(c) = &p.display {
             let tile = gtk::Box::new(gtk::Orientation::Vertical, 6);
             tile.add_css_class("tile");
+            tile.add_css_class("frost");
             tile.add_css_class("passkey");
-            tile.append(&label(
-                &format!("Type this on {}, then Enter", c.name),
-                &["name"],
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let title = label(&format!("Type on {}, then Enter", c.name), &["name"]);
+            title.set_hexpand(true);
+            top.append(&title);
+            let total = c.passkey.chars().count();
+            top.append(&label(
+                &format!("{}/{}", (c.entered as usize).min(total), total),
+                &["badge", "frost"],
             ));
-            tile.append(&label(&c.passkey, &["passkey-digits"]));
+            tile.append(&top);
+            let slots = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            slots.add_css_class("passkey-slots");
+            slots.set_halign(gtk::Align::Center);
+            for (i, ch) in c.passkey.chars().enumerate() {
+                let l = label(&ch.to_string(), &["passkey-slot"]);
+                l.set_xalign(0.5);
+                if i < c.entered as usize {
+                    l.add_css_class("done");
+                } else if i == c.entered as usize {
+                    l.add_css_class("next");
+                }
+                slots.append(&l);
+            }
+            let enter = label("\u{23ce}", &["passkey-slot"]);
+            enter.set_xalign(0.5);
+            if c.entered as usize >= total {
+                enter.add_css_class("next");
+            }
+            slots.append(&enter);
+            tile.append(&slots);
+            let cancel = gtk::Button::with_label("Cancel pairing");
+            cancel.add_css_class("flat-chip");
+            cancel.set_focus_on_click(false);
+            let w = Rc::downgrade(self);
+            cancel.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    b.cancel_pair();
+                }
+            });
+            tile.append(&cancel);
             self.list.append(&tile);
         }
+
+        // (c) RequestPinCode / RequestPasskey input card.
+        if let Some(pin) = &p.pin {
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            tile.add_css_class("tile");
+            tile.add_css_class("caution");
+            tile.add_css_class("passkey");
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let title = label(
+                &format!(
+                    "{} requests a {}",
+                    pin.name,
+                    if pin.numeric_only { "passkey" } else { "PIN" }
+                ),
+                &["name"],
+            );
+            title.set_hexpand(true);
+            top.append(&title);
+            if let Some(deadline) = pin.deadline_ms {
+                let left = deadline.saturating_sub(now) / 1000;
+                let timer = label(&format!("{left}s"), &["badge", "caution"]);
+                self.clock_labels.borrow_mut().pin = Some((timer.clone(), deadline));
+                top.append(&timer);
+            }
+            tile.append(&top);
+            let key = (pin.address.clone(), pin.numeric_only);
+            let (entry, restore_focus) = if let Some((existing, had_focus, cursor, sel)) =
+                preserved_pin.clone()
+            {
+                (existing, had_focus.then_some((cursor, sel)))
+            } else {
+                let e = gtk::Entry::new();
+                e.set_placeholder_text(Some(if pin.numeric_only {
+                    "6-digit passkey"
+                } else {
+                    "PIN (e.g. 0000)"
+                }));
+                let w = Rc::downgrade(self);
+                let e_clone = e.clone();
+                e.connect_activate(move |_| {
+                    if let Some(b) = w.upgrade() {
+                        let val = e_clone.text().trim().to_string();
+                        if val.is_empty() {
+                            b.notice
+                                .flash("Enter a PIN first", Tone::Error, Tone::Error.lasts());
+                            e_clone.grab_focus();
+                        } else {
+                            b.submit_pin(Some(val));
+                        }
+                    }
+                });
+                *self.pin_entry.borrow_mut() = Some((key, e.clone()));
+                (e, Some((0, None)))
+            };
+            tile.append(&entry);
+            let presets = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            presets.append(&label("Quick:", &["sub"]));
+            for code in ["0000", "1234"] {
+                let b = gtk::Button::with_label(code);
+                b.add_css_class("flat-chip");
+                b.set_focus_on_click(false);
+                let e_clone = entry.clone();
+                b.connect_clicked(move |_| {
+                    e_clone.set_text(code);
+                });
+                presets.append(&b);
+            }
+            tile.append(&presets);
+            let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let submit = gtk::Button::with_label("Submit");
+            submit.add_css_class("flat-chip");
+            submit.set_focus_on_click(false);
+            let (w, e_clone) = (Rc::downgrade(self), entry.clone());
+            submit.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    let val = e_clone.text().trim().to_string();
+                    if val.is_empty() {
+                        b.notice
+                            .flash("Enter a PIN first", Tone::Error, Tone::Error.lasts());
+                        e_clone.grab_focus();
+                    } else {
+                        b.submit_pin(Some(val));
+                    }
+                }
+            });
+            actions.append(&submit);
+            let cancel = gtk::Button::with_label("Cancel");
+            cancel.add_css_class("flat-chip");
+            cancel.set_focus_on_click(false);
+            let w = Rc::downgrade(self);
+            cancel.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    b.cancel_pair();
+                }
+            });
+            actions.append(&cancel);
+            tile.append(&actions);
+            self.list.append(&tile);
+            if let Some((cursor, sel)) = restore_focus {
+                entry.grab_focus();
+                if let Some((start, end)) = sel {
+                    entry.select_region(start, end);
+                } else {
+                    entry.set_position(cursor);
+                }
+            }
+        }
+
+        // Just Works / stage progress strip while busy without an interactive modal.
+        if let Some(addr) = &p.busy
+            && p.confirm.is_none()
+            && p.display.is_none()
+            && p.pin.is_none()
+        {
+            let tile = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            tile.add_css_class("tile");
+            tile.add_css_class("frost");
+            let stage = p.stage.map(|st| st.label()).unwrap_or("pairing");
+            let txt = label(&format!("{addr} \u{b7} {stage}\u{2026}"), &["sub"]);
+            txt.set_hexpand(true);
+            tile.append(&txt);
+            let cancel = gtk::Button::with_label("Cancel");
+            cancel.add_css_class("flat-chip");
+            cancel.set_focus_on_click(false);
+            let w = Rc::downgrade(self);
+            cancel.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    b.cancel_pair();
+                }
+            });
+            tile.append(&cancel);
+            self.list.append(&tile);
+        }
+
+        // Last failure card with Retry + Escape Hatch.
+        if let Some(err) = &p.error {
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 7);
+            card.add_css_class("tile");
+            card.add_css_class("stop");
+            card.append(&label(&format!("Could not pair {}", err.name), &["name"]));
+            let why = label(&err.reason, &["sub"]);
+            why.set_wrap(true);
+            card.append(&why);
+            let raw = label(&err.raw, &["error-well"]);
+            raw.add_css_class("well");
+            raw.set_wrap(true);
+            raw.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            card.append(&raw);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let retry = gtk::Button::with_label("Retry Pair");
+            retry.add_css_class("flat-chip");
+            retry.set_focus_on_click(false);
+            let (w, addr) = (Rc::downgrade(self), err.address.clone());
+            retry.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    b.pair_device(&addr);
+                }
+            });
+            row.append(&retry);
+            let clean = gtk::Button::with_label("Clean Re-pair");
+            clean.add_css_class("flat-chip");
+            clean.set_focus_on_click(false);
+            let target = s
+                .devices
+                .iter()
+                .find(|d| {
+                    d.address
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&err.address))
+                })
+                .map(|d| d.id.clone())
+                .unwrap_or_else(|| err.address.clone());
+            let w = Rc::downgrade(self);
+            clean.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    b.re_pair(&target);
+                }
+            });
+            row.append(&clean);
+            card.append(&row);
+            self.list.append(&card);
+        }
+
         let busy = p
             .busy
             .clone()
             .or_else(|| self.busy.borrow().contains("pair").then(String::new));
         self.section(if p.discovering {
-            "NEARBY \u{b7} LOOKING"
+            "NEARBY \u{b7} SORTED BY SIGNAL"
         } else {
             "NEARBY"
         });
-        if p.nearby.is_empty() {
+        if p.nearby.is_empty() && p.unnamed.is_empty() {
             self.list.append(&widgets::empty(if p.discovering {
                 "Looking for devices. Put yours in pairing mode."
             } else {
-                "Not looking. Open this tab again to look for devices."
+                "Scan paused. Click Scan to look for nearby devices."
             }));
-            return;
-        }
-        for n in &p.nearby {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            row.add_css_class("tile");
-            row.add_css_class("device");
-            let glyph = label(n.kind.glyph(), &["glyph"]);
-            glyph.set_valign(gtk::Align::Center);
-            row.append(&glyph);
-            let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            text.set_hexpand(true);
-            let name = label(&n.name, &["name"]);
-            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            text.append(&name);
-            text.append(&label(
-                &format!("{} \u{b7} not paired", n.kind.as_str()),
-                &["sub"],
-            ));
-            row.append(&text);
-            let this = busy.as_deref() == Some(n.address.as_str());
-            let b = gtk::Button::with_label(if this { "Pairing\u{2026}" } else { "Pair" });
-            b.add_css_class("flat-chip");
-            b.set_valign(gtk::Align::Center);
-            b.set_sensitive(busy.is_none());
-            describe(
-                &b,
-                &format!("Pair, trust and connect {} (\u{23ce})", n.name),
-            );
-            let (w, a) = (Rc::downgrade(self), n.address.clone());
-            b.connect_clicked(move |_| {
-                if let Some(board) = w.upgrade() {
-                    board.pair_device(&a);
+        } else {
+            for n in &p.nearby {
+                let row = self.nearby_row(n, busy.as_deref(), false);
+                self.push_tile(format!("pair:{}", n.address), &row);
+            }
+            if !p.unnamed.is_empty() {
+                let well = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                well.add_css_class("well");
+                well.add_css_class("unnamed-box");
+                let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let expanded = self.show_unnamed.get();
+                let count = p.unnamed.len();
+                let title = label(
+                    &format!(
+                        "{} {count} unnamed BLE {}",
+                        if expanded { "\u{25be}" } else { "\u{25b8}" },
+                        if count == 1 { "device" } else { "devices" }
+                    ),
+                    &["unnamed-head"],
+                );
+                title.set_hexpand(true);
+                head.append(&title);
+                let toggle = gtk::Button::with_label(if expanded { "Hide" } else { "Show" });
+                toggle.add_css_class("flat-chip");
+                toggle.set_focus_on_click(false);
+                let w = Rc::downgrade(self);
+                toggle.connect_clicked(move |_| {
+                    if let Some(b) = w.upgrade() {
+                        b.show_unnamed.set(!b.show_unnamed.get());
+                        b.rendered.borrow_mut().clear();
+                        b.render();
+                    }
+                });
+                head.append(&toggle);
+                well.append(&head);
+                if expanded {
+                    for n in &p.unnamed {
+                        well.append(&self.nearby_row(n, busy.as_deref(), true));
+                    }
                 }
-            });
-            row.append(&b);
-            self.push_tile(format!("pair:{}", n.address), &row);
+                self.list.append(&well);
+            }
         }
+        self.list
+            .append(&self.escape_hatch("Need PAN, OBEX, or raw CLI?"));
     }
 
     fn build_lights(self: &Rc<Self>, s: &Snapshot) {
@@ -1353,28 +2632,34 @@ impl Board {
     }
 
     fn mark_selected(&self) {
-        let sel = self.selected.get();
-        for (i, t) in self.tiles.borrow().iter().enumerate() {
-            set_class(&t.root, "selected", Some(i) == sel);
+        let sel = self.selected.borrow();
+        for t in self.tiles.borrow().iter() {
+            set_class(&t.root, "selected", sel.as_deref() == Some(t.id.as_str()));
         }
     }
 
     /// Moves the selection by `by` and scrolls it into view.
     fn step(&self, by: i32) {
-        let n = self.tiles.borrow().len();
-        if n == 0 {
-            return;
-        }
-        let next = match self.selected.get() {
-            None if by > 0 => 0,
-            None => n - 1,
-            Some(i) => (i as i32 + by).clamp(0, n as i32 - 1) as usize,
+        let cur_id = self.selected.borrow().clone();
+        let next_info = {
+            let tiles = self.tiles.borrow();
+            let n = tiles.len();
+            if n == 0 {
+                return;
+            }
+            let cur = cur_id
+                .as_deref()
+                .and_then(|id| tiles.iter().position(|t| t.id == id));
+            let next = match cur {
+                None if by > 0 => 0,
+                None => n - 1,
+                Some(i) => (i as i32 + by).clamp(0, n as i32 - 1) as usize,
+            };
+            (tiles[next].id.clone(), tiles[next].root.clone())
         };
-        self.selected.set(Some(next));
+        *self.selected.borrow_mut() = Some(next_info.0);
         self.mark_selected();
-        if let Some(t) = self.tiles.borrow().get(next)
-            && let Some(r) = t.root.compute_bounds(&self.list)
-        {
+        if let Some(r) = next_info.1.compute_bounds(&self.list) {
             let adj = self.scroll.vadjustment();
             let top = r.y() as f64 - 28.0;
             let bottom = (r.y() + r.height()) as f64 + 8.0;
@@ -1385,12 +2670,12 @@ impl Board {
     /// Enter: connect or disconnect the device, set the preset, or flip the
     /// lights.
     fn activate(self: &Rc<Self>) {
-        let Some(i) = self.selected.get() else {
+        let Some(id) = self.selected.borrow().clone() else {
             return;
         };
-        let Some(id) = self.tiles.borrow().get(i).map(|t| t.id.clone()) else {
+        if !self.tiles.borrow().iter().any(|t| t.id == id) {
             return;
-        };
+        }
         if id == "switch" {
             self.light_action(LightAction::Toggle);
             return;
@@ -1429,7 +2714,7 @@ impl Board {
         NavKeys {
             tabs: self.tabs.count(),
             filter: false,
-            nested: false,
+            nested: self.view.get() == View::Devices && self.detail.borrow().is_some(),
             typing: false,
         }
     }
@@ -1437,8 +2722,16 @@ impl Board {
     fn key(self: &Rc<Self>, press: Press) -> glib::Propagation {
         if let Some(nav) = press.nav(self.nav_keys()) {
             match nav {
-                Nav::Close | Nav::Back => {
+                Nav::Close => {
+                    self.cancel_hold();
                     self.drawer.close(Close::Escape);
+                }
+                Nav::Back => {
+                    if self.view.get() == View::Devices && self.detail.borrow().is_some() {
+                        self.close_detail();
+                    } else {
+                        self.drawer.close(Close::Escape);
+                    }
                 }
                 Nav::Tab(i) => {
                     if let Some(v) = self.tabs.nth(i) {
@@ -1458,11 +2751,93 @@ impl Board {
         if press.in_entry {
             return glib::Propagation::Proceed;
         }
+        let detail_id = if self.view.get() == View::Devices {
+            self.detail.borrow().clone()
+        } else {
+            None
+        };
+        if let Some(id) = detail_id {
+            match press.key {
+                gdk::Key::c if press.fresh => {
+                    let dev = self
+                        .snap
+                        .borrow()
+                        .as_ref()
+                        .and_then(|s| s.device(&id))
+                        .cloned();
+                    if let Some(d) = dev
+                        && d.address.is_some()
+                    {
+                        self.connect_device(&id, !d.bt_connected.unwrap_or(d.connected));
+                    }
+                }
+                gdk::Key::t if press.fresh => {
+                    let dev = self
+                        .snap
+                        .borrow()
+                        .as_ref()
+                        .and_then(|s| s.device(&id))
+                        .cloned();
+                    if let Some(d) = dev
+                        && d.address.is_some()
+                    {
+                        self.set_trusted(&id, !d.trusted.unwrap_or(false));
+                    }
+                }
+                _ if press.fresh && press.letter() == Some('r') && press.shift() => {
+                    self.re_pair(&id)
+                }
+                gdk::Key::f if press.fresh => {
+                    let bar = self.forget_bar.borrow().clone().unwrap_or_else(|| {
+                        let b = widgets::hold_bar();
+                        b.set_visible(true);
+                        b
+                    });
+                    self.start_hold(id, Some(press.code), bar);
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+            return glib::Propagation::Stop;
+        }
         match press.key {
             gdk::Key::Down | gdk::Key::j => self.step(1),
             gdk::Key::Up | gdk::Key::k => self.step(-1),
             gdk::Key::Return | gdk::Key::KP_Enter if press.fresh => self.activate(),
             gdk::Key::l if press.fresh => self.light_action(LightAction::Toggle),
+            gdk::Key::p if press.fresh && self.view.get() == View::Devices => {
+                self.set_view(View::Pair);
+            }
+            gdk::Key::i if press.fresh && self.view.get() == View::Devices => {
+                let sel_id = self.selected.borrow().clone();
+                let open_id = sel_id.filter(|id| {
+                    let in_tiles = self.tiles.borrow().iter().any(|t| t.id == *id);
+                    in_tiles
+                        && self
+                            .snap
+                            .borrow()
+                            .as_ref()
+                            .and_then(|s| s.device(id))
+                            .is_some_and(|d| d.address.is_some())
+                });
+                if let Some(id) = open_id {
+                    self.open_detail(id);
+                }
+            }
+            gdk::Key::u if press.fresh && self.view.get() == View::Pair => {
+                self.show_unnamed.set(!self.show_unnamed.get());
+                self.rendered.borrow_mut().clear();
+                self.render();
+            }
+            gdk::Key::r if press.fresh && self.view.get() == View::Pair => {
+                let state = self
+                    .snap
+                    .borrow()
+                    .as_ref()
+                    .map(|s| (s.pairing.busy.is_some(), !s.pairing.discovering));
+                if let Some((false, on)) = state {
+                    self.send(Request::Discover { on }, Some("discover".into()));
+                }
+            }
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
@@ -1499,6 +2874,97 @@ impl Board {
     }
 }
 
+fn apply_level_class(w: &impl IsA<gtk::Widget>, level: Level) {
+    match level {
+        Level::Red => w.add_css_class("stop"),
+        Level::Amber => w.add_css_class("caution"),
+        _ => {}
+    }
+}
+
+fn percent_label(p: u8, level: Level) -> gtk::Label {
+    let pct = label(&format!("{p}%"), &["percent"]);
+    match level {
+        Level::Red => pct.add_css_class("stop"),
+        Level::Amber => pct.add_css_class("caution"),
+        Level::Frost => pct.add_css_class("frost"),
+        Level::Quiet => {}
+    }
+    pct
+}
+
+fn battery_meter(p: u8, level: Level) -> gtk::LevelBar {
+    let m = widgets::meter(p as f64 / 100.0, false);
+    widgets::set_status(&m, status_of(level));
+    m
+}
+
+fn amber_chip(s: &Snapshot) -> &'static str {
+    if s.low() > 0 || !s.calls.is_empty() {
+        "charge soon"
+    } else if s
+        .adapter
+        .as_ref()
+        .is_some_and(|a| a.state == AdapterState::OnboardConflict)
+    {
+        "adapter conflict"
+    } else if s.devices.iter().any(|d| {
+        (d.connected || d.bt_connected == Some(true))
+            && d.transport == Some(LinkTransport::Classic)
+            && d.link_role == Some(LinkRole::Peripheral)
+    }) {
+        "link peripheral"
+    } else {
+        "attention"
+    }
+}
+
+fn on_path(bin: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        let cand = dir.join(bin);
+        cand.is_file()
+            && std::fs::metadata(&cand)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    })
+}
+
+fn format_passkey(raw: &str) -> String {
+    if raw.len() == 6 && raw.chars().all(|c| c.is_ascii_digit()) {
+        format!("{} {}", &raw[..3], &raw[3..])
+    } else {
+        raw.to_string()
+    }
+}
+
+fn rssi_bars(rssi: i16) -> &'static str {
+    if rssi >= -55 {
+        "\u{2582}\u{2584}\u{2586}\u{2588}"
+    } else if rssi >= -67 {
+        "\u{2582}\u{2584}\u{2586}"
+    } else if rssi >= -78 {
+        "\u{2582}\u{2584}"
+    } else {
+        "\u{2582}"
+    }
+}
+
+fn signal_quality(rssi: i16) -> &'static str {
+    if rssi >= -55 {
+        "Excellent"
+    } else if rssi >= -67 {
+        "Good"
+    } else if rssi >= -78 {
+        "Fair"
+    } else {
+        "Weak"
+    }
+}
+
 fn should_load_log(view: View, shooting: bool) -> bool {
     !shooting && view == View::Log
 }
@@ -1525,5 +2991,284 @@ mod tests {
         assert!(!should_load_log(View::Pair, false));
         assert!(!should_load_log(View::Log, true));
         assert!(should_load_log(View::Log, false));
+    }
+
+    /// Runs [`board_interactions_on_display`] in its own process, spinning up
+    /// a private headless `gtk4-broadwayd` whenever available so CI and Docker
+    /// execute the real GTK regression checks without skipping.
+    #[test]
+    fn board_interactions() {
+        use std::os::unix::fs::PermissionsExt;
+        struct TempGuard {
+            child: Option<std::process::Child>,
+            root: std::path::PathBuf,
+        }
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "coupler-board-test-{}-{}",
+            std::process::id(),
+            coupler_core::now_ms()
+        ));
+        let mut guard = TempGuard { child: None, root };
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "drawer::tests::board_interactions_on_display",
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("COUPLER_RUNTIME_DIR", guard.root.join("coupler"))
+        .env("COUPLER_CONFIG_DIR", guard.root.join("config"))
+        .env("COUPLER_STATE_DIR", guard.root.join("state"));
+        if on_path("gtk4-broadwayd") {
+            let rt = guard.root.join("rt");
+            std::fs::create_dir_all(&rt).unwrap();
+            std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let child = std::process::Command::new("gtk4-broadwayd")
+                .args([
+                    "--unixsocket",
+                    &rt.join("http.sock").to_string_lossy(),
+                    ":19",
+                ])
+                .env("XDG_RUNTIME_DIR", &rt)
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("DISPLAY")
+                .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            guard.child = Some(child);
+            let sock = rt.join("broadway20.socket");
+            for _ in 0..50 {
+                if sock.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert!(sock.exists(), "gtk4-broadwayd did not create {sock:?}");
+            cmd.env("XDG_RUNTIME_DIR", &rt)
+                .env("GDK_BACKEND", "broadway")
+                .env("BROADWAY_DISPLAY", ":19")
+                .env("GDK_DEBUG", "no-portals")
+                .env("GIO_USE_VFS", "local")
+                .env("GSETTINGS_BACKEND", "memory")
+                .env("COUPLER_REQUIRE_DISPLAY", "1")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("DISPLAY")
+                .env_remove("HYPRLAND_INSTANCE_SIGNATURE");
+        } else if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var_os("DISPLAY").is_some()
+        {
+            cmd.env("COUPLER_REQUIRE_DISPLAY", "1");
+        }
+        let out = cmd.output().unwrap();
+        drop(guard);
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}");
+        assert!(
+            text.contains("1 passed") && !text.contains("skipped:"),
+            "the board interaction test did not run: {text}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a process of its own by `board_interactions`"]
+    fn board_interactions_on_display() {
+        use coupler_core::model::{Confirm, PinPrompt};
+        if gtk::is_initialized() && !gtk::is_initialized_main_thread() {
+            eprintln!("skipped: GTK belongs to another test's thread");
+            return;
+        }
+        if gtk::init().is_err() {
+            assert!(
+                std::env::var_os("COUPLER_REQUIRE_DISPLAY").is_none(),
+                "no display for board interaction tests"
+            );
+            eprintln!("skipped: no display");
+            return;
+        }
+
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let (tx, _rx) = async_channel::unbounded();
+        let b = Board::new(&app, tx, false);
+        let press = |key: gdk::Key, mods: gdk::ModifierType| Press {
+            key,
+            code: 0,
+            mods,
+            fresh: true,
+            in_entry: false,
+        };
+        let bt_dev = Device {
+            id: "bt:df:53:2c:74:9a:18".into(),
+            kind: Kind::Mouse,
+            name: "MX Master 3S".into(),
+            connected: true,
+            battery_percent: Some(80),
+            via: Via::Bluetooth,
+            address: Some("DF:53:2C:74:9A:18".into()),
+            trusted: Some(true),
+            ..Default::default()
+        };
+        let snap = Snapshot {
+            bluetooth: Some(true),
+            devices: vec![bt_dev.clone()],
+            ..Default::default()
+        };
+        b.load(snap.clone());
+
+        // S2: selecting a device and pressing `i` opens details without panicking.
+        b.step(1);
+        assert_eq!(b.selected.borrow().as_deref(), Some("bt:df:53:2c:74:9a:18"));
+        b.key(press(gdk::Key::i, gdk::ModifierType::empty()));
+        assert_eq!(b.detail.borrow().as_deref(), Some("bt:df:53:2c:74:9a:18"));
+
+        // N7 + S1: plain `r` and Caps Lock `R` (no Shift) do not re-pair;
+        // Shift+R triggers re-pair without panicking.
+        b.key(press(gdk::Key::r, gdk::ModifierType::empty()));
+        assert_eq!(b.view.get(), View::Devices);
+        assert_eq!(b.detail.borrow().as_deref(), Some("bt:df:53:2c:74:9a:18"));
+        b.key(press(gdk::Key::R, gdk::ModifierType::empty()));
+        assert_eq!(b.view.get(), View::Devices);
+        assert_eq!(b.detail.borrow().as_deref(), Some("bt:df:53:2c:74:9a:18"));
+        // N2: an active hold-to-forget is cancelled when the window goes inactive.
+        b.key(press(gdk::Key::f, gdk::ModifierType::empty()));
+        assert!(b.hold.borrow().is_some());
+        assert!(!b.drawer.window().is_active());
+        b.drawer.window().notify("is-active");
+        assert!(b.hold.borrow().is_none());
+        b.key(press(gdk::Key::R, gdk::ModifierType::SHIFT_MASK));
+        assert_eq!(b.view.get(), View::Pair);
+        assert!(b.detail.borrow().is_none());
+
+        // S3: removing the open device from a snapshot closes details without panicking.
+        b.set_view_inner(View::Devices, false);
+        b.open_detail(bt_dev.id.clone());
+        let empty_snap = Snapshot {
+            bluetooth: Some(true),
+            ..Default::default()
+        };
+        b.load(empty_snap);
+        assert!(b.detail.borrow().is_none());
+
+        // S5: selection tracks tile id across reorder, and clears when confirm appears.
+        let now = coupler_core::now_ms();
+        let n1 = Nearby {
+            address: "AA:00:00:00:00:01".into(),
+            name: "First".into(),
+            kind: Kind::Keyboard,
+            rssi: Some(-50),
+            ..Default::default()
+        };
+        let n2 = Nearby {
+            address: "AA:00:00:00:00:02".into(),
+            name: "Second".into(),
+            kind: Kind::Controller,
+            rssi: Some(-60),
+            ..Default::default()
+        };
+        let mut pair_snap = Snapshot {
+            bluetooth: Some(true),
+            ..Default::default()
+        };
+        pair_snap.pairing.discovering = true;
+        pair_snap.pairing.discover_until_ms = Some(now + 90_000);
+        pair_snap.pairing.nearby = vec![n1.clone(), n2.clone()];
+        b.load(pair_snap.clone());
+        b.set_view_inner(View::Pair, false);
+        b.step(1);
+        b.step(1);
+        assert_eq!(
+            b.selected.borrow().as_deref(),
+            Some("pair:AA:00:00:00:00:02")
+        );
+        pair_snap.pairing.nearby = vec![n2, n1];
+        b.load(pair_snap.clone());
+        assert_eq!(
+            b.selected.borrow().as_deref(),
+            Some("pair:AA:00:00:00:00:02")
+        );
+        pair_snap.pairing.confirm = Some(Confirm {
+            address: "AA:00:00:00:00:01".into(),
+            name: "First".into(),
+            passkey: "123456".into(),
+            entered: 0,
+            deadline_ms: Some(now + 25_000),
+        });
+        b.load(pair_snap.clone());
+        assert!(b.selected.borrow().is_none());
+
+        // S4 + N1: countdown updates modify labels in place without replacing the PIN entry,
+        // and returning to Pair keeps the entry intact and focuses cleanly.
+        pair_snap.pairing.confirm = None;
+        pair_snap.pairing.pin = Some(PinPrompt {
+            address: "AA:00:00:00:00:01".into(),
+            name: "First".into(),
+            numeric_only: false,
+            deadline_ms: Some(now + 10_500),
+        });
+        b.load(pair_snap);
+        let entry = b
+            .pin_entry
+            .borrow()
+            .as_ref()
+            .map(|(_, e)| e.clone())
+            .unwrap();
+        entry.set_text("1234");
+        let pin_lbl_before = b
+            .clock_labels
+            .borrow()
+            .pin
+            .as_ref()
+            .map(|(l, _)| l.text().to_string())
+            .unwrap();
+        if let Some((_, deadline)) = b.clock_labels.borrow_mut().pin.as_mut() {
+            *deadline = coupler_core::now_ms().saturating_add(5_200);
+        }
+        b.update_clocks();
+        let pin_lbl_after = b
+            .clock_labels
+            .borrow()
+            .pin
+            .as_ref()
+            .map(|(l, _)| l.text().to_string())
+            .unwrap();
+        assert_ne!(pin_lbl_before, pin_lbl_after);
+        assert_eq!(entry.text().as_str(), "1234");
+        assert_eq!(b.pin_entry.borrow().as_ref().map(|(_, e)| e), Some(&entry));
+        b.set_view_inner(View::Devices, false);
+        b.set_view_inner(View::Pair, false);
+        assert_eq!(b.pin_entry.borrow().as_ref().map(|(_, e)| e), Some(&entry));
+        // N1: opening the drawer with an active PIN prompt jumps to Pair and
+        // leaves focus on the PIN entry after bar-anchor's idle focus pass.
+        if std::env::var("GDK_BACKEND").ok().as_deref() == Some("broadway") {
+            b.set_view_inner(View::Devices, false);
+            b.shooting.set(false);
+            b.show(None);
+            assert_eq!(b.view.get(), View::Pair);
+            while glib::MainContext::default().iteration(false) {}
+            let focused = gtk::prelude::GtkWindowExt::focus(b.drawer.window());
+            assert!(
+                focused.as_ref().is_some_and(
+                    |f| f == entry.upcast_ref::<gtk::Widget>() || f.is_ancestor(&entry)
+                ),
+                "expected PIN entry focused after show(), got {focused:?}"
+            );
+            assert_eq!(entry.text().as_str(), "1234");
+            b.drawer.close(Close::Asked);
+        }
+        b.drawer.window().destroy();
     }
 }

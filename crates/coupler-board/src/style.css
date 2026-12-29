@@ -36,6 +36,135 @@
 .log .time { font-feature-settings: "tnum"; font-size: 11.5px; }
 .log label { font-size: 12px; }
 
+/* ---- adapter health, discovery, details, pairing flows ---- */
+.health-strip {
+  padding: 5px 8px 5px 10px;
+}
+.health-dot { font-size: 10px; color: @ba_go; }
+.health-dot.caution { color: @ba_caution; }
+.health-dot.stop { color: @ba_stop; }
+.health-dot.idle { color: @ba_dim; }
+.health-text { font-size: 11.5px; color: @ba_fg; }
+
+button.pair-cta {
+  background: alpha(@ba_accent, 0.12);
+  border: 1px solid alpha(@ba_accent, 0.50);
+  color: @ba_accent;
+  font-weight: bold;
+  font-size: 11px;
+  border-radius: 7px;
+  padding: 2px 8px;
+  min-height: 0;
+  box-shadow: none;
+}
+button.pair-cta:hover { border-color: @ba_accent; }
+
+.scan-bar { padding: 6px 8px 6px 10px; }
+.scan-text { font-size: 11.5px; color: @ba_bright; }
+.scan-dot { color: @ba_accent; font-size: 11px; }
+.scan-dot.idle { color: @ba_dim; }
+
+.unnamed-box { padding: 6px 9px; }
+.unnamed-head { font-size: 11px; color: @ba_dim; }
+.unnamed-row {
+  padding: 4px 0 2px;
+  border-top: 1px solid alpha(@ba_border, 0.5);
+  font-size: 11px;
+  font-feature-settings: "tnum";
+}
+.unnamed-mac { color: @ba_fg; font-size: 11px; }
+.unnamed-meta { color: @ba_dim; font-size: 10.5px; }
+
+.escape-row { padding: 2px 4px; font-size: 10.5px; color: @ba_dim; }
+button.escape-link {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0 2px;
+  min-height: 0;
+  color: @ba_accent;
+  font-size: 10.5px;
+}
+button.escape-link:hover { color: @ba_bright; }
+
+.signal {
+  font-size: 11px;
+  font-feature-settings: "tnum";
+  color: @ba_frost;
+}
+.signal.weak { color: @ba_caution; }
+.signal.dim { color: @ba_dim; }
+
+.passkey-digits { font-size: 28px; font-weight: bold; letter-spacing: 5px; font-feature-settings: "tnum"; }
+.tile.passkey.stop .passkey-digits { color: @ba_stop; }
+.tile.passkey.frost .passkey-digits { color: @ba_frost; }
+
+.passkey-slots {
+  background: @ba_well;
+  border: 1px solid alpha(@ba_border, 0.7);
+  border-radius: 8px;
+  padding: 8px 6px;
+}
+.passkey-slot {
+  background: @ba_panel;
+  border: 1px solid @ba_border;
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  padding: 4px 0;
+  min-width: 28px;
+  font-size: 16px;
+  font-weight: bold;
+  font-feature-settings: "tnum";
+  color: @ba_idle;
+}
+.passkey-slot.done {
+  color: @ba_go;
+  border-color: alpha(@ba_go, 0.65);
+  background: alpha(@ba_go, 0.12);
+}
+.passkey-slot.next {
+  color: @ba_bright;
+  border-color: @ba_accent;
+  background: alpha(@ba_accent, 0.18);
+}
+
+.error-well {
+  padding: 6px 8px;
+  font-size: 10.5px;
+  color: @ba_stop;
+}
+
+.metrics-cell {
+  background: @ba_well;
+  border: 1px solid alpha(@ba_border, 0.55);
+  border-radius: 8px;
+  padding: 7px 8px;
+}
+.metric-key { font-size: 9.5px; letter-spacing: 1px; color: @ba_dim; }
+.metric-val { font-size: 12px; font-weight: bold; color: @ba_bright; font-feature-settings: "tnum"; }
+.metric-sub { font-size: 10px; color: @ba_dim; }
+
+.hold-btn {
+  background: @ba_tile;
+  border: 1px solid alpha(@ba_stop, 0.50);
+  border-radius: 7px;
+  padding: 4px 8px 2px;
+  color: @ba_stop;
+  font-size: 11px;
+  font-weight: bold;
+}
+.hold-btn:hover { border-color: @ba_stop; }
+
+.badge.periph {
+  color: @ba_caution;
+  border-color: alpha(@ba_caution, 0.55);
+  background: alpha(@ba_caution, 0.10);
+}
+.detail-title { font-weight: bold; font-size: 13px; color: @ba_bright; }
+.detail-mac { font-size: 11px; color: @ba_dim; font-feature-settings: "tnum"; }
+.hist-box { padding: 6px 8px; }
+.hist-row { font-size: 11px; font-feature-settings: "tnum"; }
+
 /* ---- bar-anchor v0.7.0 scale presets ---- */
 window.drawer.scale-comfort .note-line,
 window.drawer.scale-comfort .device .sub,
@@ -62,8 +191,6 @@ window.drawer.scale-large .preset .name,
 window.drawer.scale-large .switch .name { font-size: 16px; }
 window.drawer.scale-large .device .percent { font-size: 19px; }
 window.drawer.scale-large .log label { font-size: 15px; }
-.passkey-digits { font-size: 28px; font-weight: bold; letter-spacing: 6px; }
-.tile.passkey.stop .passkey-digits { color: @ba_stop; }
 
 .tune-scale trough {
   background: @ba_well;
