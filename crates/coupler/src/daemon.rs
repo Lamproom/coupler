@@ -75,6 +75,16 @@ pub struct State {
     next_sub: u64,
     /// The Pair tab's state as last sent.
     pairing: coupler_core::model::Pairing,
+    /// Last adapter health broadcast when no device changed.
+    adapter: Option<coupler_core::model::AdapterHealth>,
+    /// Whether the drawer is currently open (gates Telegraph pairing prompts).
+    board_visible: bool,
+}
+
+impl State {
+    pub fn board_visible(&self) -> bool {
+        self.board_visible
+    }
 }
 
 pub struct Daemon {
@@ -210,11 +220,15 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
     let now = now_ms();
     let changes = st.yard.refresh(now);
     if changes.is_empty() {
-        // Nothing listed changed, but a device nearby may have: the Pair
-        // tab shows those.
+        // Nothing listed changed, but nearby devices, pairing prompts, or
+        // adapter health may have.
         let pairing = st.yard.pairing();
-        if pairing.discovering && pairing != st.pairing {
+        let adapter = st.yard.adapter_health().cloned();
+        let pairing_changed = pairing != st.pairing;
+        let adapter_changed = adapter != st.adapter;
+        if pairing_changed || adapter_changed {
             st.pairing = pairing;
+            st.adapter = adapter;
             refresh(&mut st);
         }
         return;
@@ -382,15 +396,29 @@ fn subscribe(d: &Shared, kind: SubKind, lamp: Option<Lamp>, w: Stream) -> Option
 }
 
 fn unsubscribe(d: &Shared, id: u64) {
-    let mut st = d.lock();
-    st.bars.retain(|(s, _, _)| s.id != id);
-    st.boards.retain(|s| s.id != id);
-    if st.boards.is_empty() {
-        st.last_board.clear();
-    }
-    st.watches.retain(|s| s.id != id);
-    if st.watches.is_empty() {
-        st.last_watches.clear();
+    let stop_scan = {
+        let mut st = d.lock();
+        st.bars.retain(|(s, _, _)| s.id != id);
+        st.boards.retain(|s| s.id != id);
+        let mut stop_scan = false;
+        if st.boards.is_empty() {
+            st.last_board.clear();
+            st.board_visible = false;
+            if st.yard.discovering() {
+                stop_scan = true;
+            }
+        }
+        st.watches.retain(|s| s.id != id);
+        if st.watches.is_empty() {
+            st.last_watches.clear();
+        }
+        stop_scan
+    };
+    if stop_scan {
+        let d2 = d.clone();
+        std::thread::spawn(move || {
+            let _ = crate::pair::discover(&d2, false);
+        });
     }
 }
 
@@ -520,17 +548,92 @@ fn handle(d: Shared, stream: Stream) {
                 Ok(()) => Reply::ok(),
                 Err(e) => Reply::err(format!("cannot look for devices: {e:#}")),
             },
-            Request::Pair { address } => match crate::pair::pair(&d, &address) {
+            Request::Pair {
+                address,
+                auto_trust,
+            } => match crate::pair::pair(&d, &address, auto_trust) {
                 Ok(()) => Reply {
                     message: Some("paired and connected".into()),
                     ..Reply::ok()
                 },
                 Err(e) => Reply::err(format!("cannot pair: {e:#}")),
             },
+            Request::CancelPair => match crate::pair::cancel_pair(&d) {
+                Ok(()) => Reply::ok(),
+                Err(e) => Reply::err(format!("{e:#}")),
+            },
             Request::Confirm { accept } => match crate::pair::confirm(accept) {
                 Ok(()) => Reply::ok(),
                 Err(e) => Reply::err(format!("{e:#}")),
             },
+            Request::SubmitPin { value } => match crate::pair::submit_pin(value) {
+                Ok(()) => Reply::ok(),
+                Err(e) => Reply::err(format!("{e:#}")),
+            },
+            Request::SetTrusted { id, trusted } => match crate::pair::set_trusted(&d, &id, trusted)
+            {
+                Ok(()) => Reply {
+                    message: Some(if trusted {
+                        "trusted".into()
+                    } else {
+                        "untrusted".into()
+                    }),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(format!("cannot update trust: {e:#}")),
+            },
+            Request::Forget { id } => match crate::pair::forget(&d, &id) {
+                Ok(()) => Reply {
+                    message: Some("forgot device".into()),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(format!("cannot forget: {e:#}")),
+            },
+            Request::RePair { id, auto_trust } => match crate::pair::re_pair(&d, &id, auto_trust) {
+                Ok(()) => Reply {
+                    message: Some("re-paired and connected".into()),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(format!("cannot re-pair: {e:#}")),
+            },
+            Request::ResetAdapter => match crate::hci::start_unit(crate::hci::WATCHDOG_UNIT) {
+                Ok(()) => {
+                    crate::system::note_adapter_reset();
+                    let d2 = d.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(4));
+                        crate::system::refresh_diagnostics(&d2);
+                    });
+                    Reply {
+                        message: Some("restarting UB500 dongle via bt-dongle-watchdog".into()),
+                        ..Reply::ok()
+                    }
+                }
+                Err(e) => Reply::err(format!("{e:#}")),
+            },
+            Request::ForceCentral => match crate::hci::start_unit(crate::hci::FORCE_CENTRAL_UNIT) {
+                Ok(()) => {
+                    let d2 = d.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(4));
+                        crate::system::refresh_diagnostics(&d2);
+                    });
+                    Reply {
+                        message: Some("switching classic links to CENTRAL".into()),
+                        ..Reply::ok()
+                    }
+                }
+                Err(e) => Reply::err(format!("{e:#}")),
+            },
+            Request::RefreshDiagnostics => {
+                crate::system::refresh_diagnostics(&d);
+                Reply::ok()
+            }
+            Request::BoardVisible { open } => {
+                let mut st = d.lock();
+                st.board_visible = open;
+                Reply::ok()
+            }
             Request::Connect { id } => connect(&d, &id, true),
             Request::Disconnect { id } => connect(&d, &id, false),
         };
@@ -842,6 +945,8 @@ pub fn run() -> Result<i32> {
             session: Session::current(),
             next_sub: 0,
             pairing: Default::default(),
+            adapter: None,
+            board_visible: false,
         }),
         store: store_tx,
         lights: lights_tx,
@@ -929,6 +1034,8 @@ mod tests {
             session: None,
             next_sub: 0,
             pairing: Default::default(),
+            adapter: None,
+            board_visible: false,
         }
     }
 

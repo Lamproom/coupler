@@ -28,20 +28,30 @@ impl Notifier {
         Ok(self.conn.as_ref().expect("connected above"))
     }
 
-    /// Sends one notification. A bus or server that is gone is reported,
-    /// and the next one connects again.
+    /// Sends one notification using the default battery icon.
     pub fn send(&mut self, summary: &str, body: &str, urgency: u8) -> Result<()> {
+        let icon = if urgency >= 2 {
+            "battery-empty"
+        } else {
+            "battery-caution"
+        };
+        self.send_with_icon(summary, body, urgency, icon)
+    }
+
+    /// Sends one notification with a specific freedesktop icon name.
+    pub fn send_with_icon(
+        &mut self,
+        summary: &str,
+        body: &str,
+        urgency: u8,
+        icon: &str,
+    ) -> Result<()> {
         let r = (|| -> Result<()> {
             let conn = self.conn()?;
             let mut hints: HashMap<&str, Variant> = HashMap::new();
             hints.insert("urgency", Variant::U8(urgency));
             hints.insert("category", Variant::from("device"));
             hints.insert("desktop-entry", Variant::from("coupler"));
-            let icon = if urgency >= 2 {
-                "battery-empty"
-            } else {
-                "battery-caution"
-            };
             zbus::block_on(conn.call_method(
                 Some("org.freedesktop.Notifications"),
                 "/org/freedesktop/Notifications",

@@ -1,0 +1,18 @@
+// Lets active local members of wheel start Coupler's two recovery units
+// without a password:
+//   - bt-dongle-watchdog.service (replugs a firmware-stuck TP-Link UB500)
+//   - bt-force-central.service   (switches classic links back to CENTRAL)
+//
+// No other unit or verb is allowed. Leave this out if you do not install
+// those units from dot-files.
+//
+//   sudo install -Dm644 50-coupler.rules /etc/polkit-1/rules.d/50-coupler.rules
+polkit.addRule(function (action, subject) {
+  if (action.id == "org.freedesktop.systemd1.manage-units" &&
+      action.lookup("verb") == "start" &&
+      (action.lookup("unit") == "bt-dongle-watchdog.service" ||
+       action.lookup("unit") == "bt-force-central.service") &&
+      subject.local && subject.active && subject.isInGroup("wheel")) {
+    return polkit.Result.YES;
+  }
+});

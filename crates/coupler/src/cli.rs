@@ -22,6 +22,8 @@ Usage:
                                     the key lights (no argument: their state)
   coupler connect DEVICE            connect a paired Bluetooth device, by id or
   coupler disconnect DEVICE         name (any part of it, any case)
+  coupler forget DEVICE             remove a paired Bluetooth device from BlueZ
+  coupler trust DEVICE [on|off]     set a paired Bluetooth device's Trusted flag
   coupler log [--since SPAN] [--limit N] [--json]
                                     connects and disconnects, newest first;
                                     SPAN is 45s, 30m, 2h, 1d or 2w
@@ -108,6 +110,8 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some("watch") => watch(flag(rest, "--json")),
         Some("light" | "lights") => light(rest.first().map(String::as_str)),
         Some(cmd @ ("connect" | "disconnect")) => connect(cmd == "connect", rest),
+        Some("forget") => forget(rest),
+        Some("trust") => trust(rest),
         Some("log") => log(rest),
         Some("status") => status(flag(rest, "--json")),
         Some("doctor") => doctor(flag(rest, "--json")),
@@ -334,6 +338,40 @@ fn connect(on: bool, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+fn forget(args: &[String]) -> Result<i32> {
+    let query = words(args, &[]).join(" ");
+    if query.is_empty() {
+        return Err(anyhow!("usage: coupler forget DEVICE"));
+    }
+    let s = snapshot()?;
+    let d = pick(&s.devices, &query)?;
+    let (id, name) = (d.id.clone(), d.name.clone());
+    send(&Request::Forget { id })?;
+    println!("forgot {name}");
+    Ok(0)
+}
+
+fn trust(args: &[String]) -> Result<i32> {
+    let parts = words(args, &[]);
+    let Some((&last, rest)) = parts.split_last() else {
+        return Err(anyhow!("usage: coupler trust DEVICE [on|off]"));
+    };
+    let (trusted, query) = match last {
+        "on" | "true" => (true, rest.join(" ")),
+        "off" | "false" => (false, rest.join(" ")),
+        _ => (true, parts.join(" ")),
+    };
+    if query.is_empty() {
+        return Err(anyhow!("usage: coupler trust DEVICE [on|off]"));
+    }
+    let s = snapshot()?;
+    let d = pick(&s.devices, &query)?;
+    let (id, name) = (d.id.clone(), d.name.clone());
+    send(&Request::SetTrusted { id, trusted })?;
+    println!("{name} {}", if trusted { "trusted" } else { "untrusted" });
+    Ok(0)
+}
+
 /// `coupler log`: reads the history file itself, so it works while the
 /// daemon is down.
 fn log(args: &[String]) -> Result<i32> {
@@ -480,6 +518,56 @@ fn doctor(json: bool) -> Result<i32> {
                 }
                 .into(),
             ));
+            if let Some(a) = &s.adapter {
+                use coupler_core::model::AdapterState;
+                let (lvl, detail) = match a.state {
+                    AdapterState::Healthy => (
+                        "ok",
+                        match &a.hci {
+                            Some(h) if a.label != *h => format!("{} ({h})", a.label),
+                            Some(h) => h.clone(),
+                            None => a.label.clone(),
+                        },
+                    ),
+                    AdapterState::Off => ("warn", format!("{} powered off", a.label)),
+                    AdapterState::Missing => ("warn", "no controller found".into()),
+                    AdapterState::FirmwareStuck => (
+                        "fail",
+                        a.detail
+                            .clone()
+                            .unwrap_or_else(|| "UB500 firmware stuck".into()),
+                    ),
+                    AdapterState::OnboardConflict => (
+                        "warn",
+                        a.detail
+                            .clone()
+                            .unwrap_or_else(|| "onboard MediaTek active".into()),
+                    ),
+                };
+                checks.push(("adapter", lvl, detail));
+                if let Some(off) = a.autosuspend_off {
+                    checks.push((
+                        "btusb-autosuspend",
+                        if off { "ok" } else { "warn" },
+                        if off { "off" } else { "on" }.into(),
+                    ));
+                }
+            }
+            for d in &s.devices {
+                if (d.connected || d.bt_connected == Some(true))
+                    && d.transport == Some(coupler_core::model::LinkTransport::Classic)
+                    && d.link_role == Some(coupler_core::model::LinkRole::Peripheral)
+                {
+                    checks.push((
+                        "link-role",
+                        "warn",
+                        format!(
+                            "{} is PERIPHERAL on Classic link (may stutter; run bt-force-central)",
+                            d.name
+                        ),
+                    ));
+                }
+            }
             if s.lights.configured > 0 {
                 checks.push((
                     "lights",
@@ -854,6 +942,8 @@ mod tests {
             "light",
             "connect",
             "disconnect",
+            "forget",
+            "trust",
             "log",
             "status",
             "toggle",

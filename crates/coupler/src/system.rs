@@ -6,17 +6,95 @@
 use crate::daemon::{Shared, update};
 use crate::dbus;
 use anyhow::{Result, anyhow};
+use coupler_core::model::AdapterState;
 use coupler_core::sources::{self, BtDevice, UpDevice, Value};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use zbus::{Connection, Message};
+
+// Exceeds bt-dongle-watchdog's 25s pre-replug delay plus replug recovery margin.
+const FIRMWARE_STUCK_GRACE: Duration = Duration::from_secs(50);
+
+static BLUEZ_RUNNING: AtomicBool = AtomicBool::new(false);
+static FAULT_NOTIFIED: AtomicBool = AtomicBool::new(false);
+static STUCK_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+static STUCK_TIMER_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Resets firmware-stuck grace tracking when the user triggers a dongle reset.
+pub fn note_adapter_reset() {
+    *STUCK_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    FAULT_NOTIFIED.store(false, Ordering::SeqCst);
+}
+
+/// Reads HCI link roles and sysfs adapter health off the daemon lock.
+pub fn refresh_diagnostics(d: &Shared) {
+    let (adapter_path, powered) = {
+        let st = d.lock();
+        (
+            st.yard.adapter().map(String::from),
+            st.yard.snapshot().bluetooth,
+        )
+    };
+    let links = crate::hci::read_links(adapter_path.as_deref());
+    let mut health = crate::hci::probe_adapter(
+        adapter_path.as_deref(),
+        powered,
+        BLUEZ_RUNNING.load(Ordering::SeqCst),
+    );
+    let raw_stuck = health.state == AdapterState::FirmwareStuck;
+    let (confirmed_stuck, recheck_in) = {
+        let mut since = STUCK_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::hci::confirm_firmware_stuck(
+            raw_stuck,
+            &mut since,
+            Instant::now(),
+            FIRMWARE_STUCK_GRACE,
+        )
+    };
+    if raw_stuck && !confirmed_stuck {
+        health.state = AdapterState::Missing;
+        health.detail = Some("Waiting for UB500 controller to register with BlueZ...".into());
+        health.can_reset_ub500 = false;
+    }
+    let healthy = health.state == AdapterState::Healthy;
+    update(d, |y| {
+        y.set_hci_links(links);
+        y.set_adapter_health(Some(health));
+    });
+    if let Some(wait) = recheck_in
+        && !STUCK_TIMER_ARMED.swap(true, Ordering::SeqCst)
+    {
+        let d2 = d.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait + Duration::from_millis(250));
+            STUCK_TIMER_ARMED.store(false, Ordering::SeqCst);
+            refresh_diagnostics(&d2);
+        });
+    }
+    if confirmed_stuck && !FAULT_NOTIFIED.swap(true, Ordering::SeqCst) {
+        let mut n = crate::alerts::Notifier::new();
+        let _ = n.send_with_icon(
+            "UB500 Bluetooth firmware stuck",
+            "USB 2357:0604 is present with no BlueZ controller. Open Coupler to reset it.",
+            2,
+            "dialog-warning",
+        );
+    } else if healthy {
+        FAULT_NOTIFIED.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Reads every Bluetooth device and adapter. `None` when BlueZ is not on
 /// the bus.
 fn load_bluez(conn: &Connection, d: &Shared) -> Option<String> {
     let Some(owner) = dbus::owner(conn, dbus::BLUEZ) else {
+        BLUEZ_RUNNING.store(false, Ordering::SeqCst);
         update(d, |y| y.bluez_gone());
+        refresh_diagnostics(d);
         return None;
     };
+    BLUEZ_RUNNING.store(true, Ordering::SeqCst);
     match dbus::managed_objects(conn) {
         Ok(objects) => {
             let mut devices = vec![];
@@ -34,7 +112,11 @@ fn load_bluez(conn: &Connection, d: &Shared) -> Option<String> {
                     ));
                 }
             }
-            let powered = Some(adapters.iter().any(|(_, p)| *p));
+            let powered = if adapters.is_empty() {
+                None
+            } else {
+                Some(adapters.iter().any(|(_, p)| *p))
+            };
             let adapter = adapters
                 .iter()
                 .map(|(p, _)| p.as_str())
@@ -44,6 +126,7 @@ fn load_bluez(conn: &Connection, d: &Shared) -> Option<String> {
                 y.bluez_reset(devices, powered);
                 y.set_adapter(adapter);
             });
+            refresh_diagnostics(d);
         }
         Err(e) => eprintln!("coupler: BlueZ: {e:#}"),
     }
@@ -91,7 +174,9 @@ fn handle(conn: &Connection, d: &Shared, m: &Message, owners: &mut Owners) {
             if name == dbus::BLUEZ {
                 if new.is_empty() {
                     owners.bluez = None;
+                    BLUEZ_RUNNING.store(false, Ordering::SeqCst);
                     update(d, |y| y.bluez_gone());
+                    refresh_diagnostics(d);
                 } else {
                     owners.bluez = load_bluez(conn, d);
                 }
@@ -105,13 +190,32 @@ fn handle(conn: &Connection, d: &Shared, m: &Message, owners: &mut Owners) {
             }
         }
         "PropertiesChanged" if path.starts_with("/org/bluez") && from(&owners.bluez) => {
-            let Some((iface, changed)) = dbus::properties_changed(m) else {
+            let Some((iface, changed, invalidated)) = dbus::properties_changed(m) else {
                 return;
             };
             match iface.as_str() {
                 dbus::DEVICE1 => {
-                    if BtDevice::affects(&changed) {
-                        update(d, |y| y.bluez_changed(&path, &changed));
+                    let discovering = d.lock().yard.discovering();
+                    if BtDevice::affects(&changed, &invalidated, discovering) {
+                        let conn_changed = changed.contains_key("Connected");
+                        let rssi_invalidated = !changed.contains_key("RSSI")
+                            && invalidated.iter().any(|k| k == "RSSI");
+                        update(d, |y| {
+                            if !changed.is_empty() {
+                                y.bluez_changed(&path, &changed);
+                            }
+                            if rssi_invalidated {
+                                y.bluez_invalidated(&path, &invalidated);
+                            }
+                        });
+                        if conn_changed {
+                            // Delay slightly so BlueZ/HCI settles link role after connect.
+                            let d2 = d.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(400));
+                                refresh_diagnostics(&d2);
+                            });
+                        }
                     }
                 }
                 dbus::BATTERY1 => {
@@ -122,13 +226,14 @@ fn handle(conn: &Connection, d: &Shared, m: &Message, owners: &mut Owners) {
                 dbus::ADAPTER1 => {
                     if let Some(on) = changed.get("Powered").and_then(Value::as_bool) {
                         update(d, |y| y.adapter_powered(on));
+                        refresh_diagnostics(d);
                     }
                 }
                 _ => {}
             }
         }
         "PropertiesChanged" if from(&owners.upower) => {
-            if let Some((iface, changed)) = dbus::properties_changed(m)
+            if let Some((iface, changed, _)) = dbus::properties_changed(m)
                 && iface == dbus::UPOWER_DEVICE
             {
                 update(d, |y| y.upower_changed(&path, &changed));
@@ -154,6 +259,7 @@ fn handle(conn: &Connection, d: &Shared, m: &Message, owners: &mut Owners) {
                     }
                     y.adapter_powered(on);
                 });
+                refresh_diagnostics(d);
             }
         }
         "InterfacesRemoved" if from(&owners.bluez) => {
@@ -207,10 +313,12 @@ pub fn run(d: Shared) {
         if let Err(e) = watch(&d) {
             eprintln!("coupler: system bus: {e:#}");
         }
+        BLUEZ_RUNNING.store(false, Ordering::SeqCst);
         update(&d, |y| {
             y.bluez_gone();
             y.upower_reset(vec![]);
         });
+        refresh_diagnostics(&d);
         std::thread::sleep(Duration::from_secs(5));
     }
 }

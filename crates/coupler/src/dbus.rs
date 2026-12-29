@@ -155,6 +155,34 @@ pub fn value(v: &Variant) -> Value {
         Variant::Str(s) => Value::Str(s.to_string()),
         Variant::ObjectPath(p) => Value::Str(p.to_string()),
         Variant::Variant(inner) => value(inner),
+        Variant::Array(a) => {
+            let list: Vec<String> = a
+                .iter()
+                .filter_map(|item| match item {
+                    Variant::Str(s) => Some(s.to_string()),
+                    _ => None,
+                })
+                .collect();
+            if list.is_empty() {
+                Value::Other
+            } else {
+                Value::StrList(list)
+            }
+        }
+        Variant::Dict(d) => {
+            let keys: Vec<u16> = d
+                .iter()
+                .filter_map(|(k, _)| match k {
+                    Variant::U16(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            if keys.is_empty() {
+                Value::Other
+            } else {
+                Value::U16Keys(keys)
+            }
+        }
         _ => Value::Other,
     }
 }
@@ -228,11 +256,24 @@ pub fn device_call(conn: &Connection, path: &str, method: &str) -> Result<()> {
     Ok(())
 }
 
-/// A PropertiesChanged signal: its interface and what changed.
-pub fn properties_changed(m: &Message) -> Option<(String, Props)> {
-    let (iface, changed, _invalidated): (String, HashMap<String, OwnedVariant>, Vec<String>) =
+/// Sets a property on a BlueZ object.
+pub fn set_property(
+    conn: &Connection,
+    path: &str,
+    iface: &str,
+    name: &str,
+    val: Variant<'_>,
+) -> Result<()> {
+    call(conn, BLUEZ, path, PROPERTIES, "Set", &(iface, name, val))?;
+    Ok(())
+}
+
+/// A PropertiesChanged signal: its interface, changed properties, and
+/// invalidated property names.
+pub fn properties_changed(m: &Message) -> Option<(String, Props, Vec<String>)> {
+    let (iface, changed, invalidated): (String, HashMap<String, OwnedVariant>, Vec<String>) =
         m.body().deserialize().ok()?;
-    Some((iface, props(&changed)))
+    Some((iface, props(&changed), invalidated))
 }
 
 /// InterfacesAdded: the object and its new interfaces.
