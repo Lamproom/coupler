@@ -76,9 +76,16 @@ away. Coupler replaces all of that with one daemon.
   [Logbook](https://github.com/Lamproom/logbook) is on air, and the lights
   go off while [Layover](https://github.com/Lamproom/layover)'s saver or
   dark runs, then back as they were.
-- **Pair from the drawer.** The Pair tab looks for devices while it is
-  open; Pair pairs, trusts and connects in one step, and a passkey to
-  confirm shows in red.
+- **Pair and diagnose from the drawer.** Open **Pair** (or press `p` on
+  Devices) to scan with RSSI sorting, class/UUID icons, and a collapsible
+  unnamed BLE drawer; scan stops automatically when you close, switch tabs,
+  or start pairing. Coupler handles Just Works, numeric comparison, live
+  `DisplayPasskey` digit progress, and PIN/passkey input with auto-trust.
+  Click any paired Bluetooth device (or press `i`) for link role
+  (`CENTRAL`/`PERIPHERAL`), transport, RSSI, advertised BlueZ capabilities,
+  Trust toggle, Re-pair, hold-to-forget, and per-device connect history.
+  Active audio routing and codecs stay in Points. Quiet links open
+  `blueman-manager` or `bluetoothctl` for edge cases.
 - **Wear, from the same history.** When a battery drains a fifth faster
   and charges a fifth slower than it did months ago, the drawer says so and
   `[battery] wear_command` can file a task about it.
@@ -112,8 +119,11 @@ coupler watch [--json]                   every device, then a line per change
 coupler light [on|off|toggle|PRESET]     the key lights (no argument: their state)
 coupler connect DEVICE                   connect a paired Bluetooth device
 coupler disconnect DEVICE                by id or any part of its name
+coupler forget DEVICE                    remove a paired Bluetooth device
+coupler trust DEVICE [on|off]            set Trusted on a paired device
 coupler log [--since SPAN] [--limit N] [--json]
 coupler status [--json]                  the lamp, low batteries and the lights
+coupler doctor [--json]                  check config, daemon, adapter health and lights
 coupler toggle [--center]                open or close the drawer from the clicked lamp
 coupler show [--center] | hide           open or close the drawer
 coupler bar [--lights [on|off]]          a waybar module (prints JSON lines)

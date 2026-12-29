@@ -1,5 +1,5 @@
 # fish completion for coupler
-set -l cmds devices ls watch light connect disconnect log status toggle show hide bar daemon restart
+set -l cmds devices ls watch light connect disconnect forget trust log status doctor toggle show hide bar daemon restart
 complete -c coupler -f
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a devices -d 'every device, its battery and connection'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a ls -d 'every device'
@@ -7,6 +7,8 @@ complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a watch -d 'ever
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a light -d 'the key lights'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a connect -d 'connect a paired Bluetooth device'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a disconnect -d 'disconnect a Bluetooth device'
+complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a forget -d 'remove a paired Bluetooth device'
+complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a trust -d 'set Trusted on a paired Bluetooth device'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a log -d 'connects and disconnects'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a status -d 'the lamp, low batteries and the lights'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a toggle -d 'open or close the drawer'

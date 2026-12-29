@@ -10,6 +10,8 @@ _coupler() {
     'light:the key lights: on, off, toggle or a preset'
     'connect:connect a paired Bluetooth device'
     'disconnect:disconnect a Bluetooth device'
+    'forget:remove a paired Bluetooth device from BlueZ'
+    'trust:set a paired Bluetooth device Trusted flag'
     'log:connects and disconnects, newest first'
     'status:the lamp, low batteries and the lights'
     'toggle:open or close the drawer from the clicked lamp'

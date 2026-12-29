@@ -31,6 +31,12 @@ Connects a paired Bluetooth device, named by its id or any part of its name.
 .BI disconnect " DEVICE"
 Disconnects one.
 .TP
+.BI forget " DEVICE"
+Removes a paired Bluetooth device from BlueZ.
+.TP
+.BR trust " \fIDEVICE\fR [on|off]"
+Sets a paired Bluetooth device's Trusted flag.
+.TP
 .BR log " [" \-\-since " \fISPAN\fR] [" \-\-limit " \fIN\fR] [" \-\-json ]
 Connects and disconnects from the history, newest first. \fISPAN\fR is a
 number and a unit: 45s, 30m, 2h, 1d or 2w.

@@ -168,19 +168,48 @@ preset** writes the levels under the name in the box (`save_preset`).
 
 ## Pairing
 
-The Pair tab turns discovery on while it is open (`discover`, on its own
-system-bus connection, since BlueZ stops discovery when that connection
-closes; at most 2 minutes) and lists every unpaired device BlueZ sees that
-has a name, by kind. **Pair** runs Pair, sets Trusted and connects, with
-Coupler's own `org.bluez.Agent1` registered (as `KeyboardDisplay`) only
-for the length of it, so it never stands in for another program's agent.
-The agent serves on its own connection because a passkey waits for the
-drawer: `RequestConfirmation` shows the six digits on a red tile, turns
-the lamp red (the only red the pairing shows) and badges the tab, and
-waits up to 30 seconds for `confirm`. `DisplayPasskey` and
-`DisplayPinCode` show the code to type on the device. A PIN or passkey to
-type into Coupler is rejected (blueman-manager or bluetoothctl pair
-those).
+The Pair tab turns discovery on while it is open (with `SetDiscoveryFilter`
+setting `DuplicateData=false` and `Transport="auto"`, on its own system-bus
+connection, since BlueZ stops discovery when that connection closes; at most
+2 minutes). Discovery stops when the tab switches, the drawer closes, the
+board disconnects, or pairing starts (so single-radio dongles like the
+TP-Link UB500 do not scan and bond concurrently).
+
+Named unpaired devices appear sorted by known desk kind and 5 dBm RSSI
+bucket with a 2-second reorder hysteresis; unnamed devices collapse into a
+toggleable drawer (`u`) with manufacturer hints when recognized. Kind falls
+back through BlueZ `Icon`, BLE `Appearance`, BR/EDR `Class`, and `UUIDs`.
+
+**Pair** registers Coupler's own `org.bluez.Agent1` (`KeyboardDisplay`) and
+calls `Device1.Pair` on the **same** system-bus connection so BlueZ routes
+interactive prompts to Coupler without taking over the default agent. Every
+agent callback pins requests to the active target device path (except
+`AuthorizeService`, which also permits already-trusted devices). Supported
+flows:
+
+- Just Works (`RequestAuthorization`): inline stage trail, zero modal popup.
+- Numeric comparison (`RequestConfirmation`): red tile with 6-digit code,
+  30s countdown, bar lamp red, and Telegraph toast when the drawer is hidden.
+- Keyboard passkey (`DisplayPasskey`, `DisplayPinCode`): frost tile with
+  per-digit slots driven live by BlueZ's `entered` counter and Cancel.
+- PIN / passkey input (`RequestPinCode`, `RequestPasskey`): caution tile
+  with entry box, quick chips (`0000`, `1234`), and 60s timeout.
+
+After pairing succeeds, Coupler optionally sets `Trusted=true` (toggleable
+before pairing), connects the device, and refreshes HCI diagnostics. Paired
+Bluetooth devices have an inline Device Details card (click row or press `i`)
+showing `CENTRAL` / `PERIPHERAL` HCI link role (via unprivileged
+`AF_BLUETOOTH` `HCIGETCONNLIST` ioctl), transport, RSSI, advertised BlueZ
+capability UUIDs, Connect/Disconnect, Trust toggle, atomic Re-pair, a
+1200ms hold-to-forget guard, and per-device history. Active audio routing
+and codecs (A2DP vs HFP/mSBC) remain strictly in Points.
+
+An optional polkit rule (`packaging/polkit/50-coupler.rules`) lets active
+local `wheel` users start `bt-dongle-watchdog.service` (replug a
+firmware-stuck UB500) and `bt-force-central.service` (force classic links
+back to `CENTRAL`) from the drawer. Quiet escape-hatch links launch
+`blueman-manager` or `kitty --class float-term -e bluetoothctl` for OBEX,
+PAN, or raw CLI edge cases.
 
 ## Socket protocol
 
@@ -198,8 +227,17 @@ when there is something to say, `message`:
 | `light` | `action`: `on`, `off`, `toggle`, `{"preset":"NAME"}` or `{"custom":{"key":36,...}}` | `ok` and a `message` |
 | `connect`, `disconnect` | `id` (`bt:...`) | `ok` and a `message` once BlueZ answers |
 | `discover` | `on` | `ok` once discovery is on (or off) |
-| `pair` | `address` | `ok` once paired, trusted and connected (up to 95 s) |
-| `confirm` | `accept` | `ok` when a passkey was waiting |
+| `pair` | `address`, `auto_trust` (default `true`) | `ok` once paired, optionally trusted, and connected (up to 100 s) |
+| `cancel_pair` | | `ok` after cancelling active prompt and calling `CancelPairing` |
+| `confirm` | `accept` | `ok` when a passkey confirmation was waiting |
+| `submit_pin` | `value` (`string` or `null`) | `ok` when a PIN or passkey input was waiting |
+| `set_trusted` | `id`, `trusted` | `ok` once `Device1.Trusted` is updated |
+| `forget` | `id` | `ok` once `Adapter1.RemoveDevice` succeeds |
+| `re_pair` | `id`, `auto_trust` (default `true`) | `ok` after remove, rediscover, pair, trust, and connect |
+| `reset_adapter` | | `ok` once `bt-dongle-watchdog.service` starts (polkit) |
+| `force_central` | | `ok` once `bt-force-central.service` starts (polkit) |
+| `refresh_diagnostics` | | `ok` after refreshing HCI links and sysfs adapter health |
+| `board_visible` | `open` | `ok` (gates Telegraph alerts for hidden passkey/PIN prompts) |
 | `save_preset` | `preset`: `name` and any of `key`, `fill`, `back`, `brightness`, `mireds` | `ok` once config.toml is written |
 | `quit` | | `ok`, then the daemon exits |
 

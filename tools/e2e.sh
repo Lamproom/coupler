@@ -175,6 +175,139 @@ test_call Forget s 7C:96:D2:1D:71:D0
 until_ok sh -c "! '$bin' devices | grep -q Leviathan" || fail "$("$bin" devices)"
 ok
 
+check "discovery filter, RSSI ranking, and unnamed BLE split"
+test_call AddNearby sssns -- AA:11:22:33:44:01 "Far Keys" input-keyboard -72 justworks
+test_call AddNearby sssns -- AA:11:22:33:44:02 "Close Pad" input-gaming -42 confirm
+test_call AddNearby sssns -- AA:11:22:33:44:03 "AA-11-22-33-44-03" "" -50 justworks
+test_call AddNearby sssns -- AA:11:22:33:44:04 "Mini Speaker" audio-headset -60 pin
+test_call AddNearby sssns -- AA:11:22:33:44:05 "K3 Pro" input-keyboard -55 display
+python3 - "$COUPLER_RUNTIME_DIR/coupler.sock" <<'PY' || fail "discovery"
+import json, socket, sys
+def rpc(obj):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(10)
+    s.connect(sys.argv[1])
+    s.sendall((json.dumps(obj) + "\n").encode())
+    data = s.recv(65536).decode()
+    s.close()
+    return json.loads(data)
+assert rpc({"cmd": "discover", "on": True})["ok"]
+snap = rpc({"cmd": "snapshot"})["snapshot"]
+assert snap["pairing"]["discovering"] is True
+names = [n["name"] for n in snap["pairing"]["nearby"]]
+assert names[0] == "Close Pad", names
+unnamed = [n["address"] for n in snap["pairing"]["unnamed"]]
+assert unnamed == ["AA:11:22:33:44:03"], unnamed
+assert rpc({"cmd": "discover", "on": False})["ok"]
+PY
+test_call HasDiscoveryFilter | grep -q 'b true' || fail "SetDiscoveryFilter not called"
+ok
+
+check "single-conn Agent1: Just Works, confirm, PIN, display, and pinning"
+python3 - "$COUPLER_RUNTIME_DIR/coupler.sock" "$DBUS_SESSION_BUS_ADDRESS" <<'PY' || fail "pairing flows"
+import json, socket, subprocess, threading, time, sys
+sock_path, bus_addr = sys.argv[1], sys.argv[2]
+def rpc(obj, timeout=15):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    s.connect(sock_path)
+    s.sendall((json.dumps(obj) + "\n").encode())
+    data = s.recv(65536).decode()
+    s.close()
+    return json.loads(data)
+
+# 1. Just Works
+res = rpc({"cmd": "pair", "address": "AA:11:22:33:44:01", "auto_trust": True})
+assert res["ok"], res
+
+# 2a. Cancel at confirm prompt produces clean cancel error and no error card
+results = []
+t = threading.Thread(target=lambda: results.append(rpc({"cmd": "pair", "address": "AA:11:22:33:44:02", "auto_trust": True})))
+t.start()
+for _ in range(40):
+    c = rpc({"cmd": "snapshot"})["snapshot"]["pairing"].get("confirm")
+    if c:
+        break
+    time.sleep(0.05)
+else:
+    raise AssertionError("confirm prompt never appeared for cancel test")
+assert rpc({"cmd": "cancel_pair"})["ok"]
+t.join(timeout=10)
+assert results and not results[0]["ok"], results
+assert "pairing cancelled" in results[0]["error"], results
+assert rpc({"cmd": "snapshot"})["snapshot"]["pairing"].get("error") is None
+
+# 2. Numeric Comparison + foreign-device pinning rejection
+t = threading.Thread(target=lambda: results.append(rpc({"cmd": "pair", "address": "AA:11:22:33:44:02", "auto_trust": True})))
+results = []
+t.start()
+for _ in range(40):
+    c = rpc({"cmd": "snapshot"})["snapshot"]["pairing"].get("confirm")
+    if c:
+        assert c["passkey"] == "482910", c
+        break
+    time.sleep(0.05)
+else:
+    raise AssertionError("confirm prompt never appeared")
+foreign = subprocess.check_output(["busctl", f"--address={bus_addr}", "call", "org.bluez", "/test", "org.coupler.Test", "ProbeForeignAuth", "s", "99:99:99:99:99:99"], text=True)
+assert "rejected:" in foreign, foreign
+assert rpc({"cmd": "confirm", "accept": True})["ok"]
+t.join(timeout=10)
+assert results and results[0]["ok"], results
+
+# 3a. Cancel at PIN prompt produces clean cancel error and no error card
+results = []
+t = threading.Thread(target=lambda: results.append(rpc({"cmd": "pair", "address": "AA:11:22:33:44:04", "auto_trust": False})))
+t.start()
+for _ in range(40):
+    p = rpc({"cmd": "snapshot"})["snapshot"]["pairing"].get("pin")
+    if p:
+        break
+    time.sleep(0.05)
+else:
+    raise AssertionError("pin prompt never appeared for cancel test")
+assert rpc({"cmd": "cancel_pair"})["ok"]
+t.join(timeout=10)
+assert results and not results[0]["ok"], results
+assert "pairing cancelled" in results[0]["error"], results
+assert rpc({"cmd": "snapshot"})["snapshot"]["pairing"].get("error") is None
+
+# 3. PIN Entry
+results = []
+t = threading.Thread(target=lambda: results.append(rpc({"cmd": "pair", "address": "AA:11:22:33:44:04", "auto_trust": False})))
+t.start()
+for _ in range(40):
+    p = rpc({"cmd": "snapshot"})["snapshot"]["pairing"].get("pin")
+    if p:
+        assert p["numeric_only"] is False, p
+        break
+    time.sleep(0.05)
+else:
+    raise AssertionError("pin prompt never appeared")
+assert rpc({"cmd": "submit_pin", "value": "0000"})["ok"]
+t.join(timeout=10)
+assert results and results[0]["ok"], results
+
+# 4. DisplayPasskey with live entered counter
+results = []
+t = threading.Thread(target=lambda: results.append(rpc({"cmd": "pair", "address": "AA:11:22:33:44:05", "auto_trust": True})))
+t.start()
+saw_entered = False
+for _ in range(40):
+    d = rpc({"cmd": "snapshot"})["snapshot"]["pairing"].get("display")
+    if d and d.get("entered", 0) >= 3:
+        saw_entered = True
+        break
+    time.sleep(0.05)
+t.join(timeout=10)
+assert saw_entered, "did not observe DisplayPasskey entered=3"
+assert results and results[0]["ok"], results
+PY
+"$bin" trust "Mini Speaker" on | grep -q "trusted" || fail "trust CLI"
+"$bin" forget "Close Pad" | grep -q "forgot Close Pad" || fail "forget CLI"
+until_ok sh -c "! '$bin' devices | grep -q 'Close Pad'" || fail "$("$bin" devices)"
+ok
+
 check "a config change is picked up"
 sed -i 's/^key = 36/key = 40/' "$COUPLER_CONFIG_DIR/config.toml"
 until_ok sh -c "'$bin' light | grep -q 'key 40'" || fail "$("$bin" light)"

@@ -45,13 +45,25 @@ snap = {
     "lamp": "hid:1038:12e0",
     "thresholds": {"amber": 25, "red": 10, "amber_hours": 8},
     "bluetooth": True,
+    "adapter": {
+        "state": "healthy",
+        "hci": "hci0",
+        "label": "UB500",
+        "onboard_disabled": True,
+        "autosuspend_off": True,
+        "can_reset_ub500": False,
+    },
     "pairing": {
         "discovering": True,
+        "discover_until_ms": now + 102_000,
         "nearby": [
-            {"address": "C4:11:22:33:44:55", "name": "MX Keys S", "kind": "keyboard"},
-            {"address": "D0:11:22:33:44:66", "name": "Xbox Wireless Controller", "kind": "controller"},
+            {"address": "C4:11:22:33:44:55", "name": "MX Keys S", "kind": "keyboard", "rssi": -46, "transport": "le"},
+            {"address": "D0:11:22:33:44:66", "name": "Xbox Wireless Controller", "kind": "controller", "rssi": -58, "transport": "classic"},
         ],
-        "confirm": {"address": "C4:11:22:33:44:55", "name": "MX Keys S", "passkey": "042917"},
+        "unnamed": [
+            {"address": "5C:1F:8A:90:22:1B", "name": "5C:1F:8A:90:22:1B", "kind": "other", "rssi": -79, "unnamed": True, "vendor": "Apple", "transport": "le"},
+        ],
+        "confirm": {"address": "C4:11:22:33:44:55", "name": "MX Keys S", "passkey": "042917", "deadline_ms": now + 24_000},
     },
     "calls": [{
         "device": "hid:1038:12e0", "name": "Arctis Nova Pro", "hours_left": 5.6,

@@ -3,7 +3,7 @@ _coupler() {
   local cur prev
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="devices ls watch light connect disconnect log status toggle show hide bar daemon restart help --version"
+  local cmds="devices ls watch light connect disconnect forget trust log status doctor toggle show hide bar daemon restart help --version"
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=($(compgen -W "$cmds" -- "$cur"))
     return
