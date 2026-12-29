@@ -126,6 +126,27 @@ fn tooltip(s: &Snapshot) -> String {
             ),
         );
     }
+    if let Some(p) = &s.pairing.pin {
+        lines.insert(
+            0,
+            format!("{} asks for a PIN in the drawer", escape(&p.name)),
+        );
+    }
+    if let Some(a) = &s.adapter {
+        use crate::model::AdapterState;
+        match a.state {
+            AdapterState::FirmwareStuck => {
+                lines.insert(
+                    0,
+                    "UB500 Bluetooth firmware stuck; open drawer to reset".into(),
+                );
+            }
+            AdapterState::OnboardConflict => {
+                lines.insert(0, "Onboard MediaTek adapter active instead of UB500".into());
+            }
+            _ => {}
+        }
+    }
     if away > 0 {
         lines.push(format!("{away} more not connected",));
     }

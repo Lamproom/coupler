@@ -51,6 +51,10 @@ pub enum LightAction {
     Custom(crate::config::Preset),
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -96,13 +100,46 @@ pub enum Request {
     Discover {
         on: bool,
     },
-    /// Pairs, trusts and connects a nearby device, by address.
+    /// Pairs, optionally trusts, and connects a nearby device, by address.
     Pair {
         address: String,
+        #[serde(default = "default_true")]
+        auto_trust: bool,
     },
+    /// Cancels an active pairing operation and any pending prompt.
+    CancelPair,
     /// The answer to a passkey the pairing device shows.
     Confirm {
         accept: bool,
+    },
+    /// Submits a PIN/passkey (`Some`) or cancels (`None`).
+    SubmitPin {
+        value: Option<String>,
+    },
+    /// Sets BlueZ `Trusted` property for a paired device id (`bt:...` or folded headset).
+    SetTrusted {
+        id: String,
+        trusted: bool,
+    },
+    /// Removes a paired Bluetooth device from BlueZ (`Adapter1.RemoveDevice`).
+    Forget {
+        id: String,
+    },
+    /// Removes a paired device, rediscovers it briefly, then pairs and connects again.
+    RePair {
+        id: String,
+        #[serde(default = "default_true")]
+        auto_trust: bool,
+    },
+    /// Starts `bt-dongle-watchdog.service` via systemd/polkit to replug a stuck UB500.
+    ResetAdapter,
+    /// Starts `bt-force-central.service` via systemd/polkit to switch classic links to central.
+    ForceCentral,
+    /// Refreshes HCI link roles and sysfs adapter health on demand.
+    RefreshDiagnostics,
+    /// Reports whether the drawer is currently open (gates Telegraph pairing prompts).
+    BoardVisible {
+        open: bool,
     },
     /// Stops the daemon, for `coupler restart`.
     Quit,
@@ -216,8 +253,15 @@ impl Request {
             }
             // Pairing waits for the device, a passkey, then a connect.
             Request::Pair { .. } => {
-                Duration::from_secs(60) + BLUETOOTH_WAIT + Duration::from_secs(5)
+                Duration::from_secs(65) + BLUETOOTH_WAIT + Duration::from_secs(5)
             }
+            Request::RePair { .. } => Duration::from_secs(120),
+            Request::ResetAdapter => Duration::from_secs(90),
+            Request::ForceCentral => Duration::from_secs(20),
+            Request::CancelPair
+            | Request::SubmitPin { .. }
+            | Request::SetTrusted { .. }
+            | Request::Forget { .. } => Duration::from_secs(10),
             _ => Duration::from_secs(5),
         }
     }
@@ -357,6 +401,22 @@ mod tests {
         assert!(
             line.contains(r#""kind":"bar","lamp":"lights-on""#),
             "{line}"
+        );
+        // Backwards compatibility: old pair payloads without auto_trust default to true.
+        let p: Request = serde_json::from_str(r#"{"cmd":"pair","address":"AA:BB"}"#).unwrap();
+        assert_eq!(
+            p,
+            Request::Pair {
+                address: "AA:BB".into(),
+                auto_trust: true
+            }
+        );
+        let pin: Request = serde_json::from_str(r#"{"cmd":"submit_pin","value":"0000"}"#).unwrap();
+        assert_eq!(
+            pin,
+            Request::SubmitPin {
+                value: Some("0000".into())
+            }
         );
     }
 

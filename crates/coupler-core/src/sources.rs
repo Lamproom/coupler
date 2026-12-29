@@ -2,7 +2,7 @@
 //! maps. D-Bus values become [`Value`]s in the daemon's zbus glue;
 //! everything after that is testable without a bus.
 
-use crate::model::Kind;
+use crate::model::{Kind, LinkTransport};
 use std::collections::HashMap;
 
 /// A D-Bus property value, as much of it as Coupler reads.
@@ -13,6 +13,8 @@ pub enum Value {
     UInt(u64),
     Float(f64),
     Str(String),
+    StrList(Vec<String>),
+    U16Keys(Vec<u16>),
     Other,
 }
 
@@ -47,6 +49,28 @@ impl Value {
             _ => None,
         }
     }
+
+    pub fn as_i16(&self) -> Option<i16> {
+        match self {
+            Value::Int(i) => i16::try_from(*i).ok(),
+            Value::UInt(u) => i16::try_from(*u).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_str_list(&self) -> Option<&[String]> {
+        match self {
+            Value::StrList(list) => Some(list.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_u16_keys(&self) -> Option<&[u16]> {
+        match self {
+            Value::U16Keys(keys) => Some(keys.as_slice()),
+            _ => None,
+        }
+    }
 }
 
 pub type Props = HashMap<String, Value>;
@@ -65,19 +89,43 @@ pub struct BtDevice {
     pub trusted: bool,
     pub connected: bool,
     pub battery: Option<u8>,
+    pub rssi: Option<i16>,
+    pub class: Option<u32>,
+    pub appearance: Option<u16>,
+    pub uuids: Vec<String>,
+    pub vendor_id: Option<u16>,
+    pub address_type: Option<String>,
+}
+
+fn best_name(dev: &Props, address: &str) -> String {
+    let pick = |k: &str| {
+        dev.get(k)
+            .and_then(Value::as_str)
+            .map(clean)
+            .filter(|n| !n.is_empty())
+    };
+    let alias = pick("Alias");
+    let raw_name = pick("Name");
+    if let Some(a) = alias
+        && !looks_like_address(&a, address)
+    {
+        return a;
+    }
+    if let Some(n) = raw_name {
+        return n;
+    }
+    address.to_string()
+}
+
+fn looks_like_address(name: &str, address: &str) -> bool {
+    name.replace('-', ":").eq_ignore_ascii_case(address)
 }
 
 impl BtDevice {
     /// A Device1 property map, with the Battery1 one when there is one.
     pub fn parse(path: &str, dev: &Props, battery: Option<&Props>) -> Option<BtDevice> {
         let address = dev.get("Address")?.as_str()?.to_ascii_uppercase();
-        let name = dev
-            .get("Alias")
-            .or_else(|| dev.get("Name"))
-            .and_then(Value::as_str)
-            .map(clean)
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| address.clone());
+        let name = best_name(dev, &address);
         let flag = |k: &str| dev.get(k).and_then(Value::as_bool).unwrap_or(false);
         Some(BtDevice {
             path: path.to_string(),
@@ -88,29 +136,78 @@ impl BtDevice {
             trusted: flag("Trusted"),
             connected: flag("Connected"),
             battery: battery.and_then(battery_percent),
+            rssi: dev.get("RSSI").and_then(Value::as_i16),
+            class: dev
+                .get("Class")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            appearance: dev
+                .get("Appearance")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok()),
+            uuids: dev
+                .get("UUIDs")
+                .and_then(Value::as_str_list)
+                .map(|l| l.iter().map(|u| u.to_ascii_lowercase()).collect())
+                .unwrap_or_default(),
+            vendor_id: dev
+                .get("ManufacturerData")
+                .and_then(Value::as_u16_keys)
+                .and_then(|k| k.first().copied()),
+            address_type: dev
+                .get("AddressType")
+                .and_then(Value::as_str)
+                .map(String::from),
         })
     }
 
-    /// Whether a Device1 PropertiesChanged map carries any field Coupler tracks
-    /// (skipping RSSI, TxPower and advertisement churn).
-    pub fn affects(changed: &Props) -> bool {
+    /// Whether a Device1 PropertiesChanged signal carries any field Coupler
+    /// tracks. RSSI and ManufacturerData updates are accepted only while
+    /// discovering so idle beacon churn never wakes the yard; RSSI
+    /// invalidation is always accepted so stale values clear after a scan.
+    pub fn affects(changed: &Props, invalidated: &[String], discovering: bool) -> bool {
         changed.keys().any(|k| {
             matches!(
                 k.as_str(),
-                "Alias" | "Icon" | "Paired" | "Trusted" | "Connected" | "Bonded"
-            )
-        })
+                "Alias"
+                    | "Name"
+                    | "Icon"
+                    | "Paired"
+                    | "Trusted"
+                    | "Connected"
+                    | "Bonded"
+                    | "Class"
+                    | "Appearance"
+                    | "UUIDs"
+                    | "AddressType"
+            ) || (discovering && matches!(k.as_str(), "RSSI" | "ManufacturerData"))
+        }) || invalidated.iter().any(|k| k == "RSSI")
     }
 
     /// Applies a PropertiesChanged on Device1.
     pub fn update(&mut self, changed: &Props) {
-        if let Some(n) = changed
-            .get("Alias")
-            .and_then(Value::as_str)
-            .map(clean)
-            .filter(|n| !n.is_empty())
-        {
-            self.name = n;
+        if changed.contains_key("Alias") || changed.contains_key("Name") {
+            let alias = changed
+                .get("Alias")
+                .and_then(Value::as_str)
+                .map(clean)
+                .filter(|n| !n.is_empty());
+            let raw_name = changed
+                .get("Name")
+                .and_then(Value::as_str)
+                .map(clean)
+                .filter(|n| !n.is_empty());
+            if let Some(a) = alias {
+                if !looks_like_address(&a, &self.address) {
+                    self.name = a;
+                } else if let Some(n) = raw_name {
+                    self.name = n;
+                } else if self.is_unnamed() {
+                    self.name = a;
+                }
+            } else if let Some(n) = raw_name {
+                self.name = n;
+            }
         }
         if let Some(i) = changed.get("Icon").and_then(Value::as_str) {
             self.icon = Some(i.to_string());
@@ -127,10 +224,115 @@ impl BtDevice {
         if let Some(b) = changed.get("Bonded").and_then(Value::as_bool) {
             self.paired |= b;
         }
+        if let Some(r) = changed.get("RSSI").and_then(Value::as_i16) {
+            self.rssi = Some(r);
+        }
+        if let Some(c) = changed
+            .get("Class")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            self.class = Some(c);
+        }
+        if let Some(a) = changed
+            .get("Appearance")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+        {
+            self.appearance = Some(a);
+        }
+        if let Some(list) = changed.get("UUIDs").and_then(Value::as_str_list) {
+            self.uuids = list.iter().map(|u| u.to_ascii_lowercase()).collect();
+        }
+        if let Some(keys) = changed.get("ManufacturerData").and_then(Value::as_u16_keys)
+            && let Some(first) = keys.first().copied()
+        {
+            self.vendor_id = Some(first);
+        }
+        if let Some(at) = changed.get("AddressType").and_then(Value::as_str) {
+            self.address_type = Some(at.to_string());
+        }
     }
 
+    /// Clears tracked properties invalidated by BlueZ.
+    pub fn invalidate(&mut self, invalidated: &[String]) {
+        if invalidated.iter().any(|k| k == "RSSI") {
+            self.rssi = None;
+        }
+    }
+
+    /// True when BlueZ has no friendly name for this device (empty or MAC-only).
+    pub fn is_unnamed(&self) -> bool {
+        self.name.trim().is_empty() || looks_like_address(&self.name, &self.address)
+    }
+
+    /// Best-effort device kind from Icon, BLE Appearance, BR/EDR Class, then UUIDs.
     pub fn kind(&self) -> Kind {
-        kind_from_icon(self.icon.as_deref().unwrap_or_default())
+        let from_icon = kind_from_icon(self.icon.as_deref().unwrap_or_default());
+        if from_icon != Kind::Other {
+            return from_icon;
+        }
+        if let Some(a) = self.appearance {
+            let k = kind_from_appearance(a);
+            if k != Kind::Other {
+                return k;
+            }
+        }
+        if let Some(c) = self.class {
+            let k = kind_from_class(c);
+            if k != Kind::Other {
+                return k;
+            }
+        }
+        kind_from_uuids(&self.uuids)
+    }
+
+    /// Best guess at radio transport when no live HCI link is present.
+    pub fn inferred_transport(&self) -> Option<LinkTransport> {
+        if self.class.is_some() {
+            return Some(LinkTransport::Classic);
+        }
+        if self.appearance.is_some() || self.address_type.as_deref() == Some("random") {
+            return Some(LinkTransport::Le);
+        }
+        if self
+            .uuids
+            .iter()
+            .any(|u| u.starts_with("0000110b-") || u.starts_with("0000111e-"))
+        {
+            return Some(LinkTransport::Classic);
+        }
+        if self.uuids.iter().any(|u| u.starts_with("00001812-")) {
+            return Some(LinkTransport::Le);
+        }
+        None
+    }
+
+    /// Short human-readable capability tags from advertised BlueZ UUIDs.
+    pub fn capabilities(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let has = |prefix: &str| self.uuids.iter().any(|u| u.starts_with(prefix));
+        if has("0000110b-") || has("0000110a-") {
+            out.push("A2DP".into());
+        }
+        if has("0000110e-") || has("0000110c-") {
+            out.push("AVRCP".into());
+        }
+        if has("0000111e-") || has("0000111f-") {
+            out.push("HFP".into());
+        }
+        if has("00001124-") || has("00001812-") {
+            out.push("HID".into());
+        }
+        if has("0000180f-") {
+            out.push("Battery".into());
+        }
+        out
+    }
+
+    /// Manufacturer name when the company ID is recognized.
+    pub fn vendor(&self) -> Option<&'static str> {
+        self.vendor_id.and_then(vendor_name)
     }
 }
 
@@ -149,6 +351,68 @@ pub fn kind_from_icon(icon: &str) -> Kind {
         "input-gaming" => Kind::Controller,
         "audio-headset" | "audio-headphones" => Kind::Headset,
         _ => Kind::Other,
+    }
+}
+
+/// BLE GAP Appearance category fallback (Assigned Numbers).
+pub fn kind_from_appearance(appearance: u16) -> Kind {
+    match appearance {
+        961 => Kind::Keyboard,
+        962 | 965 => Kind::Mouse,
+        963 | 964 => Kind::Controller,
+        2112..=2118 | 2176..=2182 => Kind::Headset,
+        _ => Kind::Other,
+    }
+}
+
+/// BR/EDR Class of Device fallback.
+pub fn kind_from_class(class: u32) -> Kind {
+    let major = (class >> 8) & 0x1f;
+    let minor = (class >> 2) & 0x3f;
+    match major {
+        // Audio/Video
+        4 => match minor {
+            1 | 2 | 6 => Kind::Headset,
+            _ => Kind::Other,
+        },
+        // Peripheral
+        5 => match (minor >> 4) & 0x03 {
+            1 => Kind::Keyboard,
+            2 => Kind::Mouse,
+            _ => match minor & 0x0f {
+                1 | 2 => Kind::Controller,
+                _ => Kind::Other,
+            },
+        },
+        _ => Kind::Other,
+    }
+}
+
+fn kind_from_uuids(uuids: &[String]) -> Kind {
+    let has = |prefix: &str| uuids.iter().any(|u| u.starts_with(prefix));
+    if has("0000110b-") || has("0000111e-") {
+        Kind::Headset
+    } else {
+        Kind::Other
+    }
+}
+
+/// Common Bluetooth SIG company identifiers for unnamed BLE hints.
+pub fn vendor_name(id: u16) -> Option<&'static str> {
+    match id {
+        0x0006 => Some("Microsoft"),
+        0x004C => Some("Apple"),
+        0x0059 => Some("Nordic"),
+        0x005D => Some("Realtek"),
+        0x0075 => Some("Samsung"),
+        0x009E => Some("Bose"),
+        0x00E0 => Some("Google"),
+        0x0111 => Some("SteelSeries"),
+        0x012D => Some("Sony"),
+        0x01DA => Some("Logitech"),
+        0x055D => Some("Valve"),
+        0x067C => Some("Tile"),
+        _ => None,
     }
 }
 
@@ -329,21 +593,95 @@ mod tests {
     }
 
     #[test]
-    fn rssi_only_does_not_affect_device() {
-        assert!(!BtDevice::affects(&Props::new()));
-        assert!(!BtDevice::affects(&props(&[("RSSI", Value::Int(-62))])));
-        assert!(!BtDevice::affects(&props(&[
-            ("RSSI", Value::Int(-58)),
-            ("TxPower", Value::Int(4)),
-        ])));
-        assert!(BtDevice::affects(&props(&[
-            ("RSSI", Value::Int(-60)),
-            ("Connected", Value::Bool(true)),
-        ])));
-        assert!(BtDevice::affects(&props(&[(
-            "Alias",
-            Value::Str("Renamed".into()),
-        )])));
+    fn rssi_only_affects_while_discovering() {
+        assert!(!BtDevice::affects(&Props::new(), &[], false));
+        assert!(!BtDevice::affects(
+            &props(&[("RSSI", Value::Int(-62))]),
+            &[],
+            false
+        ));
+        assert!(BtDevice::affects(
+            &props(&[("RSSI", Value::Int(-62))]),
+            &[],
+            true
+        ));
+        assert!(BtDevice::affects(
+            &props(&[("ManufacturerData", Value::U16Keys(vec![0x004C]))]),
+            &[],
+            true
+        ));
+        assert!(!BtDevice::affects(
+            &props(&[("RSSI", Value::Int(-58)), ("TxPower", Value::Int(4)),]),
+            &[],
+            false
+        ));
+        assert!(BtDevice::affects(
+            &props(&[("RSSI", Value::Int(-60)), ("Connected", Value::Bool(true)),]),
+            &[],
+            false
+        ));
+        assert!(BtDevice::affects(
+            &props(&[("Alias", Value::Str("Renamed".into()))]),
+            &[],
+            false
+        ));
+        let inv = vec!["RSSI".to_string()];
+        assert!(BtDevice::affects(&Props::new(), &inv, false));
+        let mut d = BtDevice {
+            rssi: Some(-61),
+            ..Default::default()
+        };
+        d.invalidate(&inv);
+        assert_eq!(d.rssi, None);
+    }
+
+    #[test]
+    fn kind_fallback_class_appearance_and_uuids() {
+        // BLE Appearance mouse.
+        let d = BtDevice::parse(
+            "/x",
+            &props(&[
+                ("Address", Value::Str("AA:BB:CC:DD:EE:01".into())),
+                ("Appearance", Value::UInt(962)),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(d.kind(), Kind::Mouse);
+        assert!(d.is_unnamed());
+
+        // BR/EDR Class gamepad (major 5, minor 0x02 = joystick/gamepad).
+        let pad = BtDevice::parse(
+            "/x",
+            &props(&[
+                ("Address", Value::Str("AA:BB:CC:DD:EE:02".into())),
+                ("Name", Value::Str("Pad".into())),
+                ("Class", Value::UInt(0x000508)),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(pad.kind(), Kind::Controller);
+        assert!(!pad.is_unnamed());
+
+        // UUID fallback for A2DP sink.
+        let spk = BtDevice::parse(
+            "/x",
+            &props(&[
+                ("Address", Value::Str("AA:BB:CC:DD:EE:03".into())),
+                ("Alias", Value::Str("AA-BB-CC-DD-EE-03".into())),
+                ("Name", Value::Str("Studio Buds".into())),
+                (
+                    "UUIDs",
+                    Value::StrList(vec!["0000110b-0000-1000-8000-00805f9b34fb".into()]),
+                ),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(spk.name, "Studio Buds");
+        assert_eq!(spk.kind(), Kind::Headset);
+        assert_eq!(spk.capabilities(), vec!["A2DP"]);
     }
 
     #[test]

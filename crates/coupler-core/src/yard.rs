@@ -20,8 +20,8 @@ use crate::config::{Config, LightConfig};
 use crate::forecast::Drain;
 use crate::headset::Reading;
 use crate::model::{
-    Confirm, Device, Drift, Kind, Level, LightState, Lights, Nearby, Pairing, PresetInfo, Snapshot,
-    Via,
+    AdapterHealth, AdapterState, Confirm, Device, Drift, Kind, Level, LightState, Lights, LinkRole,
+    LinkTransport, Nearby, PairError, PairStage, Pairing, PinPrompt, PresetInfo, Snapshot, Via,
 };
 use crate::sources::{BtDevice, Props, UpDevice};
 use std::collections::{BTreeMap, HashMap};
@@ -75,6 +75,13 @@ pub struct Yard {
     wear: HashMap<String, u16>,
     /// Discovery, pairing and its agent's questions.
     pairing: Pairing,
+    /// Live HCI link metadata keyed by uppercase MAC.
+    hci_links: HashMap<String, (LinkTransport, LinkRole)>,
+    /// Adapter/controller health from BlueZ + sysfs.
+    adapter_health: Option<AdapterHealth>,
+    /// Last stable nearby order for 2s RSSI hysteresis.
+    nearby_order: Vec<String>,
+    nearby_sorted_at: u64,
 }
 
 impl Yard {
@@ -137,6 +144,12 @@ impl Yard {
             if !d.connected {
                 d.battery = None;
             }
+        }
+    }
+
+    pub fn bluez_invalidated(&mut self, path: &str, invalidated: &[String]) {
+        if let Some(d) = self.bt.values_mut().find(|d| d.path == path) {
+            d.invalidate(invalidated);
         }
     }
 
@@ -244,10 +257,33 @@ impl Yard {
         };
     }
 
+    // ---- hardware diagnostics
+
+    pub fn set_hci_links(&mut self, links: HashMap<String, (LinkTransport, LinkRole)>) {
+        self.hci_links = links;
+    }
+
+    pub fn set_adapter_health(&mut self, health: Option<AdapterHealth>) {
+        self.adapter_health = health;
+    }
+
+    pub fn adapter_health(&self) -> Option<&AdapterHealth> {
+        self.adapter_health.as_ref()
+    }
+
     // ---- pairing
 
     pub fn set_discovering(&mut self, on: bool) {
         self.pairing.discovering = on;
+        if !on {
+            self.pairing.discover_until_ms = None;
+            self.nearby_order.clear();
+            self.nearby_sorted_at = 0;
+        }
+    }
+
+    pub fn set_discover_until(&mut self, until_ms: Option<u64>) {
+        self.pairing.discover_until_ms = until_ms;
     }
 
     pub fn discovering(&self) -> bool {
@@ -256,6 +292,13 @@ impl Yard {
 
     pub fn set_pair_busy(&mut self, address: Option<String>) {
         self.pairing.busy = address;
+        if self.pairing.busy.is_none() {
+            self.pairing.stage = None;
+        }
+    }
+
+    pub fn set_pair_stage(&mut self, stage: Option<PairStage>) {
+        self.pairing.stage = stage;
     }
 
     pub fn set_confirm(&mut self, c: Option<Confirm>) {
@@ -266,6 +309,14 @@ impl Yard {
         self.pairing.display = c;
     }
 
+    pub fn set_pin(&mut self, p: Option<PinPrompt>) {
+        self.pairing.pin = p;
+    }
+
+    pub fn set_pair_error(&mut self, e: Option<PairError>) {
+        self.pairing.error = e;
+    }
+
     /// The name BlueZ gives the device at `path`, for the agent's questions.
     pub fn bt_by_path(&self, path: &str) -> Option<(String, String)> {
         self.bt
@@ -274,29 +325,115 @@ impl Yard {
             .map(|d| (d.address.clone(), d.name.clone()))
     }
 
-    /// The Pair tab's state: nearby is every unpaired device that has a
-    /// name (BlueZ's alias for a nameless one is its address).
-    pub fn pairing(&self) -> Pairing {
-        let mut p = self.pairing.clone();
-        p.nearby = self
+    /// Whether the device at `path` is already marked Trusted in BlueZ.
+    pub fn bt_trusted_by_path(&self, path: &str) -> bool {
+        self.bt
+            .values()
+            .find(|d| d.path == path)
+            .is_some_and(|d| d.trusted)
+    }
+
+    /// Updates cached nearby ordering with a 2-second hysteresis so RSSI
+    /// jitter does not shuffle rows right under the pointer.
+    fn refresh_nearby_order(&mut self, now: u64) {
+        if !self.pairing.discovering {
+            self.nearby_order.clear();
+            self.nearby_sorted_at = 0;
+            return;
+        }
+        let mut named: Vec<&BtDevice> = self
             .bt
             .values()
-            .filter(|d| !d.paired && !d.connected)
-            .filter(|d| !d.name.is_empty() && d.name.replace('-', ":") != d.address)
-            .map(|d| Nearby {
-                address: d.address.clone(),
-                name: d.name.clone(),
-                kind: d.kind(),
-            })
+            .filter(|d| !d.paired && !d.connected && !d.is_unnamed())
             .collect();
-        p.nearby.sort_by(|a, b| {
-            kind_rank(a.kind)
-                .cmp(&kind_rank(b.kind))
-                .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        let rank = |d: &&BtDevice| {
+            let known_kind = d.kind() != Kind::Other;
+            let bucket = d.rssi.map_or(i16::MIN, |r| (r / 5) * 5);
+            (
+                std::cmp::Reverse(known_kind),
+                std::cmp::Reverse(bucket),
+                d.name.to_lowercase(),
+            )
+        };
+        let resort =
+            self.nearby_order.is_empty() || now.saturating_sub(self.nearby_sorted_at) >= 2_000;
+        if resort {
+            named.sort_by_key(rank);
+            self.nearby_order = named.iter().map(|d| d.address.clone()).collect();
+            self.nearby_sorted_at = now;
+            return;
+        }
+        let present: std::collections::HashSet<&str> =
+            named.iter().map(|d| d.address.as_str()).collect();
+        self.nearby_order.retain(|a| present.contains(a.as_str()));
+        let existing: std::collections::HashSet<String> =
+            self.nearby_order.iter().cloned().collect();
+        let mut added: Vec<&BtDevice> = named
+            .into_iter()
+            .filter(|d| !existing.contains(&d.address))
+            .collect();
+        added.sort_by_key(rank);
+        for d in added {
+            self.nearby_order.push(d.address.clone());
+        }
+    }
+
+    /// The Pair tab's state: named devices sorted by kind/RSSI (with
+    /// hysteresis), and unnamed devices kept separate sorted by RSSI.
+    pub fn pairing(&self) -> Pairing {
+        let mut p = self.pairing.clone();
         if !p.discovering && p.busy.is_none() {
             p.nearby.clear();
+            p.unnamed.clear();
+            return p;
         }
+        let to_nearby = |d: &BtDevice, unnamed: bool| Nearby {
+            address: d.address.clone(),
+            name: d.name.clone(),
+            kind: d.kind(),
+            rssi: d.rssi,
+            unnamed,
+            vendor: d.vendor().map(String::from),
+            transport: d.inferred_transport(),
+        };
+        let mut named: Vec<Nearby> = self
+            .bt
+            .values()
+            .filter(|d| !d.paired && !d.connected && !d.is_unnamed())
+            .map(|d| to_nearby(d, false))
+            .collect();
+        let pos: HashMap<&str, usize> = self
+            .nearby_order
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.as_str(), i))
+            .collect();
+        named.sort_by_key(|n| {
+            let p_idx = pos.get(n.address.as_str()).copied().unwrap_or(usize::MAX);
+            let known_kind = n.kind != Kind::Other;
+            let bucket = n.rssi.map_or(i16::MIN, |r| (r / 5) * 5);
+            (
+                p_idx,
+                std::cmp::Reverse(known_kind),
+                std::cmp::Reverse(bucket),
+                n.name.to_lowercase(),
+            )
+        });
+        let mut unnamed: Vec<Nearby> = self
+            .bt
+            .values()
+            .filter(|d| !d.paired && !d.connected && d.is_unnamed())
+            .map(|d| to_nearby(d, true))
+            .collect();
+        unnamed.sort_by_key(|n| {
+            (
+                std::cmp::Reverse(n.rssi.unwrap_or(i16::MIN)),
+                n.address.clone(),
+            )
+        });
+        unnamed.truncate(40);
+        p.nearby = named;
+        p.unnamed = unnamed;
         p
     }
 
@@ -371,6 +508,15 @@ impl Yard {
                 (Kind::Other, Some(u)) => u.device_kind(),
                 (k, _) => k,
             };
+            let (transport, link_role) = if d.connected {
+                self.hci_links
+                    .get(&d.address)
+                    .copied()
+                    .map(|(t, r)| (Some(t), Some(r)))
+                    .unwrap_or_else(|| (d.inferred_transport(), None))
+            } else {
+                (d.inferred_transport(), None)
+            };
             out.push(Device {
                 id: format!("bt:{}", d.address.to_ascii_lowercase()),
                 kind,
@@ -380,6 +526,11 @@ impl Yard {
                 charging,
                 via: Via::Bluetooth,
                 address: Some(d.address.clone()),
+                trusted: Some(d.trusted),
+                transport,
+                link_role,
+                rssi: d.connected.then_some(d.rssi).flatten(),
+                capabilities: d.capabilities(),
                 ..Default::default()
             });
         }
@@ -415,6 +566,16 @@ impl Yard {
                 .as_deref()
                 .and_then(|a| self.bt.get(a))
                 .filter(|d| d.paired || d.connected);
+            let (transport, link_role) = bt
+                .filter(|d| d.connected)
+                .map(|d| {
+                    self.hci_links
+                        .get(&d.address)
+                        .copied()
+                        .map(|(t, r)| (Some(t), Some(r)))
+                        .unwrap_or_else(|| (d.inferred_transport(), None))
+                })
+                .unwrap_or((None, None));
             out.push(Device {
                 id: crate::headset::device_id(),
                 kind: Kind::Headset,
@@ -425,6 +586,11 @@ impl Yard {
                 via: Via::BaseStation,
                 address: bt.map(|d| d.address.clone()),
                 bt_connected: bt.map(|d| d.connected),
+                trusted: bt.map(|d| d.trusted),
+                transport,
+                link_role,
+                rssi: bt.filter(|d| d.connected).and_then(|d| d.rssi),
+                capabilities: bt.map(BtDevice::capabilities).unwrap_or_default(),
                 ..Default::default()
             });
         }
@@ -455,6 +621,7 @@ impl Yard {
     /// refresh.
     pub fn refresh(&mut self, now: u64) -> Vec<Change> {
         self.now = now;
+        self.refresh_nearby_order(now);
         // Found on a preset at the start (or after a restart): that is the
         // one they should stay on.
         if self.applied.is_none() {
@@ -486,6 +653,11 @@ impl Yard {
                     || o.light != d.light
                     || o.hours_left != d.hours_left
                     || o.wear_percent != d.wear_percent
+                    || o.trusted != d.trusted
+                    || o.transport != d.transport
+                    || o.link_role != d.link_role
+                    || o.rssi != d.rssi
+                    || o.capabilities != d.capabilities
             });
             if connection || battery || other {
                 changes.push(Change {
@@ -578,8 +750,22 @@ impl Yard {
             level = level.max(Level::Amber);
         }
         let pairing = self.pairing();
-        if pairing.confirm.is_some() {
+        if pairing.confirm.is_some() || pairing.pin.is_some() {
             level = Level::Red;
+        }
+        if let Some(a) = &self.adapter_health {
+            match a.state {
+                AdapterState::FirmwareStuck => level = Level::Red,
+                AdapterState::OnboardConflict => level = level.max(Level::Amber),
+                _ => {}
+            }
+        }
+        if devices.iter().any(|d| {
+            (d.connected || d.bt_connected == Some(true))
+                && d.transport == Some(LinkTransport::Classic)
+                && d.link_role == Some(LinkRole::Peripheral)
+        }) {
+            level = level.max(Level::Amber);
         }
         Snapshot {
             pairing,
@@ -590,6 +776,7 @@ impl Yard {
             level,
             thresholds: t,
             bluetooth: self.bluetooth,
+            adapter: self.adapter_health.clone(),
         }
     }
 }
@@ -647,6 +834,7 @@ mod tests {
             trusted: true,
             connected,
             battery: Some(85),
+            ..Default::default()
         }
     }
 
@@ -855,6 +1043,7 @@ mod tests {
             trusted: true,
             connected: true,
             battery: None,
+            ..Default::default()
         };
         y.bluez_reset(vec![bt], Some(true));
         y.base_station(Some("Arctis Nova Pro"));
@@ -908,6 +1097,7 @@ mod tests {
             trusted: false,
             connected: false,
             battery: None,
+            ..Default::default()
         };
         y.bluez_reset(
             vec![
@@ -938,6 +1128,7 @@ mod tests {
             address: "AA:00:00:00:00:01".into(),
             name: "MX Keys".into(),
             passkey: "012345".into(),
+            ..Default::default()
         }));
         assert_eq!(y.snapshot().level, Level::Red);
         assert_eq!(
@@ -946,6 +1137,79 @@ mod tests {
                 .1,
             "MX Keys"
         );
+    }
+
+    #[test]
+    fn nearby_rssi_hysteresis_and_unnamed_split() {
+        let mut y = yard();
+        let mk = |addr: &str, name: &str, rssi: i16, kind: Option<&str>| BtDevice {
+            path: format!("/org/bluez/hci0/dev_{}", addr.replace(':', "_")),
+            address: addr.into(),
+            name: name.into(),
+            icon: kind.map(String::from),
+            rssi: Some(rssi),
+            ..Default::default()
+        };
+        y.bluez_reset(
+            vec![
+                mk("AA:00:00:00:00:01", "Far Keys", -72, Some("input-keyboard")),
+                mk("AA:00:00:00:00:02", "Close Pad", -42, Some("input-gaming")),
+                mk("AA:00:00:00:00:03", "AA-00-00-00-00-03", -50, None),
+            ],
+            Some(true),
+        );
+        y.set_discovering(true);
+        y.refresh(1_000);
+        let p = y.snapshot().pairing;
+        assert_eq!(p.nearby.len(), 2);
+        assert_eq!(p.nearby[0].address, "AA:00:00:00:00:02");
+        assert_eq!(p.unnamed.len(), 1);
+        assert_eq!(p.unnamed[0].address, "AA:00:00:00:00:03");
+
+        // Within 2 seconds, RSSI flip must not reorder rows.
+        let mut flip = Props::new();
+        flip.insert("RSSI".into(), Value::Int(-35));
+        y.bluez_changed("/org/bluez/hci0/dev_AA_00_00_00_00_01", &flip);
+        y.refresh(2_500);
+        assert_eq!(y.snapshot().pairing.nearby[0].address, "AA:00:00:00:00:02");
+
+        // Past 2 seconds, reorder takes effect.
+        y.refresh(3_100);
+        assert_eq!(y.snapshot().pairing.nearby[0].address, "AA:00:00:00:00:01");
+
+        // Invalidating RSSI clears the cached signal value.
+        y.bluez_invalidated(
+            "/org/bluez/hci0/dev_AA_00_00_00_00_01",
+            &["RSSI".to_string()],
+        );
+        y.refresh(3_200);
+        assert_eq!(y.snapshot().pairing.nearby[0].rssi, None);
+    }
+
+    #[test]
+    fn peripheral_classic_and_firmware_stuck_color_lamp() {
+        let mut y = yard();
+        let mut spk = mouse_bt(true);
+        spk.address = "28:9A:4B:3D:60:CB".into();
+        spk.path = "/org/bluez/hci0/dev_28_9A_4B_3D_60_CB".into();
+        spk.icon = Some("audio-headset".into());
+        spk.battery = None;
+        y.bluez_reset(vec![spk], Some(true));
+        let mut links = HashMap::new();
+        links.insert(
+            "28:9A:4B:3D:60:CB".into(),
+            (LinkTransport::Classic, LinkRole::Peripheral),
+        );
+        y.set_hci_links(links);
+        y.refresh(1);
+        assert_eq!(y.snapshot().level, Level::Amber);
+        y.set_adapter_health(Some(AdapterHealth {
+            state: AdapterState::FirmwareStuck,
+            label: "UB500".into(),
+            can_reset_ub500: true,
+            ..Default::default()
+        }));
+        assert_eq!(y.snapshot().level, Level::Red);
     }
 
     #[test]

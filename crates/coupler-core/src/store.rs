@@ -287,6 +287,24 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    /// Connects and disconnects for one device id, newest first.
+    pub fn events_for(&self, device: &str, since: u64, limit: usize) -> Result<Vec<Event>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT e.device, COALESCE(d.name, e.device), e.at, e.what
+             FROM events e LEFT JOIN devices d ON d.id = e.device
+             WHERE e.device = ?1 AND e.at >= ?2 ORDER BY e.at DESC, e.rowid DESC LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![device, since as i64, limit as i64], |r| {
+            Ok(Event {
+                device: r.get(0)?,
+                name: r.get(1)?,
+                at: r.get::<_, i64>(2)? as u64,
+                what: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 #[cfg(test)]
@@ -345,6 +363,8 @@ mod tests {
         assert_eq!(ev.len(), 2);
         assert_eq!(ev[0].what, "disconnected");
         assert_eq!(ev[0].name, "Mouse");
+        assert_eq!(r.events_for("bt:aa", 0, 10).unwrap().len(), 2);
+        assert!(r.events_for("bt:other", 0, 10).unwrap().is_empty());
         assert_eq!(s.prune(2500).unwrap(), 4);
         assert_eq!(r.readings("bt:aa", 0).unwrap().len(), 0);
         // Reopening keeps the schema.

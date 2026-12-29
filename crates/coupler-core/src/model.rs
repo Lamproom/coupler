@@ -85,6 +85,71 @@ impl Via {
     }
 }
 
+/// Transport of a live Bluetooth HCI link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LinkTransport {
+    Classic,
+    Le,
+    #[default]
+    Unknown,
+}
+
+impl LinkTransport {
+    pub fn label(self) -> &'static str {
+        match self {
+            LinkTransport::Classic => "Classic",
+            LinkTransport::Le => "LE",
+            LinkTransport::Unknown => "Unknown",
+        }
+    }
+}
+
+/// Role of this host on a live Bluetooth HCI link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkRole {
+    Central,
+    Peripheral,
+}
+
+impl LinkRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            LinkRole::Central => "CENTRAL",
+            LinkRole::Peripheral => "PERIPHERAL",
+        }
+    }
+}
+
+/// Health of the Bluetooth adapter hardware and BlueZ controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdapterState {
+    #[default]
+    Healthy,
+    Off,
+    Missing,
+    FirmwareStuck,
+    OnboardConflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AdapterHealth {
+    pub state: AdapterState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hci: Option<String>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboard_disabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autosuspend_off: Option<bool>,
+    #[serde(default)]
+    pub can_reset_ub500: bool,
+}
+
 /// One key light as it last answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct LightState {
@@ -133,6 +198,21 @@ pub struct Device {
     /// connected or not. `connected` stays the base station's link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_connected: Option<bool>,
+    /// BlueZ `Trusted` flag for Bluetooth devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
+    /// Active HCI transport when connected (`classic` or `le`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<LinkTransport>,
+    /// Active HCI link role for this PC (`central` or `peripheral`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_role: Option<LinkRole>,
+    /// Last reported RSSI (dBm) from BlueZ, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rssi: Option<i16>,
+    /// Short capability labels derived from BlueZ `UUIDs` (e.g. `A2DP`, `HID`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl Device {
@@ -306,6 +386,9 @@ pub struct Snapshot {
     /// Bluetooth is there and powered. `None` when BlueZ is not running.
     #[serde(default)]
     pub bluetooth: Option<bool>,
+    /// Hardware/controller status (UB500 firmware, onboard conflict, hciN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<AdapterHealth>,
     /// Devices that will not last the next call on the calendar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<crate::calls::CallWarning>,
@@ -314,23 +397,65 @@ pub struct Snapshot {
     pub pairing: Pairing,
 }
 
+/// Progress stage of an in-flight pairing operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PairStage {
+    RemovingOld,
+    Connecting,
+    AwaitingConfirm,
+    AwaitingPin,
+    DisplayingCode,
+    Trusting,
+    PostConnect,
+}
+
+impl PairStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            PairStage::RemovingOld => "removing old bond",
+            PairStage::Connecting => "pairing",
+            PairStage::AwaitingConfirm => "confirm passkey",
+            PairStage::AwaitingPin => "enter PIN",
+            PairStage::DisplayingCode => "type code on device",
+            PairStage::Trusting => "trusting",
+            PairStage::PostConnect => "connecting",
+        }
+    }
+}
+
 /// Pairing new Bluetooth devices from the drawer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Pairing {
     /// Discovery is on (while the Pair tab is open).
     pub discovering: bool,
-    /// Unpaired devices BlueZ sees, named ones only.
+    /// When the active discovery will auto-stop (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discover_until_ms: Option<u64>,
+    /// Unpaired devices BlueZ sees, named ones only, ranked by kind and RSSI.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nearby: Vec<Nearby>,
+    /// Unpaired nameless BLE/Bluetooth devices (collapsed by default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unnamed: Vec<Nearby>,
     /// The address being paired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy: Option<String>,
-    /// A passkey to confirm: the one thing that turns the lamp red here.
+    /// Stage of the active pairing attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<PairStage>,
+    /// A passkey to confirm: turns the lamp red.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm: Option<Confirm>,
     /// A code to type on the device (`DisplayPasskey`, `DisplayPinCode`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<Confirm>,
+    /// A PIN or numeric passkey requested by BlueZ (`RequestPinCode`, `RequestPasskey`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<PinPrompt>,
+    /// The most recent pairing failure, cleared when another pair or scan starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PairError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -338,6 +463,14 @@ pub struct Nearby {
     pub address: String,
     pub name: String,
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rssi: Option<i16>,
+    #[serde(default)]
+    pub unnamed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<LinkTransport>,
 }
 
 /// A device asking for a passkey to be confirmed or typed.
@@ -347,6 +480,32 @@ pub struct Confirm {
     pub name: String,
     /// Six digits, zero padded (or a PIN code).
     pub passkey: String,
+    /// Number of digits typed so far (`DisplayPasskey` `entered` counter).
+    #[serde(default)]
+    pub entered: u16,
+    /// When the prompt times out (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+}
+
+/// A device asking the user to enter a PIN string or 6-digit numeric passkey.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PinPrompt {
+    pub address: String,
+    pub name: String,
+    pub numeric_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+}
+
+/// Last pairing failure shown with retry and fallback actions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PairError {
+    pub address: String,
+    pub name: String,
+    pub reason: String,
+    pub raw: String,
+    pub at: u64,
 }
 
 impl Snapshot {
