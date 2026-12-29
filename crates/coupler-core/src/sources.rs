@@ -15,6 +15,8 @@ pub enum Value {
     Str(String),
     StrList(Vec<String>),
     U16Keys(Vec<u16>),
+    Bytes(Vec<u8>),
+    BytesList(Vec<Vec<u8>>),
     Other,
 }
 
@@ -71,6 +73,39 @@ impl Value {
             _ => None,
         }
     }
+
+    pub fn as_cstr_lossy(&self) -> Option<String> {
+        match self {
+            Value::Bytes(bytes) => Some(cstr_lossy(bytes)),
+            Value::Str(s) => Some(s.trim_end_matches('\0').to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn as_cstr_list(&self) -> Option<Vec<String>> {
+        match self {
+            Value::BytesList(items) => Some(
+                items
+                    .iter()
+                    .map(|b| cstr_lossy(b))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            ),
+            Value::StrList(items) => Some(
+                items
+                    .iter()
+                    .map(|s| s.trim_end_matches('\0').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+}
+
+fn cstr_lossy(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 pub type Props = HashMap<String, Value>;

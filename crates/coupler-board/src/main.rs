@@ -12,7 +12,13 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod drawer;
 #[cfg(target_os = "linux")]
+mod drives_view;
+#[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod unlock_dialog;
+#[cfg(target_os = "linux")]
+mod wrap_box;
 
 #[cfg(target_os = "linux")]
 fn main() -> gtk::glib::ExitCode {

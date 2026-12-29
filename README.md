@@ -99,7 +99,10 @@ A click on the lamp opens the drawer out of it, with the same look and keys
 as every other drawer in the suite. **Devices** lists everything Coupler
 knows, connected first: its battery and a meter, how long it has been
 connected or when it was last seen, and Connect or Disconnect for a paired
-Bluetooth device. **Lights** has the switch, your presets (a click applies
+Bluetooth device. **Drives** manages removable USB drives, SD cards, and
+encrypted volumes via UDisks2 (auto-mount with lock-screen hold policy,
+credential-broker or passphrase unlock, honest `syncfs` flush progress, and
+`/proc` open-handle safe-eject diagnostics). **Lights** has the switch, your presets (a click applies
 one), drift notices when a light changed outside Coupler, sliders to tune
 key, fill and temperature live (with Save as preset), and each light's
 level. **Pair** looks for nearby Bluetooth devices while open, pairs,
@@ -115,18 +118,26 @@ switch tabs and <kbd>Esc</kbd> closes the drawer.
 
 ```
 coupler devices [--kind KIND] [--json]   every device (ls is the same)
-coupler watch [--json]                   every device, then a line per change
+coupler watch [--kind volume] [--json]   every device or volume, then a line per change
+coupler volumes [--json]                 removable drives, SD cards, and encrypted volumes
+coupler drive mount ID [--ro]            mount a removable volume under /media
+coupler drive eject [ID] [--lazy] [--quick]
+                                         flush, unmount, lock, and power off/eject
+coupler drive unlock ID [--broker|--stdin]
+                                         unlock an encrypted volume
+coupler drive lock ID                    lock an unmounted encrypted volume
+coupler drive handles ID [--json]        list processes holding a mount open
 coupler light [on|off|toggle|PRESET]     the key lights (no argument: their state)
 coupler connect DEVICE                   connect a paired Bluetooth device
 coupler disconnect DEVICE                by id or any part of its name
 coupler forget DEVICE                    remove a paired Bluetooth device
 coupler trust DEVICE [on|off]            set Trusted on a paired device
 coupler log [--since SPAN] [--limit N] [--json]
-coupler status [--json]                  the lamp, low batteries and the lights
-coupler doctor [--json]                  check config, daemon, adapter health and lights
-coupler toggle [--center]                open or close the drawer from the clicked lamp
-coupler show [--center] | hide           open or close the drawer
-coupler bar [--lights [on|off]]          a waybar module (prints JSON lines)
+coupler status [--json]                  the lamp, low batteries, lights, and drives
+coupler doctor [--json]                  check config, daemon, adapter health, lights, and udev
+coupler toggle [--center] [--tab TAB]    open or close the drawer from the clicked lamp
+coupler show [--center] [--tab TAB] | hide
+coupler bar [--lights [on|off]|--drives] a waybar module (prints JSON lines)
 coupler daemon                           run the daemon in the foreground
 coupler restart                          restart the daemon and the drawer
 ```

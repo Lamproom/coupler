@@ -32,6 +32,66 @@ pub struct Config {
     pub drawer: DrawerConfig,
     pub theme: ThemeConfig,
     pub calls: CallsConfig,
+    pub drives: DrivesConfig,
+}
+
+/// What Coupler does when a removable drive arrives while the screen is locked.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LockedPolicy {
+    /// Hold the drive unmounted and notify after unlock.
+    #[default]
+    Hold,
+    /// Refuse to auto-mount while locked without holding.
+    Deny,
+    /// Only auto-mount drives listed by UUID in `[[drives.device]]`.
+    KnownOnly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DrivesConfig {
+    /// Watch UDisks2 for removable drives, USB sticks, and SD cards.
+    pub enabled: bool,
+    /// Automatically mount newly inserted unencrypted drives when unlocked.
+    pub auto_mount: bool,
+    /// Policy for drives inserted while the session is locked.
+    pub while_locked: LockedPolicy,
+    /// Send Telegraph notifications for mount, eject, held, and busy drives.
+    pub notify: bool,
+    /// Command used to open a mounted directory.
+    pub open_command: Vec<String>,
+    /// Per-volume overrides keyed by filesystem or LUKS container UUID.
+    pub device: Vec<DriveRule>,
+}
+
+impl Default for DrivesConfig {
+    fn default() -> Self {
+        DrivesConfig {
+            enabled: true,
+            auto_mount: true,
+            while_locked: LockedPolicy::Hold,
+            notify: true,
+            open_command: vec!["xdg-open".into()],
+            device: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct DriveRule {
+    pub uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_mount: Option<bool>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub luks_broker_secret: Option<String>,
+    #[serde(default)]
+    pub open_on_mount: bool,
+    #[serde(default)]
+    pub ignore: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -375,6 +435,23 @@ impl Config {
         if self.battery.red > self.battery.amber || self.battery.amber > 100 {
             return Err("[battery] needs red <= amber <= 100".into());
         }
+        let mut uuids = std::collections::HashSet::new();
+        for d in &self.drives.device {
+            let trimmed = d.uuid.trim();
+            if trimmed.is_empty() {
+                return Err("a [[drives.device]] has an empty uuid".into());
+            }
+            if !uuids.insert(trimmed.to_ascii_lowercase()) {
+                return Err(format!("two [[drives.device]] rules share uuid {trimmed}"));
+            }
+            if let Some(secret) = &d.luks_broker_secret
+                && !crate::drives::is_valid_broker_secret(secret)
+            {
+                return Err(format!(
+                    "drive {trimmed}: luks_broker_secret {secret} must match [A-Z_][A-Z0-9_]*"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -466,6 +543,21 @@ mod tests {
             Config::parse("[lights]\noff_when = [\"layover.gone\"]")
                 .unwrap_err()
                 .contains("not a trigger")
+        );
+        assert!(Config::parse("[[drives.device]]\nuuid = \"\"").is_err());
+        assert!(
+            Config::parse("[[drives.device]]\nuuid = \"abc\"\n[[drives.device]]\nuuid = \"ABC\"")
+                .is_err()
+        );
+        assert!(
+            Config::parse("[[drives.device]]\nuuid = \"abc\"\nluks_broker_secret = \"bad-name\"")
+                .is_err()
+        );
+        assert!(
+            Config::parse(
+                "[drives]\nwhile_locked = \"known-only\"\n[[drives.device]]\nuuid = \"1234-5678\"\nluks_broker_secret = \"VAULT_KEY\""
+            )
+            .is_ok()
         );
     }
 

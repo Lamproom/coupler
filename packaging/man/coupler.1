@@ -19,8 +19,16 @@ is the same. \fIKIND\fR is mouse, headset, keyboard, controller, lights or
 other, or several separated by commas. With \-\-json, an array of
 {id, kind, name, connected, battery_percent, charging, hours_left}.
 .TP
-.BR watch " [" \-\-json ]
-Every device, then a line per device that changes, until interrupted.
+.BR watch " [" \-\-kind " device|volume] [" \-\-json ]
+Every device (or removable volume), then a line per change, until interrupted.
+.TP
+.BR volumes " [" \-\-json ]
+Every removable drive, SD card, and LUKS volume.
+.B drives
+is the same.
+.TP
+.BR drive " <mount|eject|unlock|lock|handles> [\fIID\fR] [" \-\-ro "] [" \-\-lazy "] [" \-\-quick "] [" \-\-broker "] [" \-\-stdin "] [" \-\-json ]
+Mounts, safely ejects, unlocks, locks, or lists open handles on a removable volume.
 .TP
 .BR light " [on|off|toggle|\fIPRESET\fR]"
 The key lights. With no argument, their state and the presets.
@@ -44,15 +52,15 @@ number and a unit: 45s, 30m, 2h, 1d or 2w.
 .BR status " [" \-\-json ]
 The lamp's level, the lowest battery, how many need a charge and the lights.
 .TP
-.BR toggle " [" \-\-center ]
-Opens the drawer at the clicked lamp, or closes it.
+.BR toggle " [" \-\-center "] [" \-\-tab " \fITAB\fR]"
+Opens the drawer at the clicked lamp (optionally on a tab), or closes it.
 .TP
-.BR show " [" \-\-center "] | " hide
+.BR show " [" \-\-center "] [" \-\-tab " \fITAB\fR] | " hide
 Opens or closes the drawer.
 .TP
-.BR bar " [" \-\-lights " [on|off]]"
+.BR bar " [" \-\-lights " [on|off]|" \-\-drives ]
 A waybar custom module that prints a JSON line per change: the devices lamp,
-or with \-\-lights the key lights lamp (only while on, or only while off).
+with \-\-lights the key lights lamp, or with \-\-drives the removable drives lamp.
 .TP
 .B daemon
 Runs the daemon in the foreground.

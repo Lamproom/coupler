@@ -3,7 +3,7 @@ _coupler() {
   local cur prev
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="devices ls watch light connect disconnect forget trust log status doctor toggle show hide bar daemon restart help --version"
+  local cmds="devices ls volumes drives drive watch light connect disconnect forget trust log status doctor toggle show hide bar daemon restart help --version"
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=($(compgen -W "$cmds" -- "$cur"))
     return
@@ -15,15 +15,33 @@ _coupler() {
       else
         COMPREPLY=($(compgen -W "--kind --json" -- "$cur"))
       fi ;;
-    watch|status) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
+    volumes|drives) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
+    drive)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=($(compgen -W "mount eject unlock lock handles" -- "$cur"))
+      else
+        COMPREPLY=($(compgen -W "--ro --lazy --quick --broker --stdin --json" -- "$cur"))
+      fi ;;
+    watch)
+      if [[ $prev == --kind ]]; then
+        COMPREPLY=($(compgen -W "device volume" -- "$cur"))
+      else
+        COMPREPLY=($(compgen -W "--kind --json" -- "$cur"))
+      fi ;;
+    status) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
     light) COMPREPLY=($(compgen -W "on off toggle status" -- "$cur")) ;;
     log) COMPREPLY=($(compgen -W "--since --limit --json" -- "$cur")) ;;
-    toggle|show) COMPREPLY=($(compgen -W "--center" -- "$cur")) ;;
+    toggle|show)
+      if [[ $prev == --tab ]]; then
+        COMPREPLY=($(compgen -W "devices drives lights pair log" -- "$cur"))
+      else
+        COMPREPLY=($(compgen -W "--center --tab" -- "$cur"))
+      fi ;;
     bar)
       if [[ $prev == --lights ]]; then
         COMPREPLY=($(compgen -W "on off" -- "$cur"))
       else
-        COMPREPLY=($(compgen -W "--lights" -- "$cur"))
+        COMPREPLY=($(compgen -W "--lights --drives" -- "$cur"))
       fi ;;
   esac
 }

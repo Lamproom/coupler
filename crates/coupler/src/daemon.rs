@@ -67,6 +67,10 @@ pub struct State {
     watches: Vec<Sub>,
     /// The last Public value emitted for each device to `watches`.
     last_watches: HashMap<String, coupler_core::model::Public>,
+    /// Subscribers for `coupler watch --json --kind volume`.
+    volume_watches: Vec<Sub>,
+    /// The last PublicVolume emitted for each volume id.
+    last_volume_watches: HashMap<String, coupler_core::drives::PublicVolume>,
     /// A show the drawer has not received yet because it is still starting.
     pending: Option<Event>,
     board_started: Option<Instant>,
@@ -77,6 +81,12 @@ pub struct State {
     pairing: coupler_core::model::Pairing,
     /// Last adapter health broadcast when no device changed.
     adapter: Option<coupler_core::model::AdapterHealth>,
+    /// Last removable-volume state broadcast when no device changed.
+    volumes: Vec<coupler_core::drives::Volume>,
+    /// Last session-lock state broadcast.
+    session_locked: bool,
+    /// Last unlock prompt broadcast.
+    unlock_prompt: Option<coupler_core::drives::UnlockPrompt>,
     /// Whether the drawer is currently open (gates Telegraph pairing prompts).
     board_visible: bool,
 }
@@ -199,6 +209,50 @@ fn emit_watches(st: &mut State, changes: &[Change]) {
     }
 }
 
+/// Emits changed `PublicVolume` entries to `watch-volumes` subscribers.
+fn emit_volume_watches(st: &mut State) {
+    if st.volume_watches.is_empty() {
+        st.last_volume_watches.clear();
+        return;
+    }
+    let current: Vec<coupler_core::drives::PublicVolume> = st
+        .yard
+        .volumes()
+        .iter()
+        .map(coupler_core::drives::Volume::public)
+        .collect();
+    let live_ids: std::collections::HashSet<&str> = current.iter().map(|v| v.id.as_str()).collect();
+    let removed: Vec<String> = st
+        .last_volume_watches
+        .keys()
+        .filter(|id| !live_ids.contains(id.as_str()))
+        .cloned()
+        .collect();
+    for id in removed {
+        if let Some(mut gone) = st.last_volume_watches.remove(&id) {
+            gone.mount_point = None;
+            gone.state = coupler_core::drives::VolumeState::Unmounted;
+            gone.removed = true;
+            let line = serde_json::to_string(&gone).unwrap_or_default();
+            if broadcast(&mut st.volume_watches, &line) == 0 {
+                st.last_volume_watches.clear();
+                return;
+            }
+        }
+    }
+    for v in current {
+        if st.last_volume_watches.get(&v.id) == Some(&v) {
+            continue;
+        }
+        let line = serde_json::to_string(&v).unwrap_or_default();
+        if broadcast(&mut st.volume_watches, &line) == 0 {
+            st.last_volume_watches.clear();
+            return;
+        }
+        st.last_volume_watches.insert(v.id.clone(), v);
+    }
+}
+
 fn event_line(e: &Event) -> String {
     serde_json::to_string(e).unwrap_or_default()
 }
@@ -220,20 +274,36 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
     let now = now_ms();
     let changes = st.yard.refresh(now);
     if changes.is_empty() {
-        // Nothing listed changed, but nearby devices, pairing prompts, or
-        // adapter health may have.
+        // Nothing listed changed, but nearby devices, pairing prompts,
+        // adapter health, removable drives, lock state, or unlock prompt may have.
         let pairing = st.yard.pairing();
         let adapter = st.yard.adapter_health().cloned();
+        let volumes = st.yard.volumes().to_vec();
+        let session_locked = st.yard.session_locked();
+        let unlock_prompt = st.yard.unlock_prompt().cloned();
         let pairing_changed = pairing != st.pairing;
         let adapter_changed = adapter != st.adapter;
-        if pairing_changed || adapter_changed {
+        let volumes_changed = volumes != st.volumes;
+        let lock_changed = session_locked != st.session_locked;
+        let prompt_changed = unlock_prompt != st.unlock_prompt;
+        if pairing_changed || adapter_changed || volumes_changed || lock_changed || prompt_changed {
             st.pairing = pairing;
             st.adapter = adapter;
+            st.volumes = volumes;
+            st.session_locked = session_locked;
+            st.unlock_prompt = unlock_prompt;
+            if volumes_changed {
+                emit_volume_watches(&mut st);
+            }
             refresh(&mut st);
         }
         return;
     }
+    st.volumes = st.yard.volumes().to_vec();
+    st.session_locked = st.yard.session_locked();
+    st.unlock_prompt = st.yard.unlock_prompt().cloned();
     emit_watches(&mut st, &changes);
+    emit_volume_watches(&mut st);
     refresh(&mut st);
     let _ = d.store.send(StoreOp(changes, now));
 }
@@ -332,7 +402,7 @@ fn to_board(d: &Shared, st: &mut State, ev: Event, session: Option<Session>) {
         return;
     }
     let show = match ev {
-        Event::Toggle { anchor } | Event::Show { anchor } => Event::Show { anchor },
+        Event::Toggle { anchor, tab } | Event::Show { anchor, tab } => Event::Show { anchor, tab },
         other => other,
     };
     if matches!(show, Event::Hide) {
@@ -342,6 +412,21 @@ fn to_board(d: &Shared, st: &mut State, ev: Event, session: Option<Session>) {
     // A click is worth starting it now, however recent the last try.
     st.board_started = None;
     start_board(d, st);
+}
+
+/// Opens the drawer directly on a named tab (used by Telegraph unlock actions).
+pub fn open_tab(d: &Shared, tab: &str) {
+    let mut st = d.lock();
+    let session = st.session.clone();
+    to_board(
+        d,
+        &mut st,
+        Event::Show {
+            anchor: None,
+            tab: Some(tab.to_string()),
+        },
+        session,
+    );
 }
 
 fn subscribe(d: &Shared, kind: SubKind, lamp: Option<Lamp>, w: Stream) -> Option<u64> {
@@ -391,6 +476,26 @@ fn subscribe(d: &Shared, kind: SubKind, lamp: Option<Lamp>, w: Stream) -> Option
                 return None;
             }
         }
+        SubKind::WatchVolumes => {
+            let mut ok = true;
+            let seed = st.volume_watches.is_empty();
+            let mut seeded = Vec::new();
+            for vol in st.yard.volumes() {
+                let public = vol.public();
+                ok &= sub.send(&serde_json::to_string(&public).unwrap_or_default());
+                if seed {
+                    seeded.push((vol.id.clone(), public));
+                }
+            }
+            if ok {
+                if seed {
+                    st.last_volume_watches = seeded.into_iter().collect();
+                }
+                st.volume_watches.push(sub);
+            } else {
+                return None;
+            }
+        }
     }
     Some(id)
 }
@@ -411,6 +516,10 @@ fn unsubscribe(d: &Shared, id: u64) {
         st.watches.retain(|s| s.id != id);
         if st.watches.is_empty() {
             st.last_watches.clear();
+        }
+        st.volume_watches.retain(|s| s.id != id);
+        if st.volume_watches.is_empty() {
+            st.last_volume_watches.clear();
         }
         stop_scan
     };
@@ -463,11 +572,13 @@ fn handle(d: Shared, stream: Stream) {
     };
     let mut writer = stream;
     let mut lines = BufReader::new(read_half).lines();
-    while let Some(Ok(line)) = lines.next() {
+    while let Some(Ok(mut line)) = lines.next() {
         if line.trim().is_empty() {
             continue;
         }
-        let req: Request = match serde_json::from_str(&line) {
+        let parsed = serde_json::from_str::<Request>(&line);
+        coupler_core::drives::zeroize_string(&mut line);
+        let req: Request = match parsed {
             Ok(r) => r,
             Err(e) => {
                 let _ = send_line(
@@ -505,14 +616,22 @@ fn handle(d: Shared, stream: Stream) {
                 unsubscribe(&d, id);
                 return;
             }
-            Request::Toggle { anchor, session } => {
+            Request::Toggle {
+                anchor,
+                session,
+                tab,
+            } => {
                 let mut st = d.lock();
-                to_board(&d, &mut st, Event::Toggle { anchor }, session);
+                to_board(&d, &mut st, Event::Toggle { anchor, tab }, session);
                 Reply::ok()
             }
-            Request::Show { anchor, session } => {
+            Request::Show {
+                anchor,
+                session,
+                tab,
+            } => {
                 let mut st = d.lock();
-                to_board(&d, &mut st, Event::Show { anchor }, session);
+                to_board(&d, &mut st, Event::Show { anchor, tab }, session);
                 Reply::ok()
             }
             Request::Hide => {
@@ -630,8 +749,86 @@ fn handle(d: Shared, stream: Stream) {
                 Reply::ok()
             }
             Request::BoardVisible { open } => {
-                let mut st = d.lock();
-                st.board_visible = open;
+                {
+                    let mut st = d.lock();
+                    st.board_visible = open;
+                }
+                if open {
+                    crate::drives::refresh_usage(&d);
+                }
+                Reply::ok()
+            }
+            Request::DriveMount { id, read_only } => {
+                match crate::drives::mount(&d, &id, read_only) {
+                    Ok(mp) => Reply {
+                        message: Some(mp),
+                        ..Reply::ok()
+                    },
+                    Err(e) => Reply::err(e),
+                }
+            }
+            Request::DriveEject { id, lazy, quick } => {
+                match crate::drives::eject(&d, id.as_deref(), lazy, quick) {
+                    Ok((volume_id, msg)) => Reply {
+                        message: Some(msg),
+                        volume_id: Some(volume_id),
+                        ..Reply::ok()
+                    },
+                    Err(e) => Reply::err(e),
+                }
+            }
+            Request::DriveUnlock {
+                id,
+                passphrase,
+                use_broker,
+            } => match crate::drives::unlock(&d, &id, passphrase, use_broker) {
+                Ok(msg) => Reply {
+                    message: Some(msg),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(e),
+            },
+            Request::DriveLock { id } => match crate::drives::lock(&d, &id) {
+                Ok(msg) => Reply {
+                    message: Some(msg),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(e),
+            },
+            Request::DriveIgnoreHeld { id } => match crate::drives::ignore_held(&d, &id) {
+                Ok(()) => Reply::ok(),
+                Err(e) => Reply::err(e),
+            },
+            Request::DriveHandles { id } => match crate::drives::query_handles(&d, &id) {
+                Ok(handles) => Reply {
+                    handles,
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(e),
+            },
+            Request::DriveRefreshHandles { id } => match crate::drives::refresh_handles(&d, &id) {
+                Ok(handles) => Reply {
+                    message: Some(format!("{} open handle(s)", handles.len())),
+                    handles,
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(e),
+            },
+            Request::DriveCloseBlocker { id, pid, force } => {
+                match crate::drives::close_blocker(&d, &id, pid, force) {
+                    Ok(msg) => Reply {
+                        message: Some(msg),
+                        ..Reply::ok()
+                    },
+                    Err(e) => Reply::err(e),
+                }
+            }
+            Request::DrivePromptUnlock { id } => match crate::drives::prompt_unlock(&d, &id) {
+                Ok(()) => Reply::ok(),
+                Err(e) => Reply::err(e),
+            },
+            Request::DriveCancelUnlock => {
+                crate::drives::cancel_unlock(&d);
                 Reply::ok()
             }
             Request::Connect { id } => connect(&d, &id, true),
@@ -901,6 +1098,7 @@ fn watch_config(d: Shared) {
                     .lights
                     .send(crate::lights::Cmd::Config(Box::new(cfg.clone())));
                 update(&d, |y| y.set_config(cfg));
+                crate::drives::reload_config(&d);
                 d.follow.notify();
                 // A changed preset or threshold changes the lamp without
                 // changing a device.
@@ -940,12 +1138,17 @@ pub fn run() -> Result<i32> {
             last_board: String::new(),
             watches: vec![],
             last_watches: HashMap::new(),
+            volume_watches: vec![],
+            last_volume_watches: HashMap::new(),
             pending: None,
             board_started: None,
             session: Session::current(),
             next_sub: 0,
             pairing: Default::default(),
             adapter: None,
+            volumes: vec![],
+            session_locked: false,
+            unlock_prompt: None,
             board_visible: false,
         }),
         store: store_tx,
@@ -972,6 +1175,8 @@ pub fn run() -> Result<i32> {
         std::thread::spawn(move || crate::system::run(d1));
         let d2 = d.clone();
         std::thread::spawn(move || crate::hid::run(d2));
+        let d3 = d.clone();
+        std::thread::spawn(move || crate::drives::run(d3));
     }
     {
         let d = d.clone();
@@ -1029,12 +1234,17 @@ mod tests {
             last_board: String::new(),
             watches: vec![],
             last_watches: HashMap::new(),
+            volume_watches: vec![],
+            last_volume_watches: HashMap::new(),
             pending: None,
             board_started: None,
             session: None,
             next_sub: 0,
             pairing: Default::default(),
             adapter: None,
+            volumes: vec![],
+            session_locked: false,
+            unlock_prompt: None,
             board_visible: false,
         }
     }

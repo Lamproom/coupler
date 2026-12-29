@@ -12,14 +12,18 @@ for whatever you change.
   source merged into one list of devices, and what changed), the source
   parsers (`sources.rs` for BlueZ and UPower properties, `headset.rs` for
   the base station's report, `elgato.rs` for the key lights' wire format and
-  HTTP), the history (`store.rs`), the bar line, config, paths and the
+  HTTP, `drives.rs` for UDisks2 removable volumes and honest flush math),
+  the history (`store.rs`), the bar line, config, paths and the
   socket protocol. No D-Bus, no UI. A new rule about how devices merge or
   what the lamp shows belongs in `yard.rs` or `bar.rs` with a test.
 - `coupler`: the daemon (`daemon.rs`: threads and the socket around the
   yard), the system bus (`dbus.rs` for zbus glue, `system.rs` for BlueZ and
-  UPower), the headset reader (`hid.rs`), the lights thread (`lights.rs`),
-  the CLI and the waybar module (one binary, `coupler`).
-- `coupler-board`: the Linux GTK4 layer-shell drawer (`drawer.rs`). The
+  UPower, `drives.rs` for UDisks2, `lock_guard.rs` for fail-closed lock checks,
+  `handles.rs` for `/proc` open-handle attribution and `pidfd` signaling,
+  `flush.rs` for `syncfs` write progress), the headset reader (`hid.rs`),
+  the lights thread (`lights.rs`), the CLI and the waybar module (one binary, `coupler`).
+- `coupler-board`: the Linux GTK4 layer-shell drawer (`drawer.rs`,
+  `drives_view.rs`, `unlock_dialog.rs`, `wrap_box.rs`). The
   drawer window, its placement next to the bar and the click outside are
   `bar_anchor::drawer`'s.
 

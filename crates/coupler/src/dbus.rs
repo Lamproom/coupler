@@ -24,6 +24,18 @@ pub const ADAPTER1: &str = "org.bluez.Adapter1";
 pub const UPOWER: &str = "org.freedesktop.UPower";
 pub const UPOWER_PATH: &str = "/org/freedesktop/UPower";
 pub const UPOWER_DEVICE: &str = "org.freedesktop.UPower.Device";
+pub const UDISKS2: &str = "org.freedesktop.UDisks2";
+pub const UDISKS2_PATH: &str = "/org/freedesktop/UDisks2";
+pub const UDISKS2_BLOCK: &str = "org.freedesktop.UDisks2.Block";
+pub const UDISKS2_FS: &str = "org.freedesktop.UDisks2.Filesystem";
+pub const UDISKS2_ENCRYPTED: &str = "org.freedesktop.UDisks2.Encrypted";
+pub const UDISKS2_DRIVE: &str = "org.freedesktop.UDisks2.Drive";
+pub const UDISKS2_PARTITION: &str = "org.freedesktop.UDisks2.Partition";
+pub const UDISKS2_PTABLE: &str = "org.freedesktop.UDisks2.PartitionTable";
+pub const LOGIN1: &str = "org.freedesktop.login1";
+pub const LOGIN1_PATH: &str = "/org/freedesktop/login1";
+pub const LOGIN1_MANAGER: &str = "org.freedesktop.login1.Manager";
+pub const LOGIN1_SESSION: &str = "org.freedesktop.login1.Session";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
 
@@ -156,17 +168,34 @@ pub fn value(v: &Variant) -> Value {
         Variant::ObjectPath(p) => Value::Str(p.to_string()),
         Variant::Variant(inner) => value(inner),
         Variant::Array(a) => {
-            let list: Vec<String> = a
-                .iter()
-                .filter_map(|item| match item {
-                    Variant::Str(s) => Some(s.to_string()),
-                    _ => None,
-                })
-                .collect();
-            if list.is_empty() {
-                Value::Other
+            let mut strs = Vec::new();
+            let mut bytes = Vec::new();
+            let mut byte_lists = Vec::new();
+            for item in a.iter() {
+                match item {
+                    Variant::Str(s) => strs.push(s.to_string()),
+                    Variant::U8(b) => bytes.push(*b),
+                    Variant::Array(inner) => {
+                        let inner_bytes: Vec<u8> = inner
+                            .iter()
+                            .filter_map(|x| match x {
+                                Variant::U8(b) => Some(*b),
+                                _ => None,
+                            })
+                            .collect();
+                        byte_lists.push(inner_bytes);
+                    }
+                    _ => {}
+                }
+            }
+            if !strs.is_empty() {
+                Value::StrList(strs)
+            } else if !byte_lists.is_empty() {
+                Value::BytesList(byte_lists)
+            } else if !bytes.is_empty() {
+                Value::Bytes(bytes)
             } else {
-                Value::StrList(list)
+                Value::Other
             }
         }
         Variant::Dict(d) => {
@@ -305,6 +334,188 @@ pub fn object_path(m: &Message) -> Option<String> {
 /// NameOwnerChanged: the name, its old owner and its new one.
 pub fn name_owner_changed(m: &Message) -> Option<(String, String, String)> {
     m.body().deserialize().ok()
+}
+
+/// Signal match rules for UDisks2 removable drives and login1 session lock changes.
+pub fn udisks_rules(session_path: Option<&str>) -> Result<Vec<MatchRule<'static>>> {
+    use zbus::message::Type;
+    let sig = || MatchRule::builder().msg_type(Type::Signal);
+    let mut rules = vec![
+        sig()
+            .sender(UDISKS2)
+            .interface(PROPERTIES)
+            .member("PropertiesChanged")
+            .path_namespace(UDISKS2_PATH)
+            .build()?,
+        sig()
+            .sender(UDISKS2)
+            .interface(OBJECT_MANAGER)
+            .path(UDISKS2_PATH)
+            .build()?,
+        sig()
+            .sender("org.freedesktop.DBus")
+            .interface("org.freedesktop.DBus")
+            .member("NameOwnerChanged")
+            .add_arg(UDISKS2)
+            .build()?,
+    ];
+    if let Some(sp) = session_path {
+        rules.push(
+            sig()
+                .sender(LOGIN1)
+                .interface(PROPERTIES)
+                .member("PropertiesChanged")
+                .path(sp.to_string())
+                .build()?,
+        );
+    }
+    Ok(rules)
+}
+
+/// All UDisks2 managed objects.
+pub fn udisks_objects(conn: &Connection) -> Result<Objects> {
+    let reply = call(
+        conn,
+        UDISKS2,
+        UDISKS2_PATH,
+        OBJECT_MANAGER,
+        "GetManagedObjects",
+        &(),
+    )?;
+    let raw: HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>> =
+        reply.body().deserialize()?;
+    Ok(objects(raw))
+}
+
+/// Calls `Filesystem.Mount(options)` and returns the resulting mount path.
+pub fn udisks_mount(conn: &Connection, path: &str, read_only: bool) -> Result<String> {
+    let mut opts: HashMap<&str, Variant<'_>> = HashMap::new();
+    if read_only {
+        opts.insert("options", Variant::from("ro"));
+    }
+    let reply = call(conn, UDISKS2, path, UDISKS2_FS, "Mount", &(opts,))?;
+    Ok(reply.body().deserialize::<String>()?)
+}
+
+/// Calls `Filesystem.Unmount(options)`.
+pub fn udisks_unmount(conn: &Connection, path: &str, force: bool) -> Result<()> {
+    let mut opts: HashMap<&str, Variant<'_>> = HashMap::new();
+    if force {
+        opts.insert("force", Variant::Bool(true));
+    }
+    call(conn, UDISKS2, path, UDISKS2_FS, "Unmount", &(opts,))?;
+    Ok(())
+}
+
+/// Calls `Encrypted.Unlock(passphrase, options)` and returns the cleartext object path.
+pub fn udisks_unlock(
+    conn: &Connection,
+    path: &str,
+    passphrase: &str,
+    read_only: bool,
+) -> Result<String> {
+    let mut opts: HashMap<&str, Variant<'_>> = HashMap::new();
+    if read_only {
+        opts.insert("read-only", Variant::Bool(true));
+    }
+    let reply = call(
+        conn,
+        UDISKS2,
+        path,
+        UDISKS2_ENCRYPTED,
+        "Unlock",
+        &(passphrase, opts),
+    )?;
+    let out: OwnedObjectPath = reply.body().deserialize()?;
+    Ok(out.to_string())
+}
+
+/// Calls `Encrypted.Lock(options)`.
+pub fn udisks_lock(conn: &Connection, path: &str) -> Result<()> {
+    let opts: HashMap<&str, Variant<'_>> = HashMap::new();
+    call(conn, UDISKS2, path, UDISKS2_ENCRYPTED, "Lock", &(opts,))?;
+    Ok(())
+}
+
+/// Calls `Drive.PowerOff(options)`.
+pub fn udisks_power_off(conn: &Connection, drive_path: &str) -> Result<()> {
+    let opts: HashMap<&str, Variant<'_>> = HashMap::new();
+    call(
+        conn,
+        UDISKS2,
+        drive_path,
+        UDISKS2_DRIVE,
+        "PowerOff",
+        &(opts,),
+    )?;
+    Ok(())
+}
+
+/// Calls `Drive.Eject(options)`.
+pub fn udisks_eject(conn: &Connection, drive_path: &str) -> Result<()> {
+    let opts: HashMap<&str, Variant<'_>> = HashMap::new();
+    call(conn, UDISKS2, drive_path, UDISKS2_DRIVE, "Eject", &(opts,))?;
+    Ok(())
+}
+
+/// Returns the caller's graphical logind session object path when available.
+/// Tries `XDG_SESSION_ID` first, then falls back to `User.Display` (the user
+/// service has no session of its own), matching `layover-lock`.
+pub fn login1_session_path(conn: &Connection) -> Result<Option<String>> {
+    if let Ok(sid) = std::env::var("XDG_SESSION_ID")
+        && !sid.is_empty()
+        && let Ok(reply) = call(
+            conn,
+            LOGIN1,
+            LOGIN1_PATH,
+            LOGIN1_MANAGER,
+            "GetSession",
+            &(sid,),
+        )
+        && let Ok(p) = reply.body().deserialize::<OwnedObjectPath>()
+    {
+        return Ok(Some(p.to_string()));
+    }
+    let uid = unsafe { libc::getuid() };
+    let user_reply = call(
+        conn,
+        LOGIN1,
+        LOGIN1_PATH,
+        LOGIN1_MANAGER,
+        "GetUser",
+        &(uid,),
+    )?;
+    let user_path: OwnedObjectPath = user_reply.body().deserialize()?;
+    let disp_reply = call(
+        conn,
+        LOGIN1,
+        user_path.as_str(),
+        PROPERTIES,
+        "Get",
+        &("org.freedesktop.login1.User", "Display"),
+    )?;
+    let display: OwnedVariant = disp_reply.body().deserialize()?;
+    let (_, path): (String, OwnedObjectPath) = display.try_into()?;
+    if path.as_str() == "/" {
+        return Ok(None);
+    }
+    Ok(Some(path.to_string()))
+}
+
+/// Reads `org.freedesktop.login1.Session.LockedHint`.
+pub fn login1_locked_hint(conn: &Connection, session_path: &str) -> Result<bool> {
+    let reply = call(
+        conn,
+        LOGIN1,
+        session_path,
+        PROPERTIES,
+        "Get",
+        &(LOGIN1_SESSION, "LockedHint"),
+    )?;
+    let v: OwnedVariant = reply.body().deserialize()?;
+    value(&v)
+        .as_bool()
+        .ok_or_else(|| anyhow::anyhow!("LockedHint was not a bool"))
 }
 
 #[cfg(test)]

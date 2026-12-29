@@ -17,7 +17,17 @@ Usage:
                                     every device: battery, charging, connected
                                     (ls is the same); KIND is mouse, headset,
                                     keyboard, controller, lights or other
-  coupler watch [--json]            every device, then a line per change
+  coupler watch [--kind volume] [--json]
+                                    every device (or volume), then a line per change
+  coupler volumes [--json]          removable drives, SD cards, and LUKS volumes
+                                    (drives is the same)
+  coupler drive mount ID [--ro]     mount a removable volume
+  coupler drive eject [ID] [--lazy] [--quick]
+                                    flush, unmount, lock, and power off/eject
+  coupler drive unlock ID [--broker|--stdin]
+                                    unlock an encrypted LUKS volume
+  coupler drive lock ID             lock an unmounted LUKS container
+  coupler drive handles ID [--json] list processes holding a mount open
   coupler light [on|off|toggle|PRESET]
                                     the key lights (no argument: their state)
   coupler connect DEVICE            connect a paired Bluetooth device, by id or
@@ -29,10 +39,13 @@ Usage:
                                     SPAN is 45s, 30m, 2h, 1d or 2w
   coupler status [--json]           the lamp, low batteries and the lights
   coupler doctor [--json]           check config, daemon, Bluetooth and lights
-  coupler toggle [--center]         open or close the drawer from the clicked lamp
-  coupler show [--center] | hide    open or close the drawer
-  coupler bar [--lights [on|off]]   a waybar module (prints JSON lines): the
-                                    devices lamp, or the key lights lamp
+  coupler toggle [--center] [--tab TAB]
+                                    open or close the drawer from the clicked lamp
+  coupler show [--center] [--tab TAB] | hide
+                                    open or close the drawer
+  coupler bar [--lights [on|off]|--drives]
+                                    a waybar module (prints JSON lines): the
+                                    devices lamp, key lights lamp, or drives lamp
   coupler daemon                    run the daemon in the foreground
   coupler restart                   restart the daemon and the drawer
   coupler --version
@@ -107,7 +120,10 @@ pub fn run(args: &[String]) -> Result<i32> {
             Ok(0)
         }
         Some("devices" | "ls" | "list") => devices(rest),
-        Some("watch") => watch(flag(rest, "--json")),
+        Some("volumes" | "drives") => volumes(rest),
+        Some("drive") => drive(rest),
+        Some("_unlock-from-env") => unlock_from_env_cmd(rest),
+        Some("watch") => watch(rest),
         Some("light" | "lights") => light(rest.first().map(String::as_str)),
         Some(cmd @ ("connect" | "disconnect")) => connect(cmd == "connect", rest),
         Some("forget") => forget(rest),
@@ -202,17 +218,40 @@ fn devices(args: &[String]) -> Result<i32> {
 /// `coupler watch`: every device, then a line per change, until the
 /// daemon goes away (then it waits for it to come back). It never starts
 /// the daemon itself.
-fn watch(json: bool) -> Result<i32> {
+fn watch(args: &[String]) -> Result<i32> {
+    let json = flag(args, "--json");
+    let sub_kind = match option(args, "--kind")? {
+        None | Some("device" | "devices") => SubKind::Watch,
+        Some("volume" | "volumes" | "drive" | "drives") => SubKind::WatchVolumes,
+        Some(other) => return Err(anyhow!("--kind takes device or volume, not `{other}`")),
+    };
     let mut out = std::io::stdout().lock();
     let mut waiting = false;
     loop {
-        match coupler_core::protocol::subscribe_raw(SubKind::Watch, None) {
+        match coupler_core::protocol::subscribe_raw(sub_kind, None) {
             Ok(lines) => {
                 waiting = false;
                 for line in lines {
                     let Ok(line) = line else { break };
                     if json {
                         writeln!(out, "{line}")?;
+                    } else if sub_kind == SubKind::WatchVolumes {
+                        if let Ok(v) =
+                            serde_json::from_str::<coupler_core::drives::PublicVolume>(&line)
+                        {
+                            let now = coupler_core::time::local(now_ms());
+                            let mp = v.mount_point.as_deref().unwrap_or("-");
+                            writeln!(
+                                out,
+                                "{:02}:{:02}:{:02} {} {} {}",
+                                now.hour,
+                                now.minute,
+                                now.second,
+                                v.label,
+                                v.state.as_str(),
+                                mp
+                            )?;
+                        }
                     } else if let Ok(p) = serde_json::from_str::<coupler_core::model::Public>(&line)
                     {
                         let now = coupler_core::time::local(now_ms());
@@ -245,6 +284,284 @@ fn watch(json: bool) -> Result<i32> {
         }
         std::thread::sleep(Duration::from_secs(2));
     }
+}
+
+fn volumes(args: &[String]) -> Result<i32> {
+    let s = snapshot()?;
+    let mut out = std::io::stdout().lock();
+    if flag(args, "--json") {
+        let public: Vec<_> = s.volumes.iter().map(|v| v.public()).collect();
+        writeln!(out, "{}", serde_json::to_string_pretty(&public)?)?;
+        return Ok(0);
+    }
+    if s.volumes.is_empty() {
+        writeln!(out, "No removable drives.")?;
+        return Ok(0);
+    }
+    for v in &s.volumes {
+        let mp = v.mount_point.as_deref().unwrap_or("-");
+        let size = if v.size_bytes > 0 {
+            coupler_core::drives::format_bytes(v.size_bytes)
+        } else {
+            "-".into()
+        };
+        let extra = match v.state {
+            coupler_core::drives::VolumeState::EjectBlocked if !v.blockers.is_empty() => {
+                format!(
+                    " ({} open: {} PID {})",
+                    v.blockers.len(),
+                    v.blockers[0].app,
+                    v.blockers[0].pid
+                )
+            }
+            coupler_core::drives::VolumeState::Flushing => " (flushing)".into(),
+            _ => String::new(),
+        };
+        writeln!(
+            out,
+            "{:<20} {:<16} {:<10} {:<24} {}{}",
+            v.label,
+            v.state.as_str(),
+            size,
+            mp,
+            v.id,
+            extra
+        )?;
+    }
+    Ok(0)
+}
+
+fn drive(args: &[String]) -> Result<i32> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(anyhow!(
+            "usage: coupler drive <mount|eject|unlock|lock|handles> ID [flags]"
+        ));
+    };
+    let rest = &args[1..];
+    let pos = words(rest, &[]);
+    let id = pos.first().copied();
+    match sub {
+        "mount" => {
+            let Some(id) = id else {
+                return Err(anyhow!("usage: coupler drive mount ID [--ro]"));
+            };
+            let r = send_ensured(&Request::DriveMount {
+                id: id.into(),
+                read_only: flag(rest, "--ro"),
+            })?;
+            println!("{}", r.message.unwrap_or_else(|| "mounted".into()));
+            Ok(0)
+        }
+        "eject" => {
+            let quick = flag(rest, "--quick");
+            let lazy = flag(rest, "--lazy");
+            if id.is_none() && !quick {
+                return Err(anyhow!(
+                    "usage: coupler drive eject [ID] [--lazy] [--quick]"
+                ));
+            }
+            let r = send_ensured(&Request::DriveEject {
+                id: id.map(String::from),
+                lazy,
+                quick,
+            })?;
+            let msg = r.message.unwrap_or_else(|| "ejected".into());
+            println!("{msg}");
+            if msg.starts_with("flushing ") {
+                let Some(target_id) = r.volume_id.as_deref() else {
+                    return Err(anyhow!("daemon did not return a volume id for eject"));
+                };
+                let check_final = |v: &coupler_core::drives::PublicVolume| -> Result<i32> {
+                    if v.removed {
+                        println!("{} removed", v.label);
+                        return Ok(0);
+                    }
+                    println!("{} {}", v.label, v.state.as_str());
+                    match v.state {
+                        coupler_core::drives::VolumeState::Unmounted
+                        | coupler_core::drives::VolumeState::Locked => Ok(0),
+                        _ => Err(anyhow!(
+                            "eject failed for {}: {}",
+                            v.label,
+                            v.state.as_str()
+                        )),
+                    }
+                };
+                use std::io::BufRead;
+                let mut reader = coupler_core::protocol::subscribe_raw_timeout(
+                    SubKind::WatchVolumes,
+                    None,
+                    Some(Duration::from_secs(2)),
+                )?;
+                // Check snapshot right after subscribing so a drive that finished
+                // or disappeared between DriveEject and subscribe never hangs.
+                let snap = snapshot()?;
+                match snap.volumes.iter().find(|v| v.id == target_id) {
+                    None => {
+                        println!("{target_id} removed");
+                        return Ok(0);
+                    }
+                    Some(v) if !matches!(v.state, coupler_core::drives::VolumeState::Flushing) => {
+                        return check_final(&v.public());
+                    }
+                    Some(_) => {}
+                }
+                let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+                let mut buf = String::new();
+                loop {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(anyhow!("timed out waiting for eject of {target_id}"));
+                    }
+                    match reader.read_line(&mut buf) {
+                        Ok(0) => {
+                            return Err(anyhow!("daemon closed stream while flushing {target_id}"));
+                        }
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => {
+                            return Err(anyhow!(
+                                "lost connection waiting for eject of {target_id}"
+                            ));
+                        }
+                    }
+                    if !buf.ends_with('\n') {
+                        continue;
+                    }
+                    let parsed =
+                        serde_json::from_str::<coupler_core::drives::PublicVolume>(buf.trim_end());
+                    buf.clear();
+                    let Ok(v) = parsed else {
+                        continue;
+                    };
+                    if v.id != target_id {
+                        continue;
+                    }
+                    if v.removed || !matches!(v.state, coupler_core::drives::VolumeState::Flushing)
+                    {
+                        return check_final(&v);
+                    }
+                }
+            }
+            Ok(0)
+        }
+        "lock" => {
+            let Some(id) = id else {
+                return Err(anyhow!("usage: coupler drive lock ID"));
+            };
+            let r = send_ensured(&Request::DriveLock { id: id.into() })?;
+            println!("{}", r.message.unwrap_or_else(|| "locked".into()));
+            Ok(0)
+        }
+        "unlock" => {
+            let Some(id) = id else {
+                return Err(anyhow!("usage: coupler drive unlock ID [--broker|--stdin]"));
+            };
+            let use_broker = flag(rest, "--broker");
+            let passphrase = if flag(rest, "--stdin") {
+                let mut buf = String::new();
+                std::io::stdin().read_line(&mut buf)?;
+                while buf.ends_with('\n') || buf.ends_with('\r') {
+                    buf.pop();
+                }
+                Some(coupler_core::drives::SecretString::new(buf))
+            } else if !use_broker {
+                let mut pw = read_passphrase_tty(&format!("Passphrase for {id}: "))?;
+                while pw.ends_with('\n') || pw.ends_with('\r') {
+                    pw.pop();
+                }
+                Some(coupler_core::drives::SecretString::new(pw))
+            } else {
+                None
+            };
+            let r = send_ensured(&Request::DriveUnlock {
+                id: id.into(),
+                passphrase,
+                use_broker,
+            })?;
+            println!("{}", r.message.unwrap_or_else(|| "unlocked".into()));
+            Ok(0)
+        }
+        "handles" => {
+            let Some(id) = id else {
+                return Err(anyhow!("usage: coupler drive handles ID [--json]"));
+            };
+            let r = send_ensured(&Request::DriveHandles { id: id.into() })?;
+            let mut out = std::io::stdout().lock();
+            if flag(rest, "--json") {
+                writeln!(out, "{}", serde_json::to_string_pretty(&r.handles)?)?;
+                return Ok(0);
+            }
+            if r.handles.is_empty() {
+                writeln!(out, "No open handles.")?;
+                return Ok(0);
+            }
+            for h in &r.handles {
+                writeln!(
+                    out,
+                    "PID {:<7} {:<16} {:<8} {}",
+                    h.pid,
+                    h.app,
+                    h.kind.short_label(),
+                    h.path
+                )?;
+            }
+            Ok(0)
+        }
+        other => Err(anyhow!("unknown drive command `{other}`")),
+    }
+}
+
+fn read_passphrase_tty(prompt: &str) -> Result<String> {
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let fd = libc::STDIN_FILENO;
+    let is_tty = unsafe { libc::isatty(fd) } == 1;
+    let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    let restored = if is_tty && unsafe { libc::tcgetattr(fd, &mut old) } == 0 {
+        let mut raw = old;
+        raw.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) == 0 }
+    } else {
+        false
+    };
+    let mut buf = String::new();
+    let res = std::io::stdin().read_line(&mut buf);
+    if restored {
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSANOW, &old);
+        }
+        eprintln!();
+    }
+    res?;
+    Ok(buf)
+}
+
+fn unlock_from_env_cmd(args: &[String]) -> Result<i32> {
+    let Some(secret_var) = args.first() else {
+        return Err(anyhow!("missing secret var name"));
+    };
+    let Some(obj_path) = args.get(1) else {
+        return Err(anyhow!("missing object path"));
+    };
+    let mut read_only = false;
+    let mut started_file: Option<&str> = None;
+    let mut it = args[2..].iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--read-only" => read_only = true,
+            "--started-file" => started_file = it.next().map(String::as_str),
+            _ => {}
+        }
+    }
+    crate::drives::unlock_from_env(secret_var, obj_path, read_only, started_file)?;
+    Ok(0)
 }
 
 fn light(arg: Option<&str>) -> Result<i32> {
@@ -440,6 +757,7 @@ fn status(json: bool) -> Result<i32> {
     };
     let lamp = s.lamp.as_deref().and_then(|id| s.device(id));
     if json {
+        let public_drives: Vec<_> = s.volumes.iter().map(|v| v.public()).collect();
         let v = serde_json::json!({
             "level": s.level.as_str(),
             "lamp": lamp.map(|d| d.public()),
@@ -452,6 +770,8 @@ fn status(json: bool) -> Result<i32> {
                 "on": s.lights.on,
                 "preset": s.lights.preset,
             },
+            "drives": public_drives,
+            "flushing_drives": s.flushing_drives(),
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(0);
@@ -575,12 +895,57 @@ fn doctor(json: bool) -> Result<i32> {
                     format!("{}/{} reachable", s.lights.reachable, s.lights.configured),
                 ));
             }
+            if s.flushing_drives() > 0 {
+                checks.push((
+                    "drives-flush",
+                    "warn",
+                    format!("{} drive(s) flushing writes", s.flushing_drives()),
+                ));
+            }
         }
         Err(_) if !coupler_core::transport::daemon_alive() => {
             checks.push(("daemon", "fail", "not running".into()));
         }
         Err(e) => checks.push(("daemon", "fail", format!("unreachable: {e}"))),
     }
+    // Removable-drive plumbing checks (pure filesystem/udev inspection).
+    if std::path::Path::new("/etc/udev/rules.d/60-udisks2-media.rules").exists() {
+        checks.push((
+            "udisks2-media-rule",
+            "ok",
+            "/etc/udev/rules.d/60-udisks2-media.rules".into(),
+        ));
+    } else {
+        checks.push((
+            "udisks2-media-rule",
+            "warn",
+            "missing /etc/udev/rules.d/60-udisks2-media.rules (drives may mount at /run/media instead of /media)".into(),
+        ));
+    }
+    if std::path::Path::new("/etc/udev/rules.d/61-udisks2-bdi-limit.rules").exists() {
+        checks.push((
+            "udisks2-bdi-limit",
+            "ok",
+            "/etc/udev/rules.d/61-udisks2-bdi-limit.rules".into(),
+        ));
+    } else {
+        checks.push((
+            "udisks2-bdi-limit",
+            "info",
+            "optional 61-udisks2-bdi-limit.rules not installed".into(),
+        ));
+    }
+    let udisks_ok = std::path::Path::new("/usr/lib/udisks2/udisksd").exists()
+        || std::path::Path::new("/usr/bin/udisksctl").exists();
+    checks.push((
+        "udisks2",
+        if udisks_ok { "ok" } else { "warn" },
+        if udisks_ok {
+            "available".into()
+        } else {
+            "udisks2 not found".into()
+        },
+    ));
     let ok = !checks.iter().any(|(_, lvl, _)| *lvl == "fail");
     if json {
         let items: Vec<_> = checks
@@ -809,11 +1174,20 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
     let (cfg, _) = Config::load();
     // Ask the compositor first: the cursor is still on the lamp.
     let anchor = anchor(&cfg.bar.namespace, flag(args, "--center"));
+    let tab = option(args, "--tab")?.map(String::from);
     let session = Session::current();
     let req = if toggle {
-        Request::Toggle { anchor, session }
+        Request::Toggle {
+            anchor,
+            session,
+            tab,
+        }
     } else {
-        Request::Show { anchor, session }
+        Request::Show {
+            anchor,
+            session,
+            tab,
+        }
     };
     send_ensured(&req)?;
     Ok(0)
@@ -831,6 +1205,9 @@ fn reexec_bar(args: &[String]) {
 
 /// Which lamp `coupler bar` prints.
 fn lamp(args: &[String]) -> Result<Lamp> {
+    if args.iter().any(|a| a == "--drives") {
+        return Ok(Lamp::Drives);
+    }
     let Some(i) = args.iter().position(|a| a == "--lights") else {
         return Ok(Lamp::Devices);
     };
@@ -902,6 +1279,7 @@ mod tests {
         assert_eq!(lamp(&s(&[])).unwrap(), Lamp::Devices);
         assert_eq!(lamp(&s(&["--lights"])).unwrap(), Lamp::Lights);
         assert_eq!(lamp(&s(&["--lights", "on"])).unwrap(), Lamp::LightsOn);
+        assert_eq!(lamp(&s(&["--drives"])).unwrap(), Lamp::Drives);
         assert!(lamp(&s(&["--lights", "dim"])).is_err());
     }
 
@@ -938,6 +1316,9 @@ mod tests {
         let fish = include_str!("../../../packaging/completions/coupler.fish");
         for word in [
             "devices",
+            "volumes",
+            "drives",
+            "drive",
             "watch",
             "light",
             "connect",
@@ -957,7 +1338,9 @@ mod tests {
             "--since",
             "--limit",
             "--center",
+            "--tab",
             "--lights",
+            "--drives",
         ] {
             assert!(HELP.contains(word), "help lacks {word}");
             for (name, text) in [("man", man), ("bash", bash), ("zsh", zsh), ("fish", fish)] {

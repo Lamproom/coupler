@@ -42,7 +42,9 @@ pub fn main() -> glib::ExitCode {
                 .as_ref()
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
             let Some(snap) = snap else {
-                eprintln!("coupler-board: --shot <png> <snapshot.json> [devices|lights|pair|log]");
+                eprintln!(
+                    "coupler-board: --shot <png> <snapshot.json> [devices|drives|lights|pair|log|unlock]"
+                );
                 app.quit();
                 return;
             };
@@ -64,16 +66,26 @@ pub fn main() -> glib::ExitCode {
                 })
                 .unwrap_or_default();
             board.set_log(log);
-            board.load(snap);
-            let view = a
-                .get(2)
-                .and_then(|v| View::parse(v))
-                .unwrap_or(View::Devices);
-            // The view first: a hidden window runs no CSS transitions, so a
-            // tab switched after the open would still look unselected.
-            board.set_view(view);
-            board.show(None);
-            board.shoot(out.into(), app.clone());
+            let view_arg = a.get(2).map(String::as_str);
+            if view_arg == Some("unlock") {
+                board.load(snap);
+                board.set_view(View::Drives);
+                if let Some(prompt) = board.unlock_prompt_snapshot() {
+                    let dlg = crate::unlock_dialog::UnlockDialog::new(app, &board, &prompt, false);
+                    board.shoot_widget(dlg.panel.clone().upcast(), out.into(), app.clone());
+                } else {
+                    board.show(None);
+                    board.shoot(out.into(), app.clone());
+                }
+            } else {
+                board.load(snap);
+                let view = view_arg.and_then(View::parse).unwrap_or(View::Devices);
+                // The view first: a hidden window runs no CSS transitions, so a
+                // tab switched after the open would still look unselected.
+                board.set_view(view);
+                board.show(None);
+                board.shoot(out.into(), app.clone());
+            }
             let keep = board.clone();
             boot::run_loop(rx, (), move |msg| keep.handle(msg));
             return;

@@ -1,24 +1,31 @@
 /* Coupler's own widgets. Everything every drawer has (the window, the
    panel, the header, the tabs, the notice line, the footer, tiles, badges,
    meters, scrollbars) is bar-anchor's look, and the colors are its @ba_
-   tokens. Override anything for every drawer in
-   ~/.config/bar-anchor/style.css, or for Coupler alone in
-   ~/.config/coupler/style.css. */
+   tokens. Zero hex literals, em-based sizing (>= 0.81em floor), tall-cap
+   chip padding, tinted fills <= 0.08 on tile, and outline-only badges inside
+   tinted surfaces so all dark and light palettes stay legible. */
+
+/* Compact tab padding so 5 natural-width tabs fit cleanly inside 400px
+   (default) and 500px (large) without horizontal overflow. */
+window.coupler .tabs button,
+window.drawer.coupler .tabs button {
+  padding: 4px 7px;
+}
 
 .group { margin-top: 6px; }
 .group:first-child { margin-top: 0; }
-.note-line { font-size: 11.5px; }
+.note-line { font-size: 0.90em; }
 .note-line.caution { color: @ba_caution; margin: 2px 4px 6px; }
 
 .device .glyph, .light .glyph, .switch .glyph {
   color: @ba_dim;
-  font-size: 20px;
+  font-size: 1.54em;
   min-width: 26px;
 }
-.device .name, .light .name, .preset .name, .switch .name { font-size: 13px; }
-.device .sub, .light .sub, .preset .sub, .switch .sub { font-size: 11.5px; }
+.device .name, .light .name, .preset .name, .switch .name { font-size: 1.00em; }
+.device .sub, .light .sub, .preset .sub, .switch .sub { font-size: 0.88em; }
 .device .percent {
-  font-size: 15px;
+  font-size: 1.15em;
   font-weight: bold;
   font-feature-settings: "tnum";
   color: @ba_fg;
@@ -26,56 +33,278 @@
 .device .percent.caution { color: @ba_caution; }
 .device .percent.stop { color: @ba_stop; }
 .device .percent.frost { color: @ba_frost; }
-.device levelbar.meter { min-height: 4px; }
+.device levelbar.meter, .drv-card levelbar.meter { min-height: 4px; }
 .away { opacity: 0.62; }
 
 .switch.lit .bulb { color: @ba_caution; }
 .preset.active { border-color: alpha(@ba_caution, 0.55); }
-.light .glyph { font-size: 16px; }
+.light .glyph { font-size: 1.23em; }
 
-.log .time { font-feature-settings: "tnum"; font-size: 11.5px; }
-.log label { font-size: 12px; }
+.log .time { font-feature-settings: "tnum"; font-size: 0.88em; }
+.log label { font-size: 0.92em; }
+
+/* ---- kit-aligned helpers (mirrored from bar-anchor::kit / Tablet) ---- */
+.k-go { color: @ba_go; }
+.k-caution { color: @ba_caution; }
+.k-stop { color: @ba_stop; }
+.k-frost { color: @ba_frost; }
+.k-dim { color: @ba_dim; }
+.k-plain { color: @ba_fg; }
+.k-num { font-feature-settings: "tnum"; }
+
+.k-label {
+  font-size: 0.82em;
+  font-weight: bold;
+  letter-spacing: 0.9px;
+  color: @ba_dim;
+}
+.k-label.k-stop { color: @ba_stop; }
+.k-label.k-caution { color: @ba_caution; }
+.k-label.k-frost { color: @ba_frost; }
+
+.k-card {
+  background: @ba_tile;
+  border: 1px solid alpha(@ba_border, 0.55);
+  border-radius: 11px;
+  padding: 10px 11px;
+  color: @ba_fg;
+}
+.k-card.k-quiet { border-color: alpha(@ba_border, 0.50); }
+.k-card.k-outline.k-frost { border-color: alpha(@ba_frost, 0.72); }
+.k-card.k-outline.k-go { border-color: alpha(@ba_go, 0.72); }
+.k-card.k-tint.k-caution {
+  border-color: alpha(@ba_caution, 0.74);
+  background: mix(@ba_tile, @ba_caution, 0.06);
+}
+.k-card.k-tint.k-stop {
+  border-color: alpha(@ba_stop, 0.78);
+  background: mix(@ba_tile, @ba_stop, 0.07);
+}
+.k-card.k-tint.k-frost {
+  border-color: alpha(@ba_frost, 0.72);
+  background: mix(@ba_tile, @ba_frost, 0.06);
+}
+.k-card.selected {
+  border-color: @ba_accent;
+  background: mix(@ba_tile, @ba_accent, 0.08);
+}
+
+.k-badge {
+  border: 1px solid alpha(@ba_border, 0.78);
+  border-radius: 5px;
+  padding: 0.24em 0.55em 0.16em 0.55em;
+  font-size: 0.82em;
+  font-weight: bold;
+  color: @ba_dim;
+  background: @ba_well;
+  font-feature-settings: "tnum";
+}
+.k-badge.k-go { color: @ba_go; border-color: alpha(@ba_go, 0.70); background: alpha(@ba_go, 0.06); }
+.k-badge.k-caution { color: @ba_caution; border-color: alpha(@ba_caution, 0.70); background: alpha(@ba_caution, 0.06); }
+.k-badge.k-stop { color: @ba_stop; border-color: alpha(@ba_stop, 0.72); background: alpha(@ba_stop, 0.06); }
+.k-badge.k-frost { color: @ba_frost; border-color: alpha(@ba_frost, 0.70); background: alpha(@ba_frost, 0.06); }
+.k-badge.k-plain { color: @ba_fg; border-color: alpha(@ba_border, 0.78); background: @ba_well; }
+
+/* Outline-only badges inside tinted cards keep >= 4.5:1 across all themes. */
+.k-card.k-tint .k-badge,
+.k-card.selected .k-badge {
+  background: transparent;
+}
+
+.k-chip-row {
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border: none;
+}
+
+/* ---- removable drives tab ---- */
+.drv-glyph {
+  font-size: 1.38em;
+  min-width: 24px;
+  color: @ba_dim;
+}
+.drv-glyph.k-frost { color: @ba_frost; }
+.drv-glyph.k-caution { color: @ba_caution; }
+.drv-glyph.k-stop { color: @ba_stop; }
+.drv-title {
+  font-size: 1.00em;
+  font-weight: bold;
+  color: @ba_bright;
+}
+.drv-size {
+  font-size: 0.85em;
+  color: @ba_dim;
+  font-feature-settings: "tnum";
+}
+.drv-meta {
+  font-size: 0.84em;
+  color: @ba_dim;
+  font-feature-settings: "tnum";
+}
+.drv-well {
+  background: @ba_well;
+  border: 1px solid alpha(@ba_border, 0.65);
+  border-radius: 8px;
+  padding: 7px 9px;
+}
+.drv-well.k-stop { border-color: alpha(@ba_stop, 0.55); }
+.drv-well.k-caution { border-color: alpha(@ba_caution, 0.55); }
+.drv-handle-row {
+  padding: 4px 0 2px;
+  border-top: 1px solid alpha(@ba_border, 0.45);
+}
+.drv-handle-row:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+.drv-handle-app {
+  font-size: 0.88em;
+  font-weight: bold;
+  color: @ba_bright;
+}
+.drv-handle-path {
+  font-size: 0.81em;
+  color: @ba_dim;
+  font-feature-settings: "tnum";
+}
+.drv-flush-dot {
+  font-size: 0.82em;
+  color: @ba_caution;
+}
+.drv-flush-live {
+  font-size: 0.86em;
+  font-weight: bold;
+  color: @ba_caution;
+  font-feature-settings: "tnum";
+}
+.drv-btn {
+  background: @ba_well;
+  border: 1px solid alpha(@ba_dim, 0.55);
+  border-radius: 6px;
+  padding: 0.24em 0.60em 0.16em 0.60em;
+  min-height: 0;
+  font-size: 0.82em;
+  font-weight: bold;
+  color: @ba_fg;
+  box-shadow: none;
+}
+.drv-btn:hover { border-color: @ba_accent; color: @ba_bright; }
+.drv-btn:disabled { opacity: 0.55; }
+.drv-btn.k-primary {
+  border-color: alpha(@ba_accent, 0.65);
+  background: alpha(@ba_accent, 0.08);
+  color: @ba_accent;
+}
+.drv-btn.k-primary:hover { border-color: @ba_accent; }
+.drv-btn.k-danger {
+  border-color: alpha(@ba_stop, 0.65);
+  color: @ba_stop;
+  background: transparent;
+}
+.drv-btn.k-danger:hover { border-color: @ba_stop; background: alpha(@ba_stop, 0.08); }
+.drv-btn.k-caution {
+  border-color: alpha(@ba_caution, 0.70);
+  color: @ba_caution;
+  background: transparent;
+}
+.drv-lock-banner {
+  background: mix(@ba_tile, @ba_caution, 0.06);
+  border: 1px solid alpha(@ba_caution, 0.65);
+  border-radius: 9px;
+  padding: 7px 10px;
+}
+.drv-lock-text {
+  font-size: 0.86em;
+  color: @ba_fg;
+}
+.drv-empty-title {
+  font-size: 0.96em;
+  font-weight: bold;
+  color: @ba_fg;
+}
+.drv-empty-sub {
+  font-size: 0.84em;
+  color: @ba_dim;
+}
+
+/* ---- centered LUKS unlock overlay dialog ---- */
+window.unlock-dialog {
+  background: transparent;
+}
+.unlock-panel {
+  background: @ba_panel;
+  border: 1px solid alpha(@ba_caution, 0.70);
+  border-radius: 13px;
+  padding: 16px 18px;
+  color: @ba_fg;
+}
+.unlock-title {
+  font-size: 1.08em;
+  font-weight: bold;
+  color: @ba_bright;
+}
+.unlock-sub {
+  font-size: 0.86em;
+  color: @ba_dim;
+  font-feature-settings: "tnum";
+}
+.unlock-entry {
+  background: @ba_well;
+  border: 1px solid alpha(@ba_border, 0.85);
+  border-radius: 7px;
+  padding: 6px 10px;
+  color: @ba_bright;
+  font-size: 0.94em;
+}
+.unlock-entry:focus-within {
+  border-color: @ba_accent;
+}
+.unlock-error {
+  font-size: 0.84em;
+  color: @ba_stop;
+}
 
 /* ---- adapter health, discovery, details, pairing flows ---- */
 .health-strip {
   padding: 5px 8px 5px 10px;
 }
-.health-dot { font-size: 10px; color: @ba_go; }
+.health-dot { font-size: 0.81em; color: @ba_go; }
 .health-dot.caution { color: @ba_caution; }
 .health-dot.stop { color: @ba_stop; }
 .health-dot.idle { color: @ba_dim; }
-.health-text { font-size: 11.5px; color: @ba_fg; }
+.health-text { font-size: 0.88em; color: @ba_fg; }
 
 button.pair-cta {
   background: alpha(@ba_accent, 0.12);
   border: 1px solid alpha(@ba_accent, 0.50);
   color: @ba_accent;
   font-weight: bold;
-  font-size: 11px;
+  font-size: 0.84em;
   border-radius: 7px;
-  padding: 2px 8px;
+  padding: 0.24em 0.58em 0.16em 0.58em;
   min-height: 0;
   box-shadow: none;
 }
 button.pair-cta:hover { border-color: @ba_accent; }
 
 .scan-bar { padding: 6px 8px 6px 10px; }
-.scan-text { font-size: 11.5px; color: @ba_bright; }
-.scan-dot { color: @ba_accent; font-size: 11px; }
+.scan-text { font-size: 0.88em; color: @ba_bright; }
+.scan-dot { color: @ba_accent; font-size: 0.84em; }
 .scan-dot.idle { color: @ba_dim; }
 
 .unnamed-box { padding: 6px 9px; }
-.unnamed-head { font-size: 11px; color: @ba_dim; }
+.unnamed-head { font-size: 0.84em; color: @ba_dim; }
 .unnamed-row {
   padding: 4px 0 2px;
   border-top: 1px solid alpha(@ba_border, 0.5);
-  font-size: 11px;
   font-feature-settings: "tnum";
 }
-.unnamed-mac { color: @ba_fg; font-size: 11px; }
-.unnamed-meta { color: @ba_dim; font-size: 10.5px; }
+.unnamed-mac { color: @ba_fg; font-size: 0.84em; }
+.unnamed-meta { color: @ba_dim; font-size: 0.81em; }
 
-.escape-row { padding: 2px 4px; font-size: 10.5px; color: @ba_dim; }
+.escape-row { padding: 2px 4px; color: @ba_dim; }
+.escape-row > label { font-size: 0.81em; }
 button.escape-link {
   background: transparent;
   border: none;
@@ -83,19 +312,19 @@ button.escape-link {
   padding: 0 2px;
   min-height: 0;
   color: @ba_accent;
-  font-size: 10.5px;
+  font-size: 0.81em;
 }
 button.escape-link:hover { color: @ba_bright; }
 
 .signal {
-  font-size: 11px;
+  font-size: 0.84em;
   font-feature-settings: "tnum";
   color: @ba_frost;
 }
 .signal.weak { color: @ba_caution; }
 .signal.dim { color: @ba_dim; }
 
-.passkey-digits { font-size: 28px; font-weight: bold; letter-spacing: 5px; font-feature-settings: "tnum"; }
+.passkey-digits { font-size: 2.15em; font-weight: bold; letter-spacing: 5px; font-feature-settings: "tnum"; }
 .tile.passkey.stop .passkey-digits { color: @ba_stop; }
 .tile.passkey.frost .passkey-digits { color: @ba_frost; }
 
@@ -112,10 +341,10 @@ button.escape-link:hover { color: @ba_bright; }
   border-radius: 5px;
   padding: 4px 0;
   min-width: 28px;
-  font-size: 16px;
+  font-size: 1.23em;
   font-weight: bold;
   font-feature-settings: "tnum";
-  color: @ba_idle;
+  color: @ba_dim;
 }
 .passkey-slot.done {
   color: @ba_go;
@@ -130,7 +359,7 @@ button.escape-link:hover { color: @ba_bright; }
 
 .error-well {
   padding: 6px 8px;
-  font-size: 10.5px;
+  font-size: 0.81em;
   color: @ba_stop;
 }
 
@@ -140,17 +369,17 @@ button.escape-link:hover { color: @ba_bright; }
   border-radius: 8px;
   padding: 7px 8px;
 }
-.metric-key { font-size: 9.5px; letter-spacing: 1px; color: @ba_dim; }
-.metric-val { font-size: 12px; font-weight: bold; color: @ba_bright; font-feature-settings: "tnum"; }
-.metric-sub { font-size: 10px; color: @ba_dim; }
+.metric-key { font-size: 0.81em; letter-spacing: 0.9px; color: @ba_dim; }
+.metric-val { font-size: 0.92em; font-weight: bold; color: @ba_bright; font-feature-settings: "tnum"; }
+.metric-sub { font-size: 0.81em; color: @ba_dim; }
 
 .hold-btn {
   background: @ba_tile;
   border: 1px solid alpha(@ba_stop, 0.50);
   border-radius: 7px;
-  padding: 4px 8px 2px;
+  padding: 0.28em 0.62em 0.18em 0.62em;
   color: @ba_stop;
-  font-size: 11px;
+  font-size: 0.84em;
   font-weight: bold;
 }
 .hold-btn:hover { border-color: @ba_stop; }
@@ -158,40 +387,14 @@ button.escape-link:hover { color: @ba_bright; }
 .badge.periph {
   color: @ba_caution;
   border-color: alpha(@ba_caution, 0.55);
-  background: alpha(@ba_caution, 0.10);
+  background: alpha(@ba_caution, 0.06);
 }
-.detail-title { font-weight: bold; font-size: 13px; color: @ba_bright; }
-.detail-mac { font-size: 11px; color: @ba_dim; font-feature-settings: "tnum"; }
+.detail-title { font-weight: bold; font-size: 1.00em; color: @ba_bright; }
+.detail-mac { font-size: 0.84em; color: @ba_dim; font-feature-settings: "tnum"; }
 .hist-box { padding: 6px 8px; }
-.hist-row { font-size: 11px; font-feature-settings: "tnum"; }
+.hist-row { font-size: 0.84em; font-feature-settings: "tnum"; }
 
-/* ---- bar-anchor v0.7.0 scale presets ---- */
-window.drawer.scale-comfort .note-line,
-window.drawer.scale-comfort .device .sub,
-window.drawer.scale-comfort .light .sub,
-window.drawer.scale-comfort .preset .sub,
-window.drawer.scale-comfort .switch .sub,
-window.drawer.scale-comfort .log .time { font-size: 13px; }
-window.drawer.scale-comfort .device .name,
-window.drawer.scale-comfort .light .name,
-window.drawer.scale-comfort .preset .name,
-window.drawer.scale-comfort .switch .name { font-size: 15px; }
-window.drawer.scale-comfort .device .percent { font-size: 17px; }
-window.drawer.scale-comfort .log label { font-size: 14px; }
-
-window.drawer.scale-large .note-line,
-window.drawer.scale-large .device .sub,
-window.drawer.scale-large .light .sub,
-window.drawer.scale-large .preset .sub,
-window.drawer.scale-large .switch .sub,
-window.drawer.scale-large .log .time { font-size: 14.5px; }
-window.drawer.scale-large .device .name,
-window.drawer.scale-large .light .name,
-window.drawer.scale-large .preset .name,
-window.drawer.scale-large .switch .name { font-size: 16px; }
-window.drawer.scale-large .device .percent { font-size: 19px; }
-window.drawer.scale-large .log label { font-size: 15px; }
-
+/* ---- bar-anchor scale presets (keep ratios harmonious with em sizing) ---- */
 .tune-scale trough {
   background: @ba_well;
   border: 1px solid @ba_border;

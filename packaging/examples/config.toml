@@ -98,3 +98,24 @@ gap = 8            # pixels between the bar and the panel
 
 [theme]
 # font = "JetBrains Mono"   # the drawer's font family; the suite's when unset
+
+[drives]
+# Watch UDisks2 for removable drives, USB sticks, SD cards, and LUKS volumes.
+enabled = true
+# Auto-mount newly inserted unencrypted drives when the session is unlocked.
+auto_mount = true
+# Policy when plugged in while locked: "hold" (default), "deny", or "known-only".
+while_locked = "hold"
+# Send Telegraph notifications for mount, eject, held, and busy drives.
+notify = true
+# Command used to open a mounted directory.
+open_command = ["xdg-open"]
+
+# Per-volume overrides keyed by filesystem or LUKS container UUID:
+# [[drives.device]]
+# uuid = "00000000-0000-0000-0000-000000000000"
+# auto_mount = true
+# read_only = false
+# luks_broker_secret = "BACKUP_DISK_LUKS"
+# open_on_mount = false
+# ignore = false

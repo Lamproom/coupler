@@ -82,6 +82,12 @@ pub struct Yard {
     /// Last stable nearby order for 2s RSSI hysteresis.
     nearby_order: Vec<String>,
     nearby_sorted_at: u64,
+    /// Removable volumes from UDisks2.
+    volumes: Vec<crate::drives::Volume>,
+    /// True when the session lock guard reports locked.
+    session_locked: bool,
+    /// Active LUKS unlock prompt for the drawer overlay.
+    unlock_prompt: Option<crate::drives::UnlockPrompt>,
 }
 
 impl Yard {
@@ -269,6 +275,51 @@ impl Yard {
 
     pub fn adapter_health(&self) -> Option<&AdapterHealth> {
         self.adapter_health.as_ref()
+    }
+
+    // ---- removable drives
+
+    /// Replaces the current removable-volume list, returning true if it changed.
+    pub fn set_volumes(&mut self, volumes: Vec<crate::drives::Volume>) -> bool {
+        if self.volumes == volumes {
+            return false;
+        }
+        self.volumes = volumes;
+        true
+    }
+
+    pub fn volumes(&self) -> &[crate::drives::Volume] {
+        &self.volumes
+    }
+
+    pub fn volume(&self, id: &str) -> Option<&crate::drives::Volume> {
+        self.volumes
+            .iter()
+            .find(|v| v.id == id || v.object_path == id)
+    }
+
+    pub fn set_session_locked(&mut self, locked: bool) -> bool {
+        if self.session_locked == locked {
+            return false;
+        }
+        self.session_locked = locked;
+        true
+    }
+
+    pub fn session_locked(&self) -> bool {
+        self.session_locked
+    }
+
+    pub fn set_unlock_prompt(&mut self, prompt: Option<crate::drives::UnlockPrompt>) -> bool {
+        if self.unlock_prompt == prompt {
+            return false;
+        }
+        self.unlock_prompt = prompt;
+        true
+    }
+
+    pub fn unlock_prompt(&self) -> Option<&crate::drives::UnlockPrompt> {
+        self.unlock_prompt.as_ref()
     }
 
     // ---- pairing
@@ -777,6 +828,9 @@ impl Yard {
             thresholds: t,
             bluetooth: self.bluetooth,
             adapter: self.adapter_health.clone(),
+            volumes: self.volumes.clone(),
+            session_locked: self.session_locked,
+            unlock_prompt: self.unlock_prompt.clone(),
         }
     }
 }

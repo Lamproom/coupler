@@ -360,11 +360,43 @@ it had, and the drawer shows the problem. Validation: light and preset
 names unique, roles `key`, `fill` or `back`, levels 1 to 100, mireds 143 to
 344, `[lights] default` names a preset, `red` at most `amber`.
 
+## Removable drives
+
+Coupler watches `org.freedesktop.UDisks2` on the system bus for removable
+drives, USB sticks, SD cards, and encrypted containers (`drives.rs`), retiring
+`thunar-volman`. Mount paths follow system udev rules (`/media/<label>` when
+`60-udisks2-media.rules` sets `UDISKS_FILESYSTEM_SHARED=1`). Drives present at
+daemon start are tracked without auto-mounting.
+
+- **Lock-screen guard (`lock_guard.rs`):** fail-closed 3-signal check using
+  Layover's `lock.pid` (`flock` + `locked` line + live PID), live non-zombie
+  `/proc` locker processes, and `org.freedesktop.login1.Session.LockedHint`
+  (falling back to `User.Display` when `XDG_SESSION_ID` is unset). While
+  locked, a lightweight timer re-checks every 1.5 s so unlock reminders fire
+  reliably even right as `layover-lock` exits. `[drives] while_locked` supports
+  `hold` (default), `deny`, and `known-only` (note: UUIDs are trivially copied
+  on cloned media, so `known-only` is convenience policy, not physical auth).
+- **Encrypted unlock:** prompts in a centered `Layer::Overlay` dialog
+  (`unlock_dialog.rs`) with `PasswordEntry` undo disabled and raw-buffer
+  overwrite, or invokes `broker exec <SECRET> --request --reason ... -- coupler
+  _unlock-from-env` with cancellation and a 115 s child timeout. Passphrases
+  use `SecretString` (redacted `Debug`, volatile drop zeroing).
+- **Safe eject (`handles.rs`, `flush.rs`):** pre-checks `/proc` open handles
+  by path and `st_dev` (catching mount namespaces). Blockers are verified via
+  `pidfd_open` + rescan + `pidfd_send_signal`, refusing ambiguous multi-window
+  PIDs unless forced. Flushes run `syncfs` on a worker thread, reporting honest
+  bytes written, smoothed rate, and in-flight I/O without inventing global
+  percentages. Eject checks all raw sibling blocks on the same `drive_path`
+  or sharing the same UDisks2 `SiblingId` (including ignored/system partitions
+  and multi-slot card readers) and announces "Safe to remove" only when clean
+  and not lazy.
+
 ## Drawer
 
-Tabs Devices, Lights, Pair and Log. Keys: `j`/`k` and the arrows move, `Enter`
-activates the selected row (Connect or Disconnect a Bluetooth device,
-apply a preset), `l` toggles the lights, `Tab` and `1` to `4` switch tabs,
+Tabs Devices, Drives, Lights, Pair and Log. Keys: `j`/`k` and the arrows move,
+`Enter` activates the selected row (Connect or Disconnect a Bluetooth device,
+open/mount/unlock a drive, apply a preset), `e` ejects and `u` unlocks a
+selected drive, `l` toggles the lights, `Tab` and `1` to `5` switch tabs,
 `Esc` closes. The Log tab reads the store directly, off the GTK thread: the
 last 14 days, at most 200 rows.
 

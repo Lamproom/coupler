@@ -22,4 +22,13 @@
   "on-click": "coupler light toggle",
   "on-click-right": "coupler show",
   "tooltip": true
+},
+// Optional: removable drives lamp, hidden (empty text) when nothing is plugged in.
+"custom/coupler#drives": {
+  "exec": "coupler bar --drives",
+  "return-type": "json",
+  "restart-interval": 5,
+  "on-click": "coupler toggle --tab drives",
+  "on-click-right": "coupler drive eject --quick",
+  "tooltip": true
 }

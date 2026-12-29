@@ -31,6 +31,10 @@ pub const BLUETOOTH_OFF: &str = "\u{f00b2}";
 /// A bulb, and a lit bulb.
 pub const BULB: &str = "\u{f0335}";
 pub const BULB_ON: &str = "\u{f06e8}";
+/// Removable drive glyphs.
+pub const DRIVE: &str = "\u{f02ca}";
+pub const DRIVE_SD: &str = "\u{f07dc}";
+pub const DRIVE_LOCK: &str = "\u{f033e}";
 
 pub fn line(s: &Snapshot, lamp: Lamp, cfg: &crate::config::BarConfig) -> BarLine {
     match lamp {
@@ -38,6 +42,7 @@ pub fn line(s: &Snapshot, lamp: Lamp, cfg: &crate::config::BarConfig) -> BarLine
         Lamp::Lights => lights(s, None),
         Lamp::LightsOn => lights(s, Some(true)),
         Lamp::LightsOff => lights(s, Some(false)),
+        Lamp::Drives => drives(s),
     }
 }
 
@@ -202,6 +207,146 @@ fn lights(s: &Snapshot, only: Option<bool>) -> BarLine {
     }
 }
 
+fn drives(s: &Snapshot) -> BarLine {
+    use crate::drives::VolumeState;
+    if s.volumes.is_empty() {
+        return BarLine {
+            text: String::new(),
+            class: vec!["empty".into()],
+            alt: "empty".into(),
+            tooltip: String::new(),
+            percentage: None,
+        };
+    }
+    let blocked: usize = s
+        .volumes
+        .iter()
+        .filter(|v| v.state == VolumeState::EjectBlocked)
+        .map(|v| v.blockers.len().max(1))
+        .sum();
+    let flushing = s.volumes.iter().find(|v| v.state == VolumeState::Flushing);
+    let locked = s
+        .volumes
+        .iter()
+        .filter(|v| matches!(v.state, VolumeState::Locked | VolumeState::HeldWhileLocked))
+        .count();
+    let has_error = s.volumes.iter().any(|v| v.state == VolumeState::Error);
+    let mounted = s.volumes.iter().filter(|v| v.is_mounted()).count();
+    let any_sd = s
+        .volumes
+        .iter()
+        .any(|v| v.connection_bus == "sdio" || v.device.contains("mmcblk"));
+    let glyph = if blocked == 0 && flushing.is_none() && locked > 0 && mounted == 0 {
+        DRIVE_LOCK
+    } else if any_sd {
+        DRIVE_SD
+    } else {
+        DRIVE
+    };
+
+    let (class, alt, percentage, text) = if blocked > 0 {
+        (
+            vec!["red".into(), "blocked".into()],
+            "blocked".into(),
+            None,
+            format!("{glyph} {blocked}"),
+        )
+    } else if let Some(v) = flushing {
+        let text = match v.flush.as_ref().filter(|f| f.rate_bps > 0.0) {
+            Some(f) => format!("{glyph} {}", crate::drives::format_rate(f.rate_bps)),
+            None => glyph.to_string(),
+        };
+        (
+            vec!["amber".into(), "flushing".into()],
+            "flushing".into(),
+            None,
+            text,
+        )
+    } else if has_error {
+        (
+            vec!["red".into(), "error".into()],
+            "error".into(),
+            None,
+            glyph.to_string(),
+        )
+    } else if locked > 0 {
+        (
+            vec!["amber".into(), "locked".into()],
+            "locked".into(),
+            None,
+            format!("{glyph} {locked}"),
+        )
+    } else if mounted > 0 {
+        let text = if mounted > 1 {
+            format!("{glyph} {mounted}")
+        } else {
+            glyph.to_string()
+        };
+        (
+            vec!["frost".into(), "mounted".into()],
+            "mounted".into(),
+            None,
+            text,
+        )
+    } else {
+        (
+            vec!["quiet".into()],
+            "quiet".into(),
+            None,
+            glyph.to_string(),
+        )
+    };
+
+    let mut lines = vec![];
+    for v in &s.volumes {
+        let mut l = escape(&v.label);
+        if v.size_bytes > 0 {
+            l.push_str(&format!(" ({})", crate::drives::format_bytes(v.size_bytes)));
+        }
+        match v.state {
+            VolumeState::EjectBlocked => {
+                l.push_str(&format!(" - eject blocked ({} open)", v.blockers.len()));
+            }
+            VolumeState::Flushing => {
+                if let Some(f) = &v.flush {
+                    l.push_str(" - flushing");
+                    if f.rate_bps > 0.0 {
+                        l.push_str(&format!(" ({})", crate::drives::format_rate(f.rate_bps)));
+                    }
+                } else {
+                    l.push_str(" - flushing");
+                }
+            }
+            VolumeState::HeldWhileLocked => l.push_str(" - held while locked"),
+            VolumeState::Locked => l.push_str(" - encrypted (locked)"),
+            VolumeState::Mounted => {
+                if let Some(mp) = &v.mount_point {
+                    l.push_str(&format!(" - {}", escape(mp)));
+                } else {
+                    l.push_str(" - mounted");
+                }
+            }
+            VolumeState::Unmounted => l.push_str(" - unmounted"),
+            VolumeState::Error => {
+                if let Some(e) = &v.error {
+                    l.push_str(&format!(" - error: {}", escape(e)));
+                } else {
+                    l.push_str(" - error");
+                }
+            }
+        }
+        lines.push(l);
+    }
+    lines.push("Click to manage · Right-click to eject".into());
+    BarLine {
+        text,
+        class,
+        alt,
+        tooltip: lines.join("\n"),
+        percentage,
+    }
+}
+
 /// Waybar reads tooltips as Pango markup.
 pub fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -215,7 +360,7 @@ pub fn offline(lamp: Lamp) -> BarLine {
         Lamp::Devices => BLUETOOTH,
         Lamp::Lights => BULB,
         // Nobody knows whether the lights are on.
-        Lamp::LightsOn | Lamp::LightsOff => "",
+        Lamp::LightsOn | Lamp::LightsOff | Lamp::Drives => "",
     };
     BarLine {
         text: text.into(),
@@ -367,5 +512,52 @@ mod tests {
             vec!["off", "unreachable"]
         );
         assert_eq!(offline(Lamp::LightsOn).text, "");
+        assert_eq!(offline(Lamp::Drives).text, "");
+    }
+
+    #[test]
+    fn the_drives_lamp() {
+        use crate::drives::{FlushProgress, OpenHandle, Volume, VolumeState};
+        let cfg = crate::config::BarConfig::default();
+        let mut s = snap(vec![], None, Level::Quiet);
+        // Empty stays invisible.
+        assert_eq!(line(&s, Lamp::Drives, &cfg).text, "");
+        s.volumes = vec![Volume {
+            id: "uuid:1".into(),
+            label: "SANDISK & CO".into(),
+            device: "/dev/sdb1".into(),
+            size_bytes: 32 * 1024 * 1024 * 1024,
+            mount_point: Some("/media/SANDISK".into()),
+            state: VolumeState::Mounted,
+            ..Default::default()
+        }];
+        let l = line(&s, Lamp::Drives, &cfg);
+        assert_eq!(l.class, vec!["frost", "mounted"]);
+        assert!(l.tooltip.contains("SANDISK &amp; CO"));
+        assert!(l.tooltip.contains("/media/SANDISK"));
+
+        s.volumes[0].state = VolumeState::Flushing;
+        s.volumes[0].flush = Some(FlushProgress {
+            bytes_flushed: 12_000_000,
+            rate_bps: 38_000_000.0,
+            inflight_ios: 4,
+            ..Default::default()
+        });
+        let l = line(&s, Lamp::Drives, &cfg);
+        assert_eq!(l.class, vec!["amber", "flushing"]);
+        assert_eq!(l.percentage, None);
+        assert!(l.text.contains("38.0 MB/s"));
+        assert!(l.tooltip.contains("flushing (38.0 MB/s)"));
+
+        s.volumes[0].state = VolumeState::EjectBlocked;
+        s.volumes[0].blockers = vec![OpenHandle {
+            pid: 4120,
+            app: "kitty".into(),
+            ..Default::default()
+        }];
+        let l = line(&s, Lamp::Drives, &cfg);
+        assert_eq!(l.class, vec!["red", "blocked"]);
+        assert!(l.text.contains('1'));
+        assert!(l.tooltip.contains("eject blocked (1 open)"));
     }
 }

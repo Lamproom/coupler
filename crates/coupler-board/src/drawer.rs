@@ -59,17 +59,25 @@ const LOG_ROWS: usize = 200;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Devices,
+    Drives,
     Lights,
     Pair,
     Log,
 }
 
 impl View {
-    const ALL: [View; 4] = [View::Devices, View::Lights, View::Pair, View::Log];
+    const ALL: [View; 5] = [
+        View::Devices,
+        View::Drives,
+        View::Lights,
+        View::Pair,
+        View::Log,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             View::Devices => "Devices",
+            View::Drives => "Drives",
             View::Lights => "Lights",
             View::Pair => "Pair",
             View::Log => "Log",
@@ -79,6 +87,7 @@ impl View {
     pub fn parse(s: &str) -> Option<View> {
         match s {
             "devices" => Some(View::Devices),
+            "drives" | "volumes" => Some(View::Drives),
             "lights" => Some(View::Lights),
             "pair" => Some(View::Pair),
             "log" => Some(View::Log),
@@ -88,7 +97,7 @@ impl View {
 }
 
 /// The tooltip, and the name a screen reader reads instead of a glyph.
-fn describe(w: &impl IsA<gtk::Widget>, tip: &str) {
+pub(crate) fn describe(w: &impl IsA<gtk::Widget>, tip: &str) {
     w.set_tooltip_text(Some(tip));
     w.upcast_ref::<gtk::Widget>()
         .update_property(&[gtk::accessible::Property::Label(tip)]);
@@ -152,6 +161,7 @@ struct ClockLabels {
 
 pub struct Board {
     pub drawer: Rc<Drawer>,
+    app: gtk::Application,
     tx: async_channel::Sender<Msg>,
     snap: RefCell<Option<Snapshot>>,
     cfg: RefCell<Config>,
@@ -206,6 +216,12 @@ pub struct Board {
     clock_labels: RefCell<ClockLabels>,
     /// Periodic countdown tick while a timed passkey/PIN/scan is live.
     clock_tick: Cell<bool>,
+    /// Volumes armed for two-click Lazy Umount confirmation.
+    lazy_armed: RefCell<HashSet<String>>,
+    /// Live flush progress labels updated in place without rebuilding widgets.
+    flush_labels: RefCell<std::collections::HashMap<String, gtk::Label>>,
+    /// Active centered LUKS unlock overlay dialog.
+    unlock_dlg: RefCell<Option<Rc<crate::unlock_dialog::UnlockDialog>>>,
 }
 
 impl Board {
@@ -227,6 +243,14 @@ impl Board {
         }
         let items: Vec<(View, &str)> = View::ALL.iter().map(|v| (*v, v.label())).collect();
         let tabs = Tabs::new(&items, false);
+        if let Ok(row) = tabs.widget().clone().downcast::<gtk::Box>() {
+            row.set_homogeneous(false);
+            let mut c = row.first_child();
+            while let Some(child) = c {
+                child.set_hexpand(true);
+                c = child.next_sibling();
+            }
+        }
         tabs.select(View::Devices);
 
         let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -253,6 +277,7 @@ impl Board {
         options.max_height = cfg.drawer.max_height;
         options.gap = cfg.drawer.gap;
         let drawer = Drawer::new(app, &panel, options);
+        drawer.window().add_css_class("coupler");
         bar_anchor::look::install(
             drawer.window(),
             "coupler",
@@ -263,6 +288,7 @@ impl Board {
 
         let b = Rc::new(Board {
             drawer,
+            app: app.clone(),
             tx,
             snap: RefCell::new(None),
             cfg: RefCell::new(cfg),
@@ -296,6 +322,9 @@ impl Board {
             hold_tick: Cell::new(false),
             clock_labels: RefCell::new(ClockLabels::default()),
             clock_tick: Cell::new(false),
+            lazy_armed: RefCell::new(HashSet::new()),
+            flush_labels: RefCell::new(std::collections::HashMap::new()),
+            unlock_dlg: RefCell::new(None),
         });
         b.connect();
         b
@@ -312,6 +341,7 @@ impl Board {
         self.drawer.on_close(move |_| {
             if let Some(b) = w.upgrade() {
                 b.cancel_hold();
+                b.lazy_armed.borrow_mut().clear();
                 if !b.shooting.get() && b.view.get() == View::Pair {
                     b.send(Request::Discover { on: false }, Some("discover".into()));
                 }
@@ -426,7 +456,10 @@ impl Board {
                         self.busy.borrow_mut().remove(id);
                         if let Ok(ref m) = said
                             && !m.is_empty()
-                            && matches!(id, "reset" | "force_central" | "trust" | "repair" | "pair")
+                            && (matches!(
+                                id,
+                                "reset" | "force_central" | "trust" | "repair" | "pair"
+                            ) || id.starts_with("drv:"))
                         {
                             self.notice.flash(m, Tone::Info, Tone::Info.lasts());
                         }
@@ -467,12 +500,31 @@ impl Board {
     fn event(self: &Rc<Self>, e: Event) {
         match e {
             Event::Snapshot { snapshot } => self.load(*snapshot),
-            Event::Show { anchor } => self.show(anchor),
-            Event::Toggle { anchor } => match self.drawer.toggle(true) {
-                ToggleAction::Hide => self.hide(),
-                ToggleAction::Open | ToggleAction::Switch => self.show(anchor),
-                ToggleAction::Ignore => {}
-            },
+            Event::Show { anchor, tab } => {
+                if let Some(t) = tab.as_deref().and_then(View::parse) {
+                    self.set_view(t);
+                }
+                self.show(anchor);
+            }
+            Event::Toggle { anchor, tab } => {
+                if let Some(t) = tab.as_deref().and_then(View::parse)
+                    && self.view.get() != t
+                    && self.drawer.is_open()
+                {
+                    self.set_view(t);
+                    return;
+                }
+                match self.drawer.toggle(true) {
+                    ToggleAction::Hide => self.hide(),
+                    ToggleAction::Open | ToggleAction::Switch => {
+                        if let Some(t) = tab.as_deref().and_then(View::parse) {
+                            self.set_view(t);
+                        }
+                        self.show(anchor);
+                    }
+                    ToggleAction::Ignore => {}
+                }
+            }
             Event::Hide => self.hide(),
             Event::Quit => self.drawer.exit(0),
         }
@@ -482,9 +534,48 @@ impl Board {
         if !self.online.replace(true) {
             self.notice.set_offline(None);
         }
+        let prompt = s.unlock_prompt.clone();
         *self.snap.borrow_mut() = Some(s);
+        if !self.shooting.get() {
+            self.sync_unlock_dialog(prompt);
+        }
         if self.drawer.is_open() || self.shooting.get() {
             self.render();
+        }
+    }
+
+    pub fn unlock_prompt_snapshot(&self) -> Option<coupler_core::drives::UnlockPrompt> {
+        self.snap
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.unlock_prompt.clone())
+    }
+
+    fn sync_unlock_dialog(self: &Rc<Self>, prompt: Option<coupler_core::drives::UnlockPrompt>) {
+        match prompt {
+            Some(p) => {
+                let mut slot = self.unlock_dlg.borrow_mut();
+                if let Some(dlg) = slot.as_ref()
+                    && dlg.volume_id == p.volume_id
+                {
+                    dlg.update(&p);
+                    return;
+                }
+                if let Some(old) = slot.take() {
+                    old.close();
+                }
+                *slot = Some(crate::unlock_dialog::UnlockDialog::new(
+                    &self.app,
+                    self,
+                    &p,
+                    !self.shooting.get(),
+                ));
+            }
+            None => {
+                if let Some(old) = self.unlock_dlg.borrow_mut().take() {
+                    old.close();
+                }
+            }
         }
     }
 
@@ -498,8 +589,13 @@ impl Board {
         !self.lights_busy.get()
             && self.busy.borrow().is_empty()
             && self.hold.borrow().is_none()
+            && self.unlock_dlg.borrow().is_none()
             && self.snap.borrow().as_ref().is_none_or(|s| {
-                s.pairing.busy.is_none() && s.pairing.confirm.is_none() && s.pairing.pin.is_none()
+                s.pairing.busy.is_none()
+                    && s.pairing.confirm.is_none()
+                    && s.pairing.pin.is_none()
+                    && s.flushing_drives() == 0
+                    && s.unlock_prompt.is_none()
             })
     }
 
@@ -553,6 +649,7 @@ impl Board {
 
     fn hide(self: &Rc<Self>) {
         self.cancel_hold();
+        self.lazy_armed.borrow_mut().clear();
         self.drawer.close(Close::Asked);
     }
 
@@ -565,6 +662,9 @@ impl Board {
         if v != View::Devices {
             *self.detail.borrow_mut() = None;
             *self.forget_bar.borrow_mut() = None;
+        }
+        if v != View::Drives {
+            self.lazy_armed.borrow_mut().clear();
         }
         let was = self.view.replace(v);
         // Discovery runs while the Pair tab is open (unless busy or showing an unread error).
@@ -754,6 +854,30 @@ impl Board {
         let pair_alert = s.pairing.confirm.is_some() || s.pairing.pin.is_some();
         self.tabs
             .set_badge(View::Pair, pair_alert.then_some(1), true);
+        let blocked = s.blocked_drives() as u32;
+        let error_count = s
+            .volumes
+            .iter()
+            .filter(|v| v.state == coupler_core::drives::VolumeState::Error)
+            .count() as u32;
+        let flushing = s.flushing_drives() as u32;
+        let held_or_locked = s
+            .volumes
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v.state,
+                    coupler_core::drives::VolumeState::Locked
+                        | coupler_core::drives::VolumeState::HeldWhileLocked
+                )
+            })
+            .count() as u32;
+        let drv_badge = blocked + error_count + flushing + held_or_locked;
+        self.tabs.set_badge(
+            View::Drives,
+            (drv_badge > 0).then_some(drv_badge),
+            blocked > 0 || error_count > 0,
+        );
         let in_detail = self.view.get() == View::Devices && self.detail.borrow().is_some();
         self.footer.set_hints(if in_detail {
             &[
@@ -765,6 +889,12 @@ impl Board {
         } else {
             match self.view.get() {
                 View::Devices => &[("j/k", "move"), ("i", "info"), ("p", "pair"), ("Esc", "")],
+                View::Drives => &[
+                    ("j/k", "move"),
+                    ("e", "eject"),
+                    ("u", "unlock"),
+                    ("Esc", ""),
+                ],
                 View::Lights => &[
                     ("j/k", "move"),
                     ("\u{23ce}", "set"),
@@ -775,7 +905,6 @@ impl Board {
                     ("j/k", "move"),
                     ("\u{23ce}", "pair"),
                     ("r", "scan"),
-                    ("u", "ble"),
                     ("Esc", ""),
                 ],
                 View::Log => &[("l", "lights"), ("Esc", "")],
@@ -790,14 +919,26 @@ impl Board {
         } else if !has_confirm {
             self.had_confirm.set(false);
         }
+        // Exclude fast-changing flush counters from the rebuild signature so
+        // 200ms sync updates edit the label in place without dropping clicks.
+        let mut sig_snap = s.clone();
+        for v in &mut sig_snap.volumes {
+            v.flush = None;
+        }
+        self.lazy_armed.borrow_mut().retain(|id| {
+            s.volumes
+                .iter()
+                .any(|v| v.id == *id && v.state == coupler_core::drives::VolumeState::EjectBlocked)
+        });
         let sig = format!(
-            "{:?}|{:?}|{}|{}|{:?}|{:?}|{}|{}|{}",
+            "{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
             self.view.get(),
             self.detail.borrow(),
             self.auto_trust.get(),
             self.show_unnamed.get(),
-            s,
+            sig_snap,
             self.busy.borrow(),
+            self.lazy_armed.borrow(),
             self.lights_busy.get(),
             self.log.borrow().len(),
             self.detail_log.borrow().len()
@@ -839,11 +980,13 @@ impl Board {
                         self.build_devices(&s);
                     }
                 }
+                View::Drives => self.build_drives(&s),
                 View::Lights => self.build_lights(&s),
                 View::Pair => self.build_pair(&s),
                 View::Log => self.build_log(),
             }
         }
+        self.update_flush_labels(&s);
         let sel_id = self.selected.borrow().clone();
         if let Some(id) = sel_id
             && !self.tiles.borrow().iter().any(|t| t.id == id)
@@ -920,6 +1063,184 @@ impl Board {
             id,
             root: root.clone(),
         });
+    }
+
+    pub(crate) fn append_list(&self, w: &impl IsA<gtk::Widget>) {
+        self.list.append(w);
+    }
+
+    pub(crate) fn section_heading(&self, text: &str) {
+        self.section(text);
+    }
+
+    pub(crate) fn push_tile_widget(&self, id: String, root: &gtk::Box) {
+        self.push_tile(id, root);
+    }
+
+    pub(crate) fn is_busy(&self, tag: &str) -> bool {
+        self.busy.borrow().contains(tag)
+    }
+
+    pub(crate) fn is_lazy_armed(&self, id: &str) -> bool {
+        self.lazy_armed.borrow().contains(id)
+    }
+
+    pub(crate) fn hide_drawer(self: &Rc<Self>) {
+        self.hide();
+    }
+
+    pub(crate) fn flash_notice(&self, msg: &str, tone: Tone) {
+        self.notice.flash(msg, tone, tone.lasts());
+    }
+
+    pub(crate) fn send_drive(self: &Rc<Self>, req: Request, tag: String) {
+        self.busy.borrow_mut().insert(tag.clone());
+        self.rendered.borrow_mut().clear();
+        self.render();
+        self.send(req, Some(tag));
+    }
+
+    pub(crate) fn drive_mount(self: &Rc<Self>, id: &str, read_only: bool) {
+        self.send_drive(
+            Request::DriveMount {
+                id: id.into(),
+                read_only,
+            },
+            format!("drv:{id}"),
+        );
+    }
+
+    pub(crate) fn drive_eject(self: &Rc<Self>, id: &str, lazy: bool) {
+        self.lazy_armed.borrow_mut().remove(id);
+        self.send_drive(
+            Request::DriveEject {
+                id: Some(id.into()),
+                lazy,
+                quick: false,
+            },
+            format!("drv:{id}"),
+        );
+    }
+
+    pub(crate) fn drive_lazy_eject_click(self: &Rc<Self>, id: &str) {
+        let already = self.lazy_armed.borrow_mut().remove(id);
+        if already {
+            self.drive_eject(id, true);
+            return;
+        }
+        self.lazy_armed.borrow_mut().insert(id.to_string());
+        self.rendered.borrow_mut().clear();
+        self.render();
+    }
+
+    pub(crate) fn drive_lock(self: &Rc<Self>, id: &str) {
+        self.send_drive(Request::DriveLock { id: id.into() }, format!("drv:{id}"));
+    }
+
+    pub(crate) fn drive_ignore_held(self: &Rc<Self>, id: &str) {
+        self.send_drive(
+            Request::DriveIgnoreHeld { id: id.into() },
+            format!("drv:{id}"),
+        );
+    }
+
+    pub(crate) fn drive_refresh_handles(self: &Rc<Self>, id: &str) {
+        self.send_drive(
+            Request::DriveRefreshHandles { id: id.into() },
+            format!("drv:{id}"),
+        );
+    }
+
+    pub(crate) fn drive_prompt_unlock(self: &Rc<Self>, id: &str) {
+        self.send(
+            Request::DrivePromptUnlock { id: id.into() },
+            Some(format!("drv:{id}")),
+        );
+    }
+
+    pub(crate) fn while_locked_policy(&self) -> coupler_core::config::LockedPolicy {
+        self.cfg.borrow().drives.while_locked
+    }
+
+    pub(crate) fn drive_unlock_broker(self: &Rc<Self>, id: &str) {
+        self.send_drive(
+            Request::DriveUnlock {
+                id: id.into(),
+                passphrase: None,
+                use_broker: true,
+            },
+            format!("drv:{id}"),
+        );
+    }
+
+    pub(crate) fn drive_unlock_passphrase(
+        self: &Rc<Self>,
+        id: &str,
+        passphrase: coupler_core::drives::SecretString,
+    ) {
+        self.send_drive(
+            Request::DriveUnlock {
+                id: id.into(),
+                passphrase: Some(passphrase),
+                use_broker: false,
+            },
+            format!("drv:{id}"),
+        );
+    }
+
+    pub(crate) fn cancel_unlock_prompt(self: &Rc<Self>) {
+        // Close immediately on the client side so a dead daemon cannot trap
+        // KeyboardMode::Exclusive focus behind the overlay.
+        if let Some(old) = self.unlock_dlg.borrow_mut().take() {
+            old.close();
+        }
+        self.send(Request::DriveCancelUnlock, Some("drv-cancel".into()));
+    }
+
+    pub(crate) fn open_mount_path(self: &Rc<Self>, mp: &str) {
+        if self.shooting.get() {
+            return;
+        }
+        let argv = self.cfg.borrow().drives.open_command.clone();
+        let Some((prog, rest)) = argv.split_first() else {
+            return;
+        };
+        if let Ok(mut child) = std::process::Command::new(prog)
+            .args(rest)
+            .arg(mp)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            self.hide();
+        }
+    }
+
+    pub(crate) fn register_flush_label(&self, id: String, lbl: gtk::Label) {
+        self.flush_labels.borrow_mut().insert(id, lbl);
+    }
+
+    fn update_flush_labels(&self, s: &Snapshot) {
+        let labels = self.flush_labels.borrow();
+        if labels.is_empty() {
+            return;
+        }
+        for (id, lbl) in labels.iter() {
+            if let Some(v) = s.volumes.iter().find(|v| v.id == *id) {
+                lbl.set_text(&crate::drives_view::flush_detail(v));
+            }
+        }
+    }
+
+    fn build_drives(self: &Rc<Self>, s: &Snapshot) {
+        widgets::clear(&self.list);
+        self.tiles.borrow_mut().clear();
+        self.flush_labels.borrow_mut().clear();
+        crate::drives_view::build(self, s);
     }
 
     fn adapter_strip(self: &Rc<Self>, s: &Snapshot) {
@@ -1943,6 +2264,7 @@ impl Board {
         row.add_css_class("escape-row");
         let cap = label(caption, &["dim"]);
         cap.set_hexpand(true);
+        cap.set_wrap(true);
         row.append(&cap);
         for (text, key) in [
             ("blueman-manager \u{2197}", "blueman"),
@@ -2692,6 +3014,42 @@ impl Board {
             self.pair_device(a);
             return;
         }
+        if let Some(vid) = id.strip_prefix("drv:") {
+            let vol = self
+                .snap
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.volumes.iter().find(|v| v.id == vid).cloned());
+            if let Some(v) = vol {
+                use coupler_core::drives::VolumeState;
+                match v.state {
+                    VolumeState::Mounted => {
+                        if let Some(mp) = v.mount_point {
+                            self.open_mount_path(&mp);
+                        }
+                    }
+                    VolumeState::Locked => self.drive_prompt_unlock(&v.id),
+                    VolumeState::HeldWhileLocked if v.encrypted && !v.unlocked => {
+                        self.drive_prompt_unlock(&v.id);
+                    }
+                    VolumeState::Unmounted | VolumeState::HeldWhileLocked => {
+                        self.drive_mount(&v.id, false);
+                    }
+                    VolumeState::EjectBlocked => self.drive_eject(&v.id, false),
+                    VolumeState::Error => {
+                        if v.is_mounted() {
+                            self.drive_eject(&v.id, false);
+                        } else if v.encrypted && !v.unlocked {
+                            self.drive_prompt_unlock(&v.id);
+                        } else {
+                            self.drive_mount(&v.id, false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         let dev = self
             .snap
             .borrow()
@@ -2828,6 +3186,28 @@ impl Board {
                 self.rendered.borrow_mut().clear();
                 self.render();
             }
+            gdk::Key::e if press.fresh && self.view.get() == View::Drives => {
+                if let Some(vid) = self
+                    .selected
+                    .borrow()
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("drv:"))
+                    .map(String::from)
+                {
+                    self.drive_eject(&vid, false);
+                }
+            }
+            gdk::Key::u if press.fresh && self.view.get() == View::Drives => {
+                if let Some(vid) = self
+                    .selected
+                    .borrow()
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("drv:"))
+                    .map(String::from)
+                {
+                    self.drive_prompt_unlock(&vid);
+                }
+            }
             gdk::Key::r if press.fresh && self.view.get() == View::Pair => {
                 let state = self
                     .snap
@@ -2846,7 +3226,16 @@ impl Board {
     /// Screenshot mode: saves the panel once it has settled.
     pub fn shoot(self: &Rc<Self>, out: std::path::PathBuf, app: gtk::Application) {
         self.drawer.spring().settle();
-        let widget: gtk::Widget = self.panel.clone().upcast();
+        self.shoot_widget(self.panel.clone().upcast(), out, app);
+    }
+
+    /// Screenshot mode for an arbitrary widget (e.g., unlock dialog overlay).
+    pub fn shoot_widget(
+        &self,
+        widget: gtk::Widget,
+        out: std::path::PathBuf,
+        app: gtk::Application,
+    ) {
         let tries = Rc::new(Cell::new(0));
         glib::timeout_add_local(std::time::Duration::from_millis(300), move || {
             let (w, h) = (widget.width(), widget.height());
@@ -3269,6 +3658,59 @@ mod tests {
             assert_eq!(entry.text().as_str(), "1234");
             b.drawer.close(Close::Asked);
         }
+        // Error-only Drives snapshot must render a visible card with Retry (not disappear).
+        let err_snap = Snapshot {
+            bluetooth: Some(true),
+            volumes: vec![coupler_core::drives::Volume {
+                id: "uuid:err-1".into(),
+                label: "BROKEN".into(),
+                device: "/dev/sde1".into(),
+                state: coupler_core::drives::VolumeState::Error,
+                error: Some("mount failed: permission denied".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        b.load(err_snap);
+        b.set_view_inner(View::Drives, false);
+        assert_eq!(
+            b.tiles.borrow().len(),
+            1,
+            "error-only Drives snapshot must render a visible card"
+        );
+        assert_eq!(b.tiles.borrow()[0].id, "drv:uuid:err-1");
         b.drawer.window().destroy();
+    }
+
+    #[test]
+    fn css_uses_tokens_and_em_floor() {
+        assert!(
+            !APP_CSS.contains('#'),
+            "style.css must strictly use @ba_* tokens (no hex literals)"
+        );
+        assert!(
+            !APP_CSS.contains("color: @ba_idle"),
+            "text must use @ba_dim instead of @ba_idle"
+        );
+        for line in APP_CSS.lines() {
+            if let Some(pos) = line.find("font-size:") {
+                let val = line[pos + "font-size:".len()..]
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if let Some(em) = val.strip_suffix("em") {
+                    let parsed: f64 = em.trim().parse().expect("valid em font size");
+                    assert!(
+                        parsed >= 0.81,
+                        "font-size {val} is below Tablet 0.81em floor: {line}"
+                    );
+                }
+                assert!(
+                    !val.ends_with("px"),
+                    "use em font-size instead of px: {line}"
+                );
+            }
+        }
     }
 }

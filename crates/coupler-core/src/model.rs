@@ -395,6 +395,15 @@ pub struct Snapshot {
     /// The Pair tab: discovery, the devices nearby, a pairing under way.
     #[serde(default)]
     pub pairing: Pairing,
+    /// Removable drives, USB sticks, SD cards, and LUKS volumes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<crate::drives::Volume>,
+    /// True when Coupler's fail-closed lock guard considers the session locked.
+    #[serde(default)]
+    pub session_locked: bool,
+    /// Active LUKS unlock prompt for the drawer overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlock_prompt: Option<crate::drives::UnlockPrompt>,
 }
 
 /// Progress stage of an in-flight pairing operation.
@@ -519,6 +528,16 @@ impl Snapshot {
             .iter()
             .filter(|d| d.level(&self.thresholds) >= Level::Amber)
             .count()
+    }
+
+    /// Number of removable drives currently flushing dirty pages for eject.
+    pub fn flushing_drives(&self) -> usize {
+        self.volumes.iter().filter(|v| v.is_flushing()).count()
+    }
+
+    /// Number of removable drives whose eject is blocked by open handles.
+    pub fn blocked_drives(&self) -> usize {
+        self.volumes.iter().filter(|v| v.is_blocked()).count()
     }
 }
 

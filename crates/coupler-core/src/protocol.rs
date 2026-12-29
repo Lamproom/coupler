@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum SubKind {
     /// Snapshots and show/hide events, for the drawer.
     Board,
@@ -19,6 +19,9 @@ pub enum SubKind {
     /// The public device JSON, one line per device that changed
     /// (`coupler watch --json`).
     Watch,
+    /// The public volume JSON, one line per volume that changed
+    /// (`coupler watch --json --kind volume`).
+    WatchVolumes,
 }
 
 /// Which lamp a bar subscription prints.
@@ -34,6 +37,8 @@ pub enum Lamp {
     LightsOn,
     /// The key lights, shown only while they are off.
     LightsOff,
+    /// Removable drives: silent (empty text) when none are present.
+    Drives,
 }
 
 /// What `coupler light` asks for.
@@ -72,12 +77,16 @@ pub enum Request {
         anchor: Option<Anchor>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<Session>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     Show {
         #[serde(default)]
         anchor: Option<Anchor>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<Session>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     Hide,
     /// The key lights.
@@ -141,6 +150,60 @@ pub enum Request {
     BoardVisible {
         open: bool,
     },
+    /// Mounts a removable volume (or clears its held-while-locked state).
+    DriveMount {
+        id: String,
+        #[serde(default)]
+        read_only: bool,
+    },
+    /// Safely flushes, unmounts, locks (if encrypted), and powers off/ejects a volume.
+    /// `id` may be omitted with `quick: true` to eject the single mounted drive.
+    DriveEject {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default)]
+        lazy: bool,
+        #[serde(default)]
+        quick: bool,
+    },
+    /// Unlocks an encrypted volume using credential-broker or a passphrase.
+    DriveUnlock {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<crate::drives::SecretString>,
+        #[serde(default)]
+        use_broker: bool,
+    },
+    /// Locks an unmounted LUKS cleartext container.
+    DriveLock {
+        id: String,
+    },
+    /// Dismisses a held-while-locked volume without mounting it.
+    DriveIgnoreHeld {
+        id: String,
+    },
+    /// Read-only query of processes holding a mount open (never changes state).
+    DriveHandles {
+        id: String,
+    },
+    /// Re-scans `/proc` open handles for a volume already in `EjectBlocked`.
+    DriveRefreshHandles {
+        id: String,
+    },
+    /// Closes a window or sends SIGTERM/SIGKILL to a process verified to hold
+    /// the volume open.
+    DriveCloseBlocker {
+        id: String,
+        pid: u32,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Opens the LUKS unlock prompt overlay in the drawer for a volume.
+    DrivePromptUnlock {
+        id: String,
+    },
+    /// Cancels an active LUKS unlock prompt overlay.
+    DriveCancelUnlock,
     /// Stops the daemon, for `coupler restart`.
     Quit,
 }
@@ -201,6 +264,12 @@ pub struct Reply {
     /// In a `ping` reply: the daemon's binary was replaced by an upgrade.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// Open handles returned by `Request::DriveHandles`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handles: Vec<crate::drives::OpenHandle>,
+    /// Canonical volume id resolved by `Request::DriveEject`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
 }
 
 impl Reply {
@@ -229,10 +298,14 @@ pub enum Event {
     Show {
         #[serde(default)]
         anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     Toggle {
         #[serde(default)]
         anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     Hide,
     /// The daemon is going away for good: the drawer exits too.
@@ -258,10 +331,19 @@ impl Request {
             Request::RePair { .. } => Duration::from_secs(120),
             Request::ResetAdapter => Duration::from_secs(90),
             Request::ForceCentral => Duration::from_secs(20),
+            Request::DriveEject { .. } => Duration::from_secs(30),
+            Request::DriveUnlock { .. } => Duration::from_secs(125),
+            Request::DriveMount { .. } | Request::DriveLock { .. } => Duration::from_secs(30),
             Request::CancelPair
             | Request::SubmitPin { .. }
             | Request::SetTrusted { .. }
-            | Request::Forget { .. } => Duration::from_secs(10),
+            | Request::Forget { .. }
+            | Request::DriveIgnoreHeld { .. }
+            | Request::DriveHandles { .. }
+            | Request::DriveRefreshHandles { .. }
+            | Request::DriveCloseBlocker { .. }
+            | Request::DrivePromptUnlock { .. }
+            | Request::DriveCancelUnlock => Duration::from_secs(10),
             _ => Duration::from_secs(5),
         }
     }
@@ -328,7 +410,9 @@ fn exchange(s: crate::transport::Stream, req: &Request) -> Result<Reply> {
 fn exchange_on(reader: &mut BufReader<crate::transport::Stream>, req: &Request) -> Result<Reply> {
     let mut line = serde_json::to_string(req)?;
     line.push('\n');
-    reader.get_mut().write_all(line.as_bytes())?;
+    let write_res = reader.get_mut().write_all(line.as_bytes());
+    crate::drives::zeroize_string(&mut line);
+    write_res?;
     let mut out = String::new();
     reader.read_line(&mut out).map_err(|e| match e.kind() {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
@@ -356,9 +440,20 @@ pub fn subscribe_raw(
     kind: SubKind,
     lamp: Option<Lamp>,
 ) -> Result<impl Iterator<Item = std::io::Result<String>>> {
+    Ok(subscribe_raw_timeout(kind, lamp, None)?.lines())
+}
+
+/// Subscribes with an optional socket read timeout, returning the buffered
+/// reader so callers can enforce overall deadlines even when no lines arrive.
+pub fn subscribe_raw_timeout(
+    kind: SubKind,
+    lamp: Option<Lamp>,
+    read_timeout: Option<Duration>,
+) -> Result<BufReader<crate::transport::Stream>> {
     let mut s = crate::transport::connect()?;
+    s.set_read_timeout(read_timeout)?;
     s.write_all(subscribe_line(kind, lamp).as_bytes())?;
-    Ok(BufReader::new(s).lines())
+    Ok(BufReader::new(s))
 }
 
 #[cfg(test)]
@@ -380,7 +475,8 @@ mod tests {
             r,
             Request::Toggle {
                 anchor: None,
-                session: None
+                session: None,
+                tab: None,
             }
         );
         let s = serde_json::to_string(&Request::Light {

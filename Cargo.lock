@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "coupler"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -140,18 +140,19 @@ dependencies = [
 
 [[package]]
 name = "coupler-board"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-channel",
  "bar-anchor",
  "coupler-core",
  "gtk4",
+ "gtk4-layer-shell",
  "serde_json",
 ]
 
 [[package]]
 name = "coupler-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bar-anchor",
