@@ -120,3 +120,34 @@ open_command = ["xdg-open"]
 # luks_broker_secret = "BACKUP_DISK_LUKS"
 # open_on_mount = false
 # ignore = false
+
+# Corsair MM700 RGB doorway mat (requires packaging/udev/62-coupler-mm700.rules).
+# [mat]
+# enabled = true
+# brightness = 65
+# follow = true
+# off_when = ["layover.away"]
+# idle_color = "#327ca8"
+# on_air_color = "#c9323e"
+# attention_color = "#d9962b"
+
+# Elgato Cam Link 4K or generic V4L2 camera (requires v4l-utils).
+# [camera]
+# enabled = true
+# # device = "/dev/video0"
+#
+# [[camera_preset]]
+# name = "call"
+# controls = { brightness = -2, contrast = 132, saturation = 122 }
+#
+# Declarative desk scenes (may also live in ~/.config/coupler/rig.toml).
+# [[scene]]
+# name = "call"
+# description = "Live meeting with key lights, crimson doorway mat, and muted agents"
+# lights = "camera"
+# mat = "auto"
+# camera = "call"
+# output = "arctis"
+# input = "yeti"
+# yeti_mute = false
+# agents_mute = true

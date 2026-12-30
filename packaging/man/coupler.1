@@ -1,4 +1,4 @@
-.TH COUPLER 1 "December 2026" "coupler 0.7.0" "User Commands"
+.TH COUPLER 1 "December 2026" "coupler 0.9.0" "User Commands"
 .SH NAME
 coupler \- batteries, Bluetooth, USB drives and key lights for your bar
 .SH SYNOPSIS
@@ -42,6 +42,20 @@ bass, focus or smiley, or its number, 0 to 3. The Arctis Nova Pro Wireless has
 four sidetone steps: off, low (1 to 42), medium (43 to 85) and high. With no
 value, prints what Coupler last set, because the headset cannot say. Needs
 .BR headsetcontrol (1).
+.TP
+.BR mat " [auto|off|crimson|frost|amber|#RRGGBB|brightness \fIN\fR] [" \-\-json ]
+Controls the Corsair MM700 RGB doorway mousepad (auto mode follows Logbook,
+Layover, and Signal Box asks).
+.TP
+.BR camera " [\fIPRESET\fR|reset|set \fICONTROL\fR \fIVALUE\fR] [" \-\-json ]
+Reads or adjusts V4L2 controls and presets on an attached capture device such
+as Elgato Cam Link 4K.
+.TP
+.BR scene " [\fINAME\fR|ls] [" \-\-json ]
+Lists or applies declarative desk scenes coordinating Coupler hardware and Points.
+.TP
+.BR open " [" \-\-view " \fIVIEW\fR]"
+Opens the Desk Rig Studio full window (rig, scenes, devices, or camera).
 .TP
 .BI connect " DEVICE"
 Connects a paired Bluetooth device, named by its id or any part of its name.

@@ -1,0 +1,3 @@
+# Corsair MM700 RGB gaming mousepad (Corsair V2 HID lighting interface)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1b1c", ATTRS{idProduct}=="1b9b", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1b1c", ATTRS{idProduct}=="1bc9", MODE="0660", TAG+="uaccess"

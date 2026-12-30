@@ -3,7 +3,7 @@ _coupler() {
   local cur prev
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="devices ls volumes drives drive watch light headset connect disconnect forget trust log status doctor toggle show hide bar daemon restart help --version"
+  local cmds="devices ls volumes drives drive watch light headset mat camera scene open connect disconnect forget trust log status doctor toggle show hide bar daemon restart help --version"
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=($(compgen -W "$cmds" -- "$cur"))
     return
@@ -35,6 +35,15 @@ _coupler() {
         COMPREPLY=($(compgen -W "sidetone eq" -- "$cur"))
       elif [[ $prev == eq ]]; then
         COMPREPLY=($(compgen -W "flat bass focus smiley" -- "$cur"))
+      fi ;;
+    mat) COMPREPLY=($(compgen -W "auto off crimson frost amber brightness --json" -- "$cur")) ;;
+    camera) COMPREPLY=($(compgen -W "reset set --json" -- "$cur")) ;;
+    scene) COMPREPLY=($(compgen -W "ls --json" -- "$cur")) ;;
+    open)
+      if [[ $prev == --view ]]; then
+        COMPREPLY=($(compgen -W "rig scenes devices camera" -- "$cur"))
+      else
+        COMPREPLY=($(compgen -W "--view" -- "$cur"))
       fi ;;
     log) COMPREPLY=($(compgen -W "--since --limit --json" -- "$cur")) ;;
     toggle|show)

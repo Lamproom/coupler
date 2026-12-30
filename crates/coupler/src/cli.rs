@@ -37,6 +37,12 @@ Usage:
                                     the headset's sidetone, 0 (off) to 128, and
                                     its EQ preset: flat, bass, focus or smiley,
                                     or 0 to 3 (no value: what Coupler last set)
+  coupler mat [auto|off|crimson|frost|amber|#RRGGBB|brightness N] [--json]
+                                    the Corsair MM700 RGB doorway mat
+  coupler camera [PRESET|reset|set CONTROL VALUE] [--json]
+                                    V4L2 camera controls (Cam Link 4K)
+  coupler scene [NAME|ls] [--json]  run or list declarative desk scenes
+  coupler open [--view VIEW]        open Desk Rig Studio (rig, scenes, devices, camera)
   coupler connect DEVICE            connect a paired Bluetooth device, by id or
   coupler disconnect DEVICE         name (any part of it, any case)
   coupler forget DEVICE             remove a paired Bluetooth device from BlueZ
@@ -134,6 +140,10 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some("watch") => watch(rest),
         Some("light" | "lights") => light(rest.first().map(String::as_str)),
         Some("headset") => headset(rest),
+        Some("mat") => mat_cmd(rest),
+        Some("camera" | "cam") => camera_cmd(rest),
+        Some("scene" | "scenes") => scene_cmd(rest),
+        Some("open") => open_studio(rest),
         Some(cmd @ ("connect" | "disconnect")) => connect(cmd == "connect", rest),
         Some("forget") => forget(rest),
         Some("trust") => trust(rest),
@@ -1004,6 +1014,52 @@ fn doctor(json: bool) -> Result<i32> {
                     format!("{} drive(s) flushing writes", s.flushing_drives()),
                 ));
             }
+            if cfg.mat.enabled {
+                if let Some(err) = &s.mat.permission_error {
+                    checks.push(("mm700", "fail", err.clone()));
+                } else if s.mat.present {
+                    checks.push((
+                        "mm700",
+                        "ok",
+                        format!("{} ({}, {}%)", s.mat.name, s.mat.reason, s.mat.brightness),
+                    ));
+                } else if crate::mm700::find(std::path::Path::new(crate::mm700::SYS)).is_some() {
+                    checks.push((
+                        "mm700",
+                        "warn",
+                        "detected but not open (check 62-coupler-mm700.rules)".into(),
+                    ));
+                } else {
+                    checks.push(("mm700", "info", "not plugged in".into()));
+                }
+            }
+            if cfg.camera.enabled {
+                if !s.camera.tool_available {
+                    checks.push((
+                        "camera",
+                        "warn",
+                        "v4l2-ctl not found (install v4l-utils)".into(),
+                    ));
+                } else if s.camera.present {
+                    let dev = s.camera.device.as_deref().unwrap_or("/dev/video?");
+                    checks.push((
+                        "camera",
+                        "ok",
+                        format!(
+                            "{} at {} ({} controls)",
+                            s.camera.name,
+                            dev,
+                            s.camera.controls.len()
+                        ),
+                    ));
+                } else {
+                    checks.push((
+                        "camera",
+                        "info",
+                        "no V4L2 camera with controls found".into(),
+                    ));
+                }
+            }
         }
         Err(_) if !coupler_core::transport::daemon_alive() => {
             checks.push(("daemon", "fail", "not running".into()));
@@ -1017,6 +1073,21 @@ fn doctor(json: bool) -> Result<i32> {
     }
     if cfg.drives.enabled {
         drive_checks(&mut checks);
+    }
+    if cfg.mat.enabled {
+        if std::path::Path::new("/etc/udev/rules.d/62-coupler-mm700.rules").exists() {
+            checks.push((
+                "mm700-udev-rule",
+                "ok",
+                "/etc/udev/rules.d/62-coupler-mm700.rules".into(),
+            ));
+        } else {
+            checks.push((
+                "mm700-udev-rule",
+                "info",
+                "62-coupler-mm700.rules not installed (needed for MM700 RGB hidraw access)".into(),
+            ));
+        }
     }
     let ok = !checks.iter().any(|(_, lvl, _)| *lvl == "fail");
     if json {
@@ -1291,6 +1362,160 @@ fn anchor(namespace: &str, center: bool) -> Option<bar_anchor::Anchor> {
     bar_anchor::anchor(namespace, hint, center)
 }
 
+fn open_studio(args: &[String]) -> Result<i32> {
+    let view = option(args, "--view")?.map(String::from);
+    let session = Session::current();
+    send_ensured(&Request::Open { view, session })?;
+    Ok(0)
+}
+
+fn mat_cmd(args: &[String]) -> Result<i32> {
+    use coupler_core::mm700::{self, MatAction};
+    let json = flag(args, "--json");
+    let pos = words(args, &[]);
+    if pos.is_empty() {
+        let s = snapshot()?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&s.mat)?);
+        } else {
+            let state = if !s.mat.present {
+                "not connected".to_string()
+            } else {
+                format!(
+                    "{} ({}, {}%)",
+                    s.mat.zones.left.hex(),
+                    s.mat.reason,
+                    s.mat.brightness
+                )
+            };
+            println!("mat: {state}");
+            if let Some(err) = &s.mat.permission_error {
+                println!("permission: {err}");
+            }
+        }
+        return Ok(0);
+    }
+    let action = match pos.as_slice() {
+        ["auto"] => MatAction::Auto,
+        ["off"] => MatAction::Off,
+        ["brightness", n] => {
+            let b: u8 = n
+                .trim_end_matches('%')
+                .parse()
+                .map_err(|_| anyhow!("brightness must be 0 to 100, not `{n}`"))?;
+            if b > 100 {
+                return Err(anyhow!("brightness must be 0 to 100"));
+            }
+            MatAction::Brightness(b)
+        }
+        [color] => {
+            let rgb = mm700::parse_color(color).map_err(|e| anyhow!(e))?;
+            if rgb.is_off() {
+                MatAction::Off
+            } else {
+                MatAction::Color(rgb)
+            }
+        }
+        _ => {
+            return Err(anyhow!(
+                "usage: coupler mat [auto|off|crimson|frost|amber|#RRGGBB|brightness N] [--json]"
+            ));
+        }
+    };
+    let r = send_ensured(&Request::Mat { action })?;
+    println!("{}", r.message.unwrap_or_else(|| "updated".into()));
+    Ok(0)
+}
+
+fn camera_cmd(args: &[String]) -> Result<i32> {
+    use coupler_core::camera::CameraAction;
+    let json = flag(args, "--json");
+    let pos = words(args, &[]);
+    if pos.is_empty() {
+        let s = snapshot()?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&s.camera)?);
+        } else if !s.camera.present {
+            println!(
+                "camera: {}",
+                s.camera.error.as_deref().unwrap_or("not detected")
+            );
+        } else {
+            let dev = s.camera.device.as_deref().unwrap_or("-");
+            let active = s
+                .camera
+                .active_preset
+                .as_deref()
+                .map(|p| format!(" (preset {p})"))
+                .unwrap_or_default();
+            println!("camera: {} at {dev}{active}", s.camera.name);
+            for c in &s.camera.controls {
+                println!("  {:<24} {}", c.id, c.value);
+            }
+        }
+        return Ok(0);
+    }
+    let action = match pos.as_slice() {
+        ["reset"] => CameraAction::Reset,
+        ["set", control, value] => {
+            let v: i32 = value
+                .parse()
+                .map_err(|_| anyhow!("control value must be an integer, not `{value}`"))?;
+            CameraAction::Set {
+                control: (*control).to_string(),
+                value: v,
+            }
+        }
+        [preset] => CameraAction::Preset((*preset).to_string()),
+        _ => {
+            return Err(anyhow!(
+                "usage: coupler camera [PRESET|reset|set CONTROL VALUE] [--json]"
+            ));
+        }
+    };
+    let r = send_ensured(&Request::Camera { action })?;
+    println!("{}", r.message.unwrap_or_else(|| "updated".into()));
+    Ok(0)
+}
+
+fn scene_cmd(args: &[String]) -> Result<i32> {
+    let json = flag(args, "--json");
+    let pos = words(args, &[]);
+    if pos.is_empty() || matches!(pos.as_slice(), ["ls" | "list"]) {
+        let s = snapshot()?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "active": s.active_scene,
+                    "scenes": s.scenes,
+                    "last_results": s.scene_results,
+                }))?
+            );
+        } else if s.scenes.is_empty() {
+            println!("No scenes configured.");
+        } else {
+            for sc in &s.scenes {
+                let mark = if s.active_scene.as_deref() == Some(sc.name.as_str()) {
+                    "*"
+                } else {
+                    " "
+                };
+                println!("{mark} {:<12} {}", sc.name, sc.summary);
+            }
+        }
+        return Ok(0);
+    }
+    let [name] = pos.as_slice() else {
+        return Err(anyhow!("usage: coupler scene [NAME|ls] [--json]"));
+    };
+    let r = send_ensured(&Request::Scene {
+        name: (*name).to_string(),
+    })?;
+    println!("{}", r.message.unwrap_or_else(|| format!("scene {name}")));
+    Ok(0)
+}
+
 fn open(toggle: bool, args: &[String]) -> Result<i32> {
     let (cfg, _) = Config::load();
     // Ask the compositor first: the cursor is still on the lamp.
@@ -1465,6 +1690,10 @@ mod tests {
             "headset",
             "sidetone",
             "eq",
+            "mat",
+            "camera",
+            "scene",
+            "open",
             "connect",
             "disconnect",
             "forget",
@@ -1483,6 +1712,7 @@ mod tests {
             "--limit",
             "--center",
             "--tab",
+            "--view",
             "--lights",
             "--drives",
         ] {

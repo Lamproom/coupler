@@ -1,0 +1,431 @@
+//! Corsair MM700 RGB doorway mousepad lighting thread over hidraw.
+//!
+//! Speaks the Corsair V2 wired protocol (`0x08` command header, 65-byte hidraw
+//! packets with leading `0x00` report id) on `input1`. Watches `/dev` with
+//! inotify when unplugged, avoids spinning on `EACCES`, and sends a keepalive
+//! frame every 30 seconds so the mat never reverts to its hardware rainbow.
+
+use crate::daemon::{Shared, update};
+use crate::notify::{self, Inotify};
+use coupler_core::config::MatConfig;
+use coupler_core::mm700::{
+    self, LIGHT_CTRL_FALLBACK, LIGHT_CTRL_PRIMARY, MatAction, MatOverride, MatState, PACKET_SIZE,
+    RENDER_MODE_SW,
+};
+use std::collections::BTreeSet;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+pub const SYS: &str = "/sys/class/hidraw";
+const KEEPALIVE: Duration = Duration::from_secs(30);
+const REPLY_WAIT: Duration = Duration::from_millis(250);
+
+pub enum Cmd {
+    Action(MatAction, mpsc::Sender<Result<String, String>>),
+    Triggers(BTreeSet<String>),
+    Config(Box<MatConfig>),
+}
+
+/// Finds an MM700 RGB `input1` hidraw node from sysfs.
+pub fn find(sys: &Path) -> Option<(PathBuf, u16, &'static str)> {
+    let mut entries: Vec<_> = std::fs::read_dir(sys).ok()?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    entries.into_iter().find_map(|e| {
+        let uevent = std::fs::read_to_string(e.path().join("device/uevent")).ok()?;
+        let (product, name) = mm700::matches_uevent(&uevent)?;
+        Some((Path::new("/dev").join(e.file_name()), product, name))
+    })
+}
+
+fn open_rw(node: &Path) -> io::Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(node.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: valid C string path; fd is checked and owned.
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn write_pkt(fd: &OwnedFd, pkt: &[u8; PACKET_SIZE]) -> io::Result<()> {
+    // SAFETY: writing a fixed 65-byte Corsair V2 hidraw packet.
+    let n = unsafe {
+        libc::write(
+            fd.as_raw_fd(),
+            pkt.as_ptr() as *const libc::c_void,
+            pkt.len(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn read_reply(fd: &OwnedFd, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(2000) as i32;
+    let n = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if n <= 0 {
+        return Ok(None);
+    }
+    if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        return Err(io::Error::from(io::ErrorKind::NotConnected));
+    }
+    let mut buf = [0u8; 128];
+    let len = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    if len <= 0 {
+        return Ok(None);
+    }
+    Ok(Some(buf[..len as usize].to_vec()))
+}
+
+fn xfer(fd: &OwnedFd, pkt: &[u8; PACKET_SIZE]) -> io::Result<Option<Vec<u8>>> {
+    write_pkt(fd, pkt)?;
+    read_reply(fd, REPLY_WAIT)
+}
+
+fn response_error_byte(resp: &[u8]) -> u8 {
+    // Unnumbered hidraw responses may omit report id 0x00, shifting offsets by 1.
+    if resp.first() == Some(&0x00) && resp.len() > 3 {
+        resp[3]
+    } else if resp.len() > 2 {
+        resp[2]
+    } else {
+        0
+    }
+}
+
+fn init_device(fd: &OwnedFd) -> io::Result<u8> {
+    let mut light_ctrl = LIGHT_CTRL_PRIMARY;
+    if let Some(resp) = xfer(fd, &mm700::pkt_start_tx(0, light_ctrl))?
+        && response_error_byte(&resp) > 0
+    {
+        light_ctrl = LIGHT_CTRL_FALLBACK;
+        let _ = xfer(fd, &mm700::pkt_start_tx(0, light_ctrl))?;
+    }
+    let _ = xfer(fd, &mm700::pkt_stop_tx(0))?;
+    let _ = xfer(fd, &mm700::pkt_set_render_mode(RENDER_MODE_SW))?;
+    let _ = xfer(fd, &mm700::pkt_get_light_ctrl())?;
+    Ok(light_ctrl)
+}
+
+fn send_frame(fd: &OwnedFd, light_ctrl: u8, zones: mm700::ZoneColors) -> io::Result<()> {
+    let _ = xfer(fd, &mm700::pkt_start_tx(1, light_ctrl))?;
+    let _ = xfer(fd, &mm700::pkt_frame(zones))?;
+    let _ = xfer(fd, &mm700::pkt_stop_tx(1))?;
+    Ok(())
+}
+
+struct LiveMat {
+    fd: OwnedFd,
+    node: PathBuf,
+    light_ctrl: u8,
+    last_keepalive: Instant,
+    last_sent: Option<mm700::ZoneColors>,
+}
+
+struct MatContext<'a> {
+    cfg: &'a MatConfig,
+    triggers: &'a BTreeSet<String>,
+    ovr: MatOverride,
+    brightness: u8,
+    present: bool,
+    name: &'a str,
+    permission_error: Option<String>,
+}
+
+fn publish(d: &Shared, ctx: MatContext<'_>) -> mm700::ZoneColors {
+    let (mode, zones, reason) = mm700::resolve(ctx.cfg, ctx.triggers, ctx.ovr);
+    let state = MatState {
+        present: ctx.present,
+        name: ctx.name.to_string(),
+        mode,
+        reason,
+        zones,
+        brightness: ctx.brightness,
+        override_mode: ctx.ovr,
+        permission_error: ctx.permission_error,
+    };
+    update(d, |y| {
+        y.set_mat(state);
+    });
+    zones.scaled(ctx.brightness)
+}
+
+pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
+    let sys = Path::new(SYS);
+    let ino = Inotify::new().ok();
+    if let Some(i) = &ino {
+        let _ = i.add(Path::new("/dev"), notify::CHANGES);
+    }
+    let mut cfg = d.lock().yard.config().mat.clone();
+    let mut brightness = cfg.brightness;
+    let mut ovr = MatOverride::Auto;
+    let mut triggers = BTreeSet::new();
+    let mut live: Option<LiveMat> = None;
+    let mut name = "Corsair MM700 RGB";
+    let mut perm_error: Option<String> = None;
+    let mut next_probe = Instant::now();
+    let system_enabled =
+        std::env::var_os("COUPLER_NO_SYSTEM").is_none_or(|v| v.is_empty() || v == "0");
+
+    let mut scaled = publish(
+        &d,
+        MatContext {
+            cfg: &cfg,
+            triggers: &triggers,
+            ovr,
+            brightness,
+            present: false,
+            name,
+            permission_error: None,
+        },
+    );
+
+    loop {
+        if system_enabled && cfg.enabled && live.is_none() && Instant::now() >= next_probe {
+            match find(sys) {
+                Some((node, _, found_name)) => {
+                    name = found_name;
+                    match open_rw(&node) {
+                        Ok(fd) => match init_device(&fd) {
+                            Ok(light_ctrl) => {
+                                eprintln!(
+                                    "coupler: lighting {found_name} at {} (ctrl 0x{light_ctrl:02x})",
+                                    node.display()
+                                );
+                                perm_error = None;
+                                live = Some(LiveMat {
+                                    fd,
+                                    node,
+                                    light_ctrl,
+                                    last_keepalive: Instant::now() - KEEPALIVE,
+                                    last_sent: None,
+                                });
+                                scaled = publish(
+                                    &d,
+                                    MatContext {
+                                        cfg: &cfg,
+                                        triggers: &triggers,
+                                        ovr,
+                                        brightness,
+                                        present: true,
+                                        name,
+                                        permission_error: None,
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!("coupler: mm700 init {}: {e}", node.display());
+                                next_probe = Instant::now() + Duration::from_secs(10);
+                                scaled = publish(
+                                    &d,
+                                    MatContext {
+                                        cfg: &cfg,
+                                        triggers: &triggers,
+                                        ovr,
+                                        brightness,
+                                        present: false,
+                                        name,
+                                        permission_error: Some(format!("MM700 init failed: {e}")),
+                                    },
+                                );
+                            }
+                        },
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                            let msg = format!(
+                                "no write permission on {} (install 62-coupler-mm700.rules)",
+                                node.display()
+                            );
+                            if perm_error.as_deref() != Some(msg.as_str()) {
+                                eprintln!("coupler: {msg}");
+                                perm_error = Some(msg.clone());
+                            }
+                            next_probe = Instant::now() + Duration::from_secs(10);
+                            scaled = publish(
+                                &d,
+                                MatContext {
+                                    cfg: &cfg,
+                                    triggers: &triggers,
+                                    ovr,
+                                    brightness,
+                                    present: false,
+                                    name,
+                                    permission_error: Some(msg),
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("coupler: {}: {e}", node.display());
+                            next_probe = Instant::now() + Duration::from_secs(10);
+                        }
+                    }
+                }
+                None => {
+                    perm_error = None;
+                    next_probe = Instant::now() + Duration::from_secs(60);
+                    scaled = publish(
+                        &d,
+                        MatContext {
+                            cfg: &cfg,
+                            triggers: &triggers,
+                            ovr,
+                            brightness,
+                            present: false,
+                            name,
+                            permission_error: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        if let Some(m) = live.as_mut() {
+            let need_send = m.last_sent != Some(scaled) || m.last_keepalive.elapsed() >= KEEPALIVE;
+            if need_send {
+                match send_frame(&m.fd, m.light_ctrl, scaled) {
+                    Ok(()) => {
+                        m.last_sent = Some(scaled);
+                        m.last_keepalive = Instant::now();
+                    }
+                    Err(e) => {
+                        eprintln!("coupler: mm700 {} disconnected: {e}", m.node.display());
+                        live = None;
+                        next_probe = Instant::now() + Duration::from_secs(2);
+                        scaled = publish(
+                            &d,
+                            MatContext {
+                                cfg: &cfg,
+                                triggers: &triggers,
+                                ovr,
+                                brightness,
+                                present: false,
+                                name,
+                                permission_error: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let wait = if !system_enabled || !cfg.enabled {
+            Duration::from_secs(3600)
+        } else if let Some(m) = &live {
+            KEEPALIVE
+                .saturating_sub(m.last_keepalive.elapsed())
+                .max(Duration::from_millis(200))
+        } else {
+            next_probe
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(5))
+        };
+
+        // Check /dev hotplug non-blockingly when unplugged.
+        if system_enabled
+            && cfg.enabled
+            && live.is_none()
+            && let Some(i) = &ino
+            && i.wait(Some(Duration::ZERO))
+                .is_ok_and(|evs| !evs.is_empty())
+        {
+            next_probe = Instant::now();
+        }
+
+        match rx.recv_timeout(wait) {
+            Ok(Cmd::Action(action, reply)) => {
+                let msg = match action {
+                    MatAction::Auto => {
+                        ovr = MatOverride::Auto;
+                        "mat auto".to_string()
+                    }
+                    MatAction::Off => {
+                        ovr = MatOverride::Off;
+                        "mat off".to_string()
+                    }
+                    MatAction::Color(rgb) => {
+                        ovr = if rgb.is_off() {
+                            MatOverride::Off
+                        } else {
+                            MatOverride::Solid(rgb)
+                        };
+                        format!("mat {}", rgb.hex())
+                    }
+                    MatAction::Brightness(b) => {
+                        brightness = b.min(100);
+                        format!("mat brightness {brightness}%")
+                    }
+                };
+                scaled = publish(
+                    &d,
+                    MatContext {
+                        cfg: &cfg,
+                        triggers: &triggers,
+                        ovr,
+                        brightness,
+                        present: live.is_some(),
+                        name,
+                        permission_error: perm_error.clone(),
+                    },
+                );
+                let _ = reply.send(Ok(msg));
+            }
+            Ok(Cmd::Triggers(next)) => {
+                if triggers != next {
+                    triggers = next;
+                    scaled = publish(
+                        &d,
+                        MatContext {
+                            cfg: &cfg,
+                            triggers: &triggers,
+                            ovr,
+                            brightness,
+                            present: live.is_some(),
+                            name,
+                            permission_error: perm_error.clone(),
+                        },
+                    );
+                }
+            }
+            Ok(Cmd::Config(next_cfg)) => {
+                let was_enabled = cfg.enabled;
+                cfg = *next_cfg;
+                brightness = cfg.brightness;
+                if !cfg.enabled {
+                    live = None;
+                } else if !was_enabled {
+                    next_probe = Instant::now();
+                }
+                scaled = publish(
+                    &d,
+                    MatContext {
+                        cfg: &cfg,
+                        triggers: &triggers,
+                        ovr,
+                        brightness,
+                        present: live.is_some(),
+                        name,
+                        permission_error: perm_error.clone(),
+                    },
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}

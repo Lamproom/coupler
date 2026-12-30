@@ -1,9 +1,11 @@
-//! The lights following Logbook and Layover: one reader per lamp socket
-//! (`logbook bar`'s subscription, `layover`'s watch), each line turned into
-//! trigger names, and `coupler_core::follow` deciding what the lights do.
-//! A source is only read while the config names one of its triggers.
+//! The lights and doorway mat following Logbook, Layover, and Signal Box:
+//! one reader per lamp socket (`logbook bar`'s subscription, `layover`'s
+//! watch) plus an inotify watcher on `$XDG_RUNTIME_DIR/broker/asks`, each
+//! turned into trigger names. A source is read while either the lights config
+//! names one of its triggers or `[mat]` has `enabled = true` and `follow = true`.
 
-use crate::daemon::Shared;
+use crate::daemon::{Shared, update};
+use crate::notify::{self, Inotify};
 use coupler_core::follow::{self, Follow};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
@@ -37,16 +39,66 @@ fn source(name: &str) -> Option<(PathBuf, &'static str, TriggerParser)> {
     }
 }
 
-/// The sources the config's triggers name.
+/// The sources the config's triggers (or doorway mat follow mode) want.
 fn wanted(d: &Shared) -> BTreeSet<String> {
     let st = d.lock();
     let cfg = st.yard.config();
-    cfg.preset
+    let mut set: BTreeSet<String> = cfg
+        .preset
         .iter()
         .flat_map(|p| &p.when)
         .chain(&cfg.lights.off_when)
         .map(|t| follow::source(t).to_string())
-        .collect()
+        .collect();
+    if cfg.mat.enabled && cfg.mat.follow {
+        set.insert("logbook".into());
+        set.insert("layover".into());
+        set.insert("broker".into());
+    }
+    set
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: kill(pid, 0) checks process existence without sending a signal.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 || *libc::__errno_location() == libc::EPERM }
+}
+
+/// Zero-polling inotify watcher on `$XDG_RUNTIME_DIR/broker/asks` (falling back
+/// to watching `$XDG_RUNTIME_DIR/broker` when `asks` does not exist yet).
+fn broker_reader(d: Shared, tx: mpsc::Sender<(&'static str, BTreeSet<String>)>) {
+    let broker_dir = runtime().join("broker");
+    let asks_dir = broker_dir.join("asks");
+    let ino = match Inotify::new() {
+        Ok(i) => i,
+        Err(_) => return,
+    };
+    let mut watching_asks = false;
+    loop {
+        let seen = d.follow.generation();
+        if !wanted(&d).contains("broker") {
+            let _ = tx.send(("broker", BTreeSet::new()));
+            d.follow.wait_changed(seen);
+            continue;
+        }
+        if !watching_asks && asks_dir.is_dir() {
+            watching_asks = ino.add(&asks_dir, notify::CHANGES).is_ok();
+        } else if !watching_asks && broker_dir.is_dir() {
+            let _ = ino.add(&broker_dir, notify::CHANGES);
+        }
+        let active = follow::active_broker_asks(&asks_dir, coupler_core::now_ms(), pid_alive);
+        if tx.send(("broker", active)).is_err() {
+            return;
+        }
+        // Wait for directory changes (or periodic wake to drop expired ask files).
+        if watching_asks || broker_dir.is_dir() {
+            let _ = ino.wait(Some(Duration::from_secs(5)));
+        } else {
+            d.follow.wait_changed_timeout(seen, Duration::from_secs(5));
+        }
+    }
 }
 
 /// Reads one source for as long as the config wants it, parking when no
@@ -91,6 +143,10 @@ pub fn run(d: Shared) {
         let (d, tx) = (d.clone(), tx.clone());
         std::thread::spawn(move || reader(d, name, tx));
     }
+    {
+        let (d, tx) = (d.clone(), tx.clone());
+        std::thread::spawn(move || broker_reader(d, tx));
+    }
     drop(tx);
     let mut by_source: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut f = Follow::default();
@@ -100,6 +156,11 @@ pub fn run(d: Shared) {
         }
         by_source.insert(name, triggers);
         let active: BTreeSet<String> = by_source.values().flatten().cloned().collect();
+        d.mat_triggers(active.clone());
+        let sorted: Vec<String> = active.iter().cloned().collect();
+        update(&d, |y| {
+            y.set_active_triggers(sorted);
+        });
         let (cfg, lights) = {
             let st = d.lock();
             (st.yard.config().clone(), st.yard.lights())

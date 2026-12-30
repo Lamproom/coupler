@@ -12,6 +12,10 @@ _coupler() {
     'watch:every device or volume, then a line per change'
     'light:the key lights: on, off, toggle or a preset'
     'headset:the headset sidetone and EQ preset'
+    'mat:control the Corsair MM700 RGB doorway mat'
+    'camera:control V4L2 camera presets and controls'
+    'scene:list or run declarative desk scenes'
+    'open:open Desk Rig Studio window'
     'connect:connect a paired Bluetooth device'
     'disconnect:disconnect a Bluetooth device'
     'forget:remove a paired Bluetooth device from BlueZ'
@@ -44,6 +48,10 @@ _coupler() {
       elif [[ $words[3] == sidetone ]]; then
         _message 'level, 0 to 128'
       fi ;;
+    mat) _arguments '1:mode:(auto off crimson frost amber brightness)' '--json[JSON]' ;;
+    camera) _arguments '1:action:(reset set)' '--json[JSON]' ;;
+    scene) _arguments '1:scene:(ls)' '--json[JSON]' ;;
+    open) _arguments '--view[initial Studio view]:view:(rig scenes devices camera)' ;;
     log) _arguments '--since[how far back]:span:' '--limit[most lines]:number:' '--json[JSON]' ;;
     toggle|show) _arguments '--center[open at the middle of the bar]' '--tab[open on a tab]:tab:(devices drives lights pair log)' ;;
     bar) _arguments '--lights[the key lights lamp]:state:(on off)' '--drives[the removable drives lamp]' ;;

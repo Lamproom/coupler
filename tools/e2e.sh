@@ -63,6 +63,12 @@ cat > "$COUPLER_CONFIG_DIR/config.toml" <<CONF
 [headset]
 enabled = false
 
+[mat]
+enabled = false
+
+[camera]
+enabled = false
+
 [lights]
 default = "camera"
 
@@ -177,6 +183,14 @@ out=$("$bin" headset sidetone 129 2>&1 || true)
 echo "$out" | grep -q "sidetone is 0 to 128" || fail "129: $out"
 out=$("$bin" headset sidetone 64 2>&1 || true)
 echo "$out" | grep -q "no headset base station" || fail "no headset: $out"
+ok
+
+check "mat, camera, and scene CLI endpoints answer cleanly"
+"$bin" mat --json | grep -q '"override_mode"' || fail "$("$bin" mat --json)"
+"$bin" camera --json | grep -q '"present"' || fail "$("$bin" camera --json)"
+"$bin" scene --json | grep -q '"scenes"' || fail "$("$bin" scene --json)"
+out=$("$bin" scene nosuch 2>&1 || true)
+echo "$out" | grep -q "no scene called nosuch" || fail "unknown scene: $out"
 ok
 
 check "forgetting a device takes it away"

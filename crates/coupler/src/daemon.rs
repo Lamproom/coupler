@@ -91,6 +91,16 @@ pub struct State {
     session_locked: bool,
     /// Last unlock prompt broadcast.
     unlock_prompt: Option<coupler_core::drives::UnlockPrompt>,
+    /// Last doorway mat state broadcast.
+    mat: coupler_core::mm700::MatState,
+    /// Last camera state broadcast.
+    camera: coupler_core::camera::CameraState,
+    /// Last active scene name broadcast.
+    active_scene: Option<String>,
+    /// Last scene step results broadcast.
+    scene_results: Vec<coupler_core::model::SceneStepResult>,
+    /// Last active follow triggers broadcast.
+    active_triggers: Vec<String>,
     /// An [`update_soon`] is waiting to be sent.
     soon: bool,
     /// Whether the drawer is currently open (gates Telegraph pairing prompts).
@@ -108,6 +118,8 @@ pub struct Daemon {
     store: mpsc::Sender<StoreOp>,
     lights: mpsc::Sender<crate::lights::Cmd>,
     tuning: mpsc::Sender<crate::tuning::Cmd>,
+    mat: mpsc::Sender<crate::mm700::Cmd>,
+    camera: mpsc::Sender<crate::camera::Cmd>,
     pub follow: FollowSignal,
     /// Starts `coupler-board`; off in tests (`COUPLER_NO_BOARD=1`).
     board: bool,
@@ -124,6 +136,44 @@ impl Daemon {
     pub fn lights_cmd(&self, action: coupler_core::protocol::LightAction) {
         let (tx, _rx) = mpsc::channel();
         let _ = self.lights.send(crate::lights::Cmd::Apply(action, tx));
+    }
+
+    /// Asks the lights thread to carry out `action`, reporting back on `tx`.
+    pub fn lights_apply(
+        &self,
+        action: coupler_core::protocol::LightAction,
+        tx: mpsc::Sender<Result<String, String>>,
+    ) {
+        let _ = self.lights.send(crate::lights::Cmd::Apply(action, tx));
+    }
+
+    /// Forwards active follow triggers to the MM700 doorway mat thread.
+    pub fn mat_triggers(&self, triggers: std::collections::BTreeSet<String>) {
+        let _ = self.mat.send(crate::mm700::Cmd::Triggers(triggers));
+    }
+
+    /// Applies an MM700 action and waits for confirmation.
+    pub fn mat_apply(
+        &self,
+        action: coupler_core::mm700::MatAction,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.mat.send(crate::mm700::Cmd::Action(action, tx));
+        rx.recv_timeout(timeout)
+            .unwrap_or_else(|_| Err("the doorway mat did not answer in time".into()))
+    }
+
+    /// Applies a V4L2 camera action and waits for confirmation.
+    pub fn camera_apply(
+        &self,
+        action: coupler_core::camera::CameraAction,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.camera.send(crate::camera::Cmd::Apply(action, tx));
+        rx.recv_timeout(timeout)
+            .unwrap_or_else(|_| Err("the camera did not answer in time".into()))
     }
 
     /// Has the store keep what was set on the headset.
@@ -311,23 +361,45 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
     let changes = st.yard.refresh(now);
     if changes.is_empty() {
         // Nothing listed changed, but nearby devices, pairing prompts,
-        // adapter health, removable drives, lock state, or unlock prompt may have.
+        // adapter health, removable drives, lock state, unlock prompt, mat,
+        // camera, scenes, or active triggers may have.
         let pairing = st.yard.pairing();
         let adapter = st.yard.adapter_health().cloned();
         let volumes = st.yard.volumes().to_vec();
         let session_locked = st.yard.session_locked();
         let unlock_prompt = st.yard.unlock_prompt().cloned();
+        let mat = st.yard.mat().clone();
+        let camera = st.yard.camera().clone();
+        let active_scene = st.yard.active_scene().map(String::from);
+        let scene_results = st.yard.scene_results().to_vec();
+        let active_triggers = st.yard.active_triggers().to_vec();
         let pairing_changed = pairing != st.pairing;
         let adapter_changed = adapter != st.adapter;
         let volumes_changed = volumes != st.volumes;
         let lock_changed = session_locked != st.session_locked;
         let prompt_changed = unlock_prompt != st.unlock_prompt;
-        if pairing_changed || adapter_changed || volumes_changed || lock_changed || prompt_changed {
+        let rig_changed = mat != st.mat
+            || camera != st.camera
+            || active_scene != st.active_scene
+            || scene_results != st.scene_results
+            || active_triggers != st.active_triggers;
+        if pairing_changed
+            || adapter_changed
+            || volumes_changed
+            || lock_changed
+            || prompt_changed
+            || rig_changed
+        {
             st.pairing = pairing;
             st.adapter = adapter;
             st.volumes = volumes;
             st.session_locked = session_locked;
             st.unlock_prompt = unlock_prompt;
+            st.mat = mat;
+            st.camera = camera;
+            st.active_scene = active_scene;
+            st.scene_results = scene_results;
+            st.active_triggers = active_triggers;
             if volumes_changed {
                 emit_volume_watches(&mut st);
             }
@@ -340,6 +412,11 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
     st.volumes = st.yard.volumes().to_vec();
     st.session_locked = st.yard.session_locked();
     st.unlock_prompt = st.yard.unlock_prompt().cloned();
+    st.mat = st.yard.mat().clone();
+    st.camera = st.yard.camera().clone();
+    st.active_scene = st.yard.active_scene().map(String::from);
+    st.scene_results = st.yard.scene_results().to_vec();
+    st.active_triggers = st.yard.active_triggers().to_vec();
     emit_watches(&mut st, &changes);
     emit_volume_watches(&mut st);
     refresh(&mut st);
@@ -877,6 +954,54 @@ fn handle(d: Shared, stream: Stream) {
                 crate::drives::cancel_unlock(&d);
                 Reply::ok()
             }
+            Request::Open { view, session } => {
+                let _ = d.camera.send(crate::camera::Cmd::Refresh);
+                let mut st = d.lock();
+                to_board(&d, &mut st, Event::Open { view }, session);
+                Reply::ok()
+            }
+            Request::Mat { action } => match d.mat_apply(action, Duration::from_secs(5)) {
+                Ok(msg) => Reply {
+                    message: Some(msg),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(e),
+            },
+            Request::Camera { action } => match d.camera_apply(action, Duration::from_secs(6)) {
+                Ok(msg) => Reply {
+                    message: Some(msg),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(e),
+            },
+            Request::Scene { name } => match crate::scenes::run_scene(&d, &name) {
+                Ok((summary, _)) => Reply {
+                    message: Some(summary),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(e),
+            },
+            Request::SaveScene { scene } => match save_scene_file(&scene) {
+                Ok(()) => Reply {
+                    message: Some(format!("saved scene {}", scene.name)),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(e),
+            },
+            Request::DeleteScene { name } => match delete_scene_file(&name) {
+                Ok(()) => Reply {
+                    message: Some(format!("deleted scene {name}")),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(e),
+            },
+            Request::SaveCameraPreset { preset } => match save_camera_preset_file(&preset) {
+                Ok(()) => Reply {
+                    message: Some(format!("saved camera preset {}", preset.name)),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(e),
+            },
             Request::Connect { id } => connect(&d, &id, true),
             Request::Disconnect { id } => connect(&d, &id, false),
         };
@@ -891,7 +1016,7 @@ fn handle(d: Shared, stream: Stream) {
 
 /// Sets the headset's sidetone or EQ preset, waiting for the `tuning`
 /// thread.
-fn set_headset(d: &Shared, action: HeadsetAction) -> Result<String, String> {
+pub(crate) fn set_headset(d: &Shared, action: HeadsetAction) -> Result<String, String> {
     let asked = match action {
         HeadsetAction::Sidetone(v) => Tuning {
             sidetone: Some(v),
@@ -934,6 +1059,58 @@ fn save_preset(p: &coupler_core::config::Preset) -> Result<(), String> {
     std::fs::write(&tmp, out)
         .and_then(|_| std::fs::rename(&tmp, &file))
         .map_err(|e| format!("cannot write {}: {e}", file.display()))
+}
+
+fn rig_or_config_target() -> (std::path::PathBuf, Option<Config>) {
+    let rig = paths::rig_file();
+    if rig.exists() {
+        let base_text = std::fs::read_to_string(paths::config_file()).unwrap_or_default();
+        let base = Config::parse(&base_text).unwrap_or_default();
+        (std::fs::canonicalize(&rig).unwrap_or(rig), Some(base))
+    } else {
+        let link = paths::config_file();
+        (std::fs::canonicalize(&link).unwrap_or(link), None)
+    }
+}
+
+fn rewrite_toml_file(file: &std::path::Path, out: String) -> Result<(), String> {
+    if let Some(dir) = file.parent() {
+        let _ = paths::private_dir(dir);
+    }
+    let tmp = file.with_extension("toml.coupler-tmp");
+    std::fs::write(&tmp, out)
+        .and_then(|_| std::fs::rename(&tmp, file))
+        .map_err(|e| format!("cannot write {}: {e}", file.display()))
+}
+
+fn save_scene_file(scene: &coupler_core::config::Scene) -> Result<(), String> {
+    let (file, base) = rig_or_config_target();
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
+    };
+    let out = coupler_core::config_edit::save_scene(&text, scene, base.as_ref())?;
+    rewrite_toml_file(&file, out)
+}
+
+fn delete_scene_file(name: &str) -> Result<(), String> {
+    let (file, _) = rig_or_config_target();
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    let out = coupler_core::config_edit::delete_scene(&text, name)?;
+    rewrite_toml_file(&file, out)
+}
+
+fn save_camera_preset_file(preset: &coupler_core::config::CameraPreset) -> Result<(), String> {
+    let (file, base) = rig_or_config_target();
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
+    };
+    let out = coupler_core::config_edit::save_camera_preset(&text, preset, base.as_ref())?;
+    rewrite_toml_file(&file, out)
 }
 
 /// How often the history is pruned while the daemon runs.
@@ -1134,12 +1311,16 @@ fn watch_config(d: Shared) {
         return;
     };
     let file = paths::config_file();
+    let rig = paths::rig_file();
     let _ = paths::private_dir(&paths::config_dir());
     let mut dirs = vec![paths::config_dir()];
-    if let Ok(real) = std::fs::canonicalize(&file)
-        && let Some(parent) = real.parent()
-    {
-        dirs.push(parent.to_path_buf());
+    for p in [&file, &rig] {
+        if let Ok(real) = std::fs::canonicalize(p)
+            && let Some(parent) = real.parent()
+            && !dirs.iter().any(|x| x == parent)
+        {
+            dirs.push(parent.to_path_buf());
+        }
     }
     for dir in &dirs {
         let _ = ino.add(dir, crate::notify::CHANGES);
@@ -1148,17 +1329,30 @@ fn watch_config(d: Shared) {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut last = std::fs::read_to_string(&file).ok();
+    let rig_name = rig
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let read_pair = || {
+        (
+            std::fs::read_to_string(&file).ok(),
+            std::fs::read_to_string(&rig).ok(),
+        )
+    };
+    let mut last = read_pair();
     loop {
         let Ok(events) = ino.wait(None) else {
             return;
         };
-        if !events.iter().any(|e| e.name == name || e.name.is_empty()) {
+        if !events
+            .iter()
+            .any(|e| e.name == name || e.name == rig_name || e.name.is_empty())
+        {
             continue;
         }
         // Editors write in steps; read once they are done.
         std::thread::sleep(Duration::from_millis(200));
-        let now = std::fs::read_to_string(&file).ok();
+        let now = read_pair();
         if now == last {
             continue;
         }
@@ -1169,6 +1363,12 @@ fn watch_config(d: Shared) {
                 let _ = d
                     .lights
                     .send(crate::lights::Cmd::Config(Box::new(cfg.clone())));
+                let _ = d
+                    .mat
+                    .send(crate::mm700::Cmd::Config(Box::new(cfg.mat.clone())));
+                let _ = d
+                    .camera
+                    .send(crate::camera::Cmd::Config(Box::new(cfg.clone())));
                 update(&d, |y| y.set_config(cfg));
                 crate::drives::reload_config(&d);
                 d.follow.notify();
@@ -1244,6 +1444,8 @@ pub fn run() -> Result<i32> {
     let (store_tx, store_rx) = mpsc::channel::<StoreOp>();
     let (lights_tx, lights_rx) = mpsc::channel();
     let (tuning_tx, tuning_rx) = mpsc::channel();
+    let (mat_tx, mat_rx) = mpsc::channel();
+    let (camera_tx, camera_rx) = mpsc::channel();
     let board = std::env::var_os("COUPLER_NO_BOARD").is_none_or(|v| v.is_empty() || v == "0");
     let mut yard = Yard::new(cfg);
     match store.tuning(&headset::device_id()) {
@@ -1270,12 +1472,19 @@ pub fn run() -> Result<i32> {
             volumes: vec![],
             session_locked: false,
             unlock_prompt: None,
+            mat: Default::default(),
+            camera: Default::default(),
+            active_scene: None,
+            scene_results: vec![],
+            active_triggers: vec![],
             soon: false,
             board_visible: false,
         }),
         store: store_tx,
         lights: lights_tx,
         tuning: tuning_tx,
+        mat: mat_tx,
+        camera: camera_tx,
         follow: FollowSignal::new(),
         board,
     });
@@ -1300,6 +1509,14 @@ pub fn run() -> Result<i32> {
     {
         let d = d.clone();
         std::thread::spawn(move || crate::tuning::run(d, tuning_rx));
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || crate::mm700::run(d, mat_rx));
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || crate::camera::run(d, camera_rx));
     }
     if std::env::var_os("COUPLER_NO_SYSTEM").is_none_or(|v| v.is_empty() || v == "0") {
         let d1 = d.clone();
@@ -1349,11 +1566,15 @@ mod tests {
         let (store_tx, _store_rx) = mpsc::channel();
         let (lights_tx, _lights_rx) = mpsc::channel();
         let (tuning_tx, _tuning_rx) = mpsc::channel();
+        let (mat_tx, _mat_rx) = mpsc::channel();
+        let (camera_tx, _camera_rx) = mpsc::channel();
         Arc::new(Daemon {
             state: Mutex::new(tests::test_state()),
             store: store_tx,
             lights: lights_tx,
             tuning: tuning_tx,
+            mat: mat_tx,
+            camera: camera_tx,
             follow: FollowSignal::new(),
             board: false,
         })
@@ -1378,6 +1599,11 @@ mod tests {
             volumes: vec![],
             session_locked: false,
             unlock_prompt: None,
+            mat: Default::default(),
+            camera: Default::default(),
+            active_scene: None,
+            scene_results: vec![],
+            active_triggers: vec![],
             soon: false,
             board_visible: false,
         }

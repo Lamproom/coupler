@@ -1,5 +1,5 @@
 # fish completion for coupler
-set -l cmds devices ls volumes drives drive watch light headset connect disconnect forget trust log status doctor toggle show hide bar daemon restart
+set -l cmds devices ls volumes drives drive watch light headset mat camera scene open connect disconnect forget trust log status doctor toggle show hide bar daemon restart
 complete -c coupler -f
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a devices -d 'every device, its battery and connection'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a ls -d 'every device'
@@ -9,6 +9,10 @@ complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a drive -d 'moun
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a watch -d 'every device or volume, then a line per change'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a light -d 'the key lights'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a headset -d 'the headset sidetone and EQ preset'
+complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a mat -d 'control the Corsair MM700 RGB doorway mat'
+complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a camera -d 'control V4L2 camera presets and controls'
+complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a scene -d 'list or run declarative desk scenes'
+complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a open -d 'open Desk Rig Studio window'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a connect -d 'connect a paired Bluetooth device'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a disconnect -d 'disconnect a Bluetooth device'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a forget -d 'remove a paired Bluetooth device'
@@ -24,6 +28,11 @@ complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a restart -d 're
 complete -c coupler -n "__fish_seen_subcommand_from devices ls" -l kind -xa 'mouse headset keyboard controller lights other'
 complete -c coupler -n "__fish_seen_subcommand_from watch" -l kind -xa 'device volume'
 complete -c coupler -n "__fish_seen_subcommand_from devices ls volumes drives watch status log drive" -l json -d 'JSON'
+complete -c coupler -n "__fish_seen_subcommand_from mat camera scene" -l json -d 'JSON'
+complete -c coupler -n "__fish_seen_subcommand_from mat" -xa 'auto off crimson frost amber brightness'
+complete -c coupler -n "__fish_seen_subcommand_from camera" -xa 'reset set'
+complete -c coupler -n "__fish_seen_subcommand_from scene" -xa 'ls'
+complete -c coupler -n "__fish_seen_subcommand_from open" -l view -xa 'rig scenes devices camera'
 complete -c coupler -n "__fish_seen_subcommand_from drive" -a 'mount eject unlock lock handles'
 complete -c coupler -n "__fish_seen_subcommand_from light" -xa 'on off toggle status'
 complete -c coupler -n "__fish_seen_subcommand_from headset; and not __fish_seen_subcommand_from sidetone eq" -xa 'sidetone eq'

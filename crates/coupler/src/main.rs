@@ -2,6 +2,7 @@
 
 mod alerts;
 mod calls;
+mod camera;
 mod cli;
 mod daemon;
 mod dbus;
@@ -13,8 +14,10 @@ mod hci;
 mod hid;
 mod lights;
 mod lock_guard;
+mod mm700;
 mod notify;
 mod pair;
+mod scenes;
 mod system;
 mod tuning;
 
