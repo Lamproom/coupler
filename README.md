@@ -173,7 +173,8 @@ prints one object per line: every device once, then the device again each
 | `removed` | `true` on a device's last line, once you forget it or it is gone for good; left out otherwise. Since 0.7. |
 time it connects, disconnects, is renamed or its battery or charging
 changes, and runs until you stop it. A device seen for the first time gets
-a line too. `devices` starts the daemon if none is running (through
+a line too. When the daemon goes away it prints `{"daemon":"away"}`, with no
+`id`: forget what it said until every device comes again. `devices` starts the daemon if none is running (through
 `systemctl --user start coupler.service` when the unit is enabled);
 `watch` never does: it waits until the daemon is up, so a program that
 runs it as a child never ends up holding the daemon.

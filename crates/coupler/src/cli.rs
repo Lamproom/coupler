@@ -2,6 +2,7 @@
 
 use anyhow::{Result, anyhow};
 use coupler_core::config::Config;
+use coupler_core::drives::VolumeState;
 use coupler_core::model::{Device, Kind, Snapshot};
 use coupler_core::protocol::{Lamp, LightAction, Reply, Request, Session, SubKind};
 use coupler_core::store::Store;
@@ -10,7 +11,8 @@ use std::io::Write;
 use std::time::Duration;
 
 pub const HELP: &str = "\
-coupler: batteries, Bluetooth and key lights for waybar, with a lamp and a drawer
+coupler: batteries, Bluetooth, USB drives and key lights for your bar, with a
+lamp and a drawer
 
 Usage:
   coupler devices [--kind KIND] [--json]
@@ -37,8 +39,9 @@ Usage:
   coupler log [--since SPAN] [--limit N] [--json]
                                     connects and disconnects, newest first;
                                     SPAN is 45s, 30m, 2h, 1d or 2w
-  coupler status [--json]           the lamp, low batteries and the lights
-  coupler doctor [--json]           check config, daemon, Bluetooth and lights
+  coupler status [--json]           the lamp, low batteries, lights and drives
+  coupler doctor [--json]           check config, daemon, Bluetooth, lights and
+                                    drives
   coupler toggle [--center] [--tab TAB]
                                     open or close the drawer from the clicked lamp
   coupler show [--center] [--tab TAB] | hide
@@ -152,9 +155,9 @@ fn snapshot() -> Result<Snapshot> {
 }
 
 fn battery(d: &Device) -> String {
-    match (d.battery_percent, d.charging, d.hours_left) {
+    match (d.battery_percent, d.charging, d.left_words()) {
         (Some(p), Some(true), _) => format!("{p}% charging"),
-        (Some(p), _, Some(h)) => format!("{p}%, {} left", coupler_core::forecast::words(h)),
+        (Some(p), _, Some(left)) => format!("{p}%, {left}"),
         (Some(p), _, None) => format!("{p}%"),
         (None, _, _) => String::new(),
     }
@@ -227,10 +230,12 @@ fn watch(args: &[String]) -> Result<i32> {
     };
     let mut out = std::io::stdout().lock();
     let mut waiting = false;
+    let mut heard = false;
     loop {
         match coupler_core::protocol::subscribe_raw(sub_kind, None) {
             Ok(lines) => {
                 waiting = false;
+                heard = true;
                 for line in lines {
                     let Ok(line) = line else { break };
                     if json {
@@ -282,12 +287,26 @@ fn watch(args: &[String]) -> Result<i32> {
             }
             Err(_) => {}
         }
+        // Everything printed so far is out of date until it is back. No
+        // `id`, so a reader of devices or volumes passes over it.
+        if std::mem::take(&mut heard) && json {
+            writeln!(out, "{}", serde_json::json!({"daemon": "away"}))?;
+            out.flush()?;
+        }
         std::thread::sleep(Duration::from_secs(2));
     }
 }
 
 fn volumes(args: &[String]) -> Result<i32> {
-    let s = snapshot()?;
+    // Like `status`, this only reads: other programs run it to seed their
+    // own view, and must not start a daemon by asking.
+    let s = match send(&Request::Snapshot) {
+        Ok(r) => r.snapshot.map(|s| *s).unwrap_or_default(),
+        Err(_) if !coupler_core::transport::daemon_alive() => {
+            return Err(anyhow!("the Coupler daemon is not running"));
+        }
+        Err(e) => return Err(e),
+    };
     let mut out = std::io::stdout().lock();
     if flag(args, "--json") {
         let public: Vec<_> = s.volumes.iter().map(|v| v.public()).collect();
@@ -757,23 +776,7 @@ fn status(json: bool) -> Result<i32> {
     };
     let lamp = s.lamp.as_deref().and_then(|id| s.device(id));
     if json {
-        let public_drives: Vec<_> = s.volumes.iter().map(|v| v.public()).collect();
-        let v = serde_json::json!({
-            "level": s.level.as_str(),
-            "lamp": lamp.map(|d| d.public()),
-            "low": s.low(),
-            "connected": s.devices.iter().filter(|d| d.connected && d.kind != Kind::Lights).count(),
-            "bluetooth": s.bluetooth,
-            "lights": {
-                "configured": s.lights.configured,
-                "reachable": s.lights.reachable,
-                "on": s.lights.on,
-                "preset": s.lights.preset,
-            },
-            "drives": public_drives,
-            "flushing_drives": s.flushing_drives(),
-        });
-        println!("{}", serde_json::to_string_pretty(&v)?);
+        println!("{}", serde_json::to_string_pretty(&s.public_status())?);
         return Ok(0);
     }
     println!("{:<12}{}", "lamp", s.level.as_str());
@@ -801,14 +804,24 @@ fn status(json: bool) -> Result<i32> {
             }
         );
     }
+    for (i, v) in s.volumes.iter().enumerate() {
+        let mut what = format!("{} {}", v.label, v.state.label());
+        if let Some(mp) = &v.mount_point {
+            what.push_str(&format!(" at {mp}"));
+        }
+        if let Some(e) = v.error.as_ref().filter(|_| v.state == VolumeState::Error) {
+            what.push_str(&format!(": {e}"));
+        }
+        println!("{:<12}{what}", if i == 0 { "drives" } else { "" });
+    }
     Ok(0)
 }
 
 fn doctor(json: bool) -> Result<i32> {
     let mut checks = Vec::new();
     let cfg_path = paths::config_file();
+    let (cfg, err) = Config::load();
     if cfg_path.exists() {
-        let (_, err) = Config::load();
         match err {
             None => checks.push(("config", "ok", cfg_path.display().to_string())),
             Some(e) => checks.push(("config", "fail", e)),
@@ -882,8 +895,13 @@ fn doctor(json: bool) -> Result<i32> {
                         "link-role",
                         "warn",
                         format!(
-                            "{} is PERIPHERAL on Classic link (may stutter; run bt-force-central)",
-                            d.name
+                            "{} is PERIPHERAL on a Classic link (may stutter{})",
+                            d.name,
+                            if s.adapter.as_ref().is_some_and(|a| a.can_force_central) {
+                                "; run bt-force-central"
+                            } else {
+                                ""
+                            }
                         ),
                     ));
                 }
@@ -908,7 +926,34 @@ fn doctor(json: bool) -> Result<i32> {
         }
         Err(e) => checks.push(("daemon", "fail", format!("unreachable: {e}"))),
     }
-    // Removable-drive plumbing checks (pure filesystem/udev inspection).
+    match Store::open_read(&paths::db_file()) {
+        Ok(Some(_)) => checks.push(("history", "ok", paths::tilde(&paths::db_file()))),
+        Ok(None) => checks.push(("history", "info", "nothing recorded yet".into())),
+        Err(e) => checks.push(("history", "warn", format!("not kept: {e:#}"))),
+    }
+    if cfg.drives.enabled {
+        drive_checks(&mut checks);
+    }
+    let ok = !checks.iter().any(|(_, lvl, _)| *lvl == "fail");
+    if json {
+        let items: Vec<_> = checks
+            .iter()
+            .map(|(n, l, d)| serde_json::json!({ "name": n, "level": l, "detail": d }))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "ok": ok, "checks": items }))?
+        );
+    } else {
+        for (n, l, d) in &checks {
+            println!("{l:<4} {n}: {d}");
+        }
+    }
+    Ok(if ok { 0 } else { 1 })
+}
+
+/// What removable drives need from the system (files only).
+fn drive_checks(checks: &mut Vec<(&'static str, &'static str, String)>) {
     if std::path::Path::new("/etc/udev/rules.d/60-udisks2-media.rules").exists() {
         checks.push((
             "udisks2-media-rule",
@@ -918,8 +963,8 @@ fn doctor(json: bool) -> Result<i32> {
     } else {
         checks.push((
             "udisks2-media-rule",
-            "warn",
-            "missing /etc/udev/rules.d/60-udisks2-media.rules (drives may mount at /run/media instead of /media)".into(),
+            "info",
+            "optional 60-udisks2-media.rules not installed (drives mount under /run/media)".into(),
         ));
     }
     if std::path::Path::new("/etc/udev/rules.d/61-udisks2-bdi-limit.rules").exists() {
@@ -946,22 +991,6 @@ fn doctor(json: bool) -> Result<i32> {
             "udisks2 not found".into()
         },
     ));
-    let ok = !checks.iter().any(|(_, lvl, _)| *lvl == "fail");
-    if json {
-        let items: Vec<_> = checks
-            .iter()
-            .map(|(n, l, d)| serde_json::json!({ "name": n, "level": l, "detail": d }))
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({ "ok": ok, "checks": items }))?
-        );
-    } else {
-        for (n, l, d) in &checks {
-            println!("{l:<4} {n}: {d}");
-        }
-    }
-    Ok(if ok { 0 } else { 1 })
 }
 
 /// Asks the daemon to quit and waits until it is gone.
@@ -997,7 +1026,7 @@ fn systemd_owns() -> bool {
 }
 
 fn dev_build() -> bool {
-    std::env::var_os("COUPLER_RUNTIME_DIR").is_some_and(|d| !d.is_empty())
+    paths::private_runtime()
 }
 
 fn systemctl_quiet(verb: &str) -> bool {
@@ -1115,6 +1144,14 @@ fn daemon_answers() -> bool {
 /// Starts a daemon in its own session and waits until one answers.
 fn start_daemon() -> Result<()> {
     use std::os::unix::process::CommandExt;
+    // Another program's test run with a runtime folder of its own is not
+    // asking for a second daemon that mounts drives and switches lights.
+    if paths::private_runtime() && std::env::var_os("COUPLER_RUNTIME_DIR").is_none() {
+        return Err(anyhow!(
+            "no daemon at {}, and XDG_RUNTIME_DIR is not your session's (run `coupler daemon` to start one there)",
+            paths::socket_path().display()
+        ));
+    }
     let exe = paths::exe().ok_or_else(|| anyhow!("cannot find the coupler binary"))?;
     let log = paths::daemon_log();
     let spawn = || -> Result<std::process::Child> {

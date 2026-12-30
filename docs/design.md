@@ -256,13 +256,23 @@ when there is something to say, `message`:
 
 A `bar` subscriber gets its waybar line at once and again only when it
 changes. A `watch` subscriber gets each device's public JSON (the README's
-contract) once, then one line per change. A `board` subscriber gets the
+contract) once, then one line per change; with `kind` `volume` in the CLI
+it is each volume's. A `board` subscriber gets the
 snapshot at once and after every change, plus `show`, `toggle`, `hide` and
 `quit` events.
 
 The public JSON (`coupler devices --json`, `coupler watch --json`) has
 exactly `id`, `kind`, `name`, `connected`, `battery_percent`, `charging`
-and `hours_left` (added in 0.4); `Device::public` and the `public_shape` test hold it to that.
+and `hours_left` (added in 0.4), and `removed: true` (0.7) only on the last
+line of a device that is gone for good; `Device::public` and the
+`public_shape` test hold it to that. `coupler volumes --json` and
+`coupler watch --kind volume --json` have `id`, `label`, `device`, `uuid`,
+`fs_type`, `mount_point`, `size_bytes`, `used_bytes`, `read_only`,
+`encrypted`, `unlocked`, `state`, `blocker_count` and `removed`.
+`coupler status --json` has `level`, `lamp` (a device), `low`, `connected`,
+`bluetooth` (`null` when BlueZ is not running), `lights` (`configured`,
+`reachable`, `on`, `preset`), `drives` (volumes), `flushing_drives` and
+`drives_level` (0.7); the `public_drive_and_status_shapes` test holds both.
 Fields may be added, never renamed or removed.
 
 ## The lamp
@@ -270,6 +280,20 @@ Fields may be added, never renamed or removed.
 The devices lamp shows the connected device with the lowest battery that
 is not charging; with none, the one that is charging; with none at all, the
 Bluetooth glyph, crossed out while the adapter is off (class
+When its stream ends, `coupler watch --json` prints `{"daemon":"away"}`: a
+line with no `id`, after which everything printed before it is out of date
+until the daemon is back and every device is printed again.
+
+The daemon checks that the socket at its path is still its own. If
+something removed or replaced it, nobody can reach that daemon, so it exits
+with 1 and systemd starts one that can be reached.
+
+A program with a runtime folder of its own (`COUPLER_RUNTIME_DIR`, or an
+`XDG_RUNTIME_DIR` that is not the session's) never reaches the installed
+daemon. In the second case the CLI does not start one there either: it says
+so, because a test of another app is not asking for a second daemon that
+mounts drives. `coupler volumes`, `status` and `watch` never start one.
+
 `bluetooth-off`) or BlueZ or its adapter is missing (`bluetooth-missing`).
 Its level:
 
