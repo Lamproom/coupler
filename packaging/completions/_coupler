@@ -6,6 +6,8 @@ _coupler() {
   cmds=(
     'devices:every device, its battery and connection'
     'ls:every device (same as devices)'
+    'phones:Android phone reachability, screen, battery, and adb status'
+    'phone:mirror, claim, release, run, or restart adb for Android phones'
     'volumes:removable drives, SD cards, and LUKS volumes'
     'drives:removable drives (same as volumes)'
     'drive:mount, eject, unlock, lock, or inspect open handles'
@@ -36,8 +38,15 @@ _coupler() {
   case $words[2] in
     devices|ls) _arguments '--kind[only these kinds]:kind:(mouse headset keyboard controller lights other)' '--json[the public JSON]' ;;
     volumes|drives) _arguments '--json[JSON]' ;;
+    phones) _arguments '--refresh[probe phones now]' '--json[JSON]' ;;
+    phone)
+      if (( CURRENT == 3 )); then
+        _values 'action' mirror claim release run restart-adb
+      else
+        _arguments '--holder[lease holder name]:name:' '--pid[holder process id]:pid:' '--ttl[lease expiry span]:span:' '--force[override another holder]' '--json[JSON]'
+      fi ;;
     drive) _values 'action' mount eject unlock lock handles ;;
-    watch) _arguments '--kind[device or volume]:kind:(device volume)' '--json[JSON]' ;;
+    watch) _arguments '--kind[device, volume or phone]:kind:(device volume phone)' '--json[JSON]' ;;
     status) _arguments '--json[JSON]' ;;
     light) _values 'action' on off toggle status ;;
     headset)

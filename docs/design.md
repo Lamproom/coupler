@@ -522,6 +522,50 @@ daemon start are tracked without auto-mounting.
   second time (a bind mount, a btrfs subvolume), and announces "Safe to
   remove" only when clean and not lazy.
 
+## Android phones
+
+Coupler checks Android phone reachability using `adb` (preferring explicit
+`[phones] adb`, then `$ANDROID_HOME/platform-tools/adb`,
+`$ANDROID_SDK_ROOT/platform-tools/adb`, `~/Android/Sdk/platform-tools/adb`,
+and finally `PATH`). Set `[phones] adb` to the actual `adb` executable, not a
+wrapper script, because port-5037 ownership is verified via `/proc/<pid>/exe`.
+
+- **Non-destructive port-5037 guard (`phones.rs`):** reads `/proc/net/tcp`
+  and `/proc/net/tcp6` to find the process listening on TCP port `5037` and
+  resolves its executable from `/proc/<pid>/exe`. When a different `adb`
+  binary already owns port `5037`, Coupler records `adb_mismatch`, queries
+  through the running binary so it never drops active wireless sessions or
+  Appium runs, and offers `coupler phone restart-adb` (or a drawer button).
+- **Canonical serial folding:** wireless mDNS names
+  (`adb-<serial>-<suffix>._adb-tls-connect._tcp`) fold onto the same
+  physical phone as a USB appearance with the same hardware serial (or
+  `ro.serialno` for TCP `ip:port` targets). Ready wins over non-ready, USB
+  wins over Wi-Fi on ties, and the mDNS endpoint is kept.
+- **One-shot probe:** for each `device` target, Coupler runs a single
+  `adb shell` command reading model, Android release/API, `ro.serialno`,
+  battery/charging, and awake/locked/asleep screen state. Missing phones
+  with `wireless = true` or `address` report a VPN/Wireless debugging hint.
+- **Mirror:** `coupler phone mirror` (and the drawer's `Mirror` button)
+  launches `scrcpy` inside a transient `systemd-run --user --scope` unit
+  with `ADB` set to the active/preferred `adb` binary.
+- **Exclusive leases:** `coupler phone claim`, `release`, and `run` hold
+  in-memory leases keyed by `Phone::id` with optional TTL and holder PID.
+  Each lease carries the phone's identity (`hardware_serial` once known and
+  `phone_serial`), follows the physical phone across id or transport changes
+  (including address-only `[[phone]]` entries moving between Wi-Fi and USB),
+  rejects duplicate claims on the same device under another id, and keeps
+  previous ids as release aliases so callers holding an older id can still
+  release. Set `serial` on `[[phone]]` entries when known, because an
+  address-only entry that starts `Missing` has no hardware serial yet and
+  cannot be linked to an already-claimed USB row until it appears over Wi-Fi.
+  Leases are cleared if the daemon restarts (tokens are seeded from
+  the current epoch millisecond so stale guards cannot collide across restarts).
+  A manual `claim --holder X` (without `--pid`) allows `phone run --holder X`
+  to borrow the lease without overwriting its PID, token, or existing TTL;
+  claims recorded with `--pid` stay exclusive to that PID. Background probes
+  preserve leases; expired TTLs and dead/zombie PIDs are reaped on every
+  refresh and before every claim.
+
 ## Drawer
 
 A connected headset's card has a **Sidetone** slider (sent 250 ms after the

@@ -151,3 +151,19 @@ open_command = ["xdg-open"]
 # input = "yeti"
 # yeti_mute = false
 # agents_mute = true
+
+# Android phone reachability via adb (prefers $ANDROID_HOME/platform-tools/adb
+# and ~/Android/Sdk/platform-tools/adb over /usr/bin/adb). May also live in
+# ~/.config/coupler/rig.toml.
+# [phones]
+# enabled = true
+# poll_seconds = 15
+# # adb = "~/Android/Sdk/platform-tools/adb"  # real adb binary, not a wrapper script
+# # scrcpy = "scrcpy"
+# scrcpy_args = ["--stay-awake"]
+# # start_server = true   # unset: starts adb when [[phone]] is non-empty
+#
+# [[phone]]
+# name = "Pixel"
+# serial = "00000000000000"
+# wireless = true

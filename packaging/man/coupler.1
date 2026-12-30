@@ -1,4 +1,4 @@
-.TH COUPLER 1 "December 2026" "coupler 0.9.0" "User Commands"
+.TH COUPLER 1 "December 2026" "coupler 0.10.0" "User Commands"
 .SH NAME
 coupler \- batteries, Bluetooth, USB drives and key lights for your bar
 .SH SYNOPSIS
@@ -19,8 +19,22 @@ is the same. \fIKIND\fR is mouse, headset, keyboard, controller, lights or
 other, or several separated by commas. With \-\-json, an array of
 {id, kind, name, connected, battery_percent, charging, hours_left}.
 .TP
-.BR watch " [" \-\-kind " device|volume] [" \-\-json ]
-Every device (or removable volume), then a line per change, until interrupted.
+.BR phones " [" \-\-refresh "] [" \-\-json ]
+Android phone reachability, transport (USB, Wi-Fi, emulator), battery, screen
+state (unlocked, locked, asleep), active leases, and port 5037 adb server status.
+.TP
+.BR phone " <mirror|claim|release|run|restart-adb> ..."
+Controls tracked Android phones. \fBmirror\fR [\fIPHONE\fR] launches scrcpy
+with \fBADB\fR pinned to the active/preferred server. \fBclaim\fR \fIPHONE\fR
+\-\-holder \fINAME\fR [\-\-pid \fIPID\fR] [\-\-ttl \fISPAN\fR] [\-\-json]
+acquires an exclusive lease. \fBrelease\fR \fIPHONE\fR [\-\-holder \fINAME\fR]
+[\-\-force] releases it. \fBrun\fR \fIPHONE\fR [\-\-holder \fINAME\fR]
+[\-\-ttl \fISPAN\fR] \-\- \fICMD\fR [\fIARGS\fR...] holds a lease while running
+a command with ANDROID_SERIAL and ADB set. \fBrestart-adb\fR restarts port 5037
+using the preferred SDK adb binary.
+.TP
+.BR watch " [" \-\-kind " device|volume|phone] [" \-\-json ]
+Every device (or removable volume, or Android phone), then a line per change, until interrupted.
 With \-\-json a line without an id, {"daemon":"away"}, says the daemon went
 away: everything before it is out of date until the devices are printed again.
 Never starts a daemon.

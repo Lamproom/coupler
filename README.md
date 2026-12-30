@@ -359,6 +359,25 @@ Each light takes the level its role names in a preset (`key`, `fill` or
 Lights over their local HTTP API on port 9123, at fixed addresses, so give
 them DHCP reservations.
 
+## Android phones
+
+Coupler tracks Android phones reachable over USB or wireless `adb` (plus any
+configured `[[phone]]` rows in `config.toml` or `rig.toml`, even when offline).
+It prefers the Android SDK `adb` (`~/Android/Sdk/platform-tools/adb`) over
+`/usr/bin/adb`, detects port-5037 mismatches without killing an active server,
+and shows battery, screen state (`unlocked`, `locked`, `asleep`), action hints
+(VPN, USB prompt, asleep screen), and a one-click `Mirror` button (`scrcpy`).
+
+```sh
+coupler phones --refresh --json
+coupler phone mirror Pixel
+coupler phone claim Pixel --holder job-a --ttl 10m
+coupler phone run Pixel --holder job-a -- adb shell getprop ro.product.model
+coupler phone release Pixel --holder job-a
+coupler phone restart-adb
+coupler watch --kind phone --json
+```
+
 Restyle every drawer in the suite in `~/.config/bar-anchor/style.css`, or
 only Coupler's in `~/.config/coupler/style.css`.
 

@@ -3,7 +3,7 @@ _coupler() {
   local cur prev
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="devices ls volumes drives drive watch light headset mat camera scene open connect disconnect forget trust log status doctor toggle show hide bar daemon restart help --version"
+  local cmds="devices ls phones phone volumes drives drive watch light headset mat camera scene open connect disconnect forget trust log status doctor toggle show hide bar daemon restart help --version"
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=($(compgen -W "$cmds" -- "$cur"))
     return
@@ -16,6 +16,13 @@ _coupler() {
         COMPREPLY=($(compgen -W "--kind --json" -- "$cur"))
       fi ;;
     volumes|drives) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
+    phones) COMPREPLY=($(compgen -W "--refresh --json" -- "$cur")) ;;
+    phone)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=($(compgen -W "mirror claim release run restart-adb" -- "$cur"))
+      else
+        COMPREPLY=($(compgen -W "--holder --pid --ttl --force --json" -- "$cur"))
+      fi ;;
     drive)
       if [[ $COMP_CWORD -eq 2 ]]; then
         COMPREPLY=($(compgen -W "mount eject unlock lock handles" -- "$cur"))
@@ -24,7 +31,7 @@ _coupler() {
       fi ;;
     watch)
       if [[ $prev == --kind ]]; then
-        COMPREPLY=($(compgen -W "device volume" -- "$cur"))
+        COMPREPLY=($(compgen -W "device volume phone" -- "$cur"))
       else
         COMPREPLY=($(compgen -W "--kind --json" -- "$cur"))
       fi ;;
