@@ -7,6 +7,7 @@
 //! dates, wear) read these tables, so they start from day one. The schema
 //! has a version (`PRAGMA user_version`) and grows by migrations.
 
+use crate::headset::Tuning;
 use crate::model::Device;
 use crate::yard::Change;
 use anyhow::{Context, Result};
@@ -49,6 +50,13 @@ CREATE TABLE alerts (
 CREATE TABLE wear_reported (
   device  TEXT PRIMARY KEY,
   at      INTEGER NOT NULL
+);
+",
+    "
+CREATE TABLE tuning (
+  device    TEXT PRIMARY KEY,
+  sidetone  INTEGER,
+  eq        INTEGER
 );
 ",
 ];
@@ -252,6 +260,31 @@ impl Store {
         Ok(())
     }
 
+    /// The sidetone and EQ preset last set on a headset.
+    pub fn tuning(&self, device: &str) -> Result<Tuning> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .prepare_cached("SELECT sidetone, eq FROM tuning WHERE device = ?1")?
+            .query_row(params![device], |r| {
+                Ok(Tuning {
+                    sidetone: r.get(0)?,
+                    eq: r.get(1)?,
+                })
+            })
+            .optional()?
+            .unwrap_or_default()
+            .valid())
+    }
+
+    pub fn set_tuning(&self, device: &str, t: Tuning) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO tuning (device, sidetone, eq) VALUES (?1, ?2, ?3)",
+            params![device, t.sidetone, t.eq],
+        )?;
+        Ok(())
+    }
+
     /// A device's wear over the last months, if it is wearing.
     pub fn wear(&self, device: &str, now: u64) -> Result<Option<crate::forecast::Wear>> {
         let since = now.saturating_sub(crate::forecast::WEAR_SPAN_MS);
@@ -420,6 +453,33 @@ mod tests {
         assert_eq!(s.alerted("bt:aa").unwrap(), Some(24));
         s.set_alerted("bt:aa", None).unwrap();
         assert_eq!(s.alerted("bt:aa").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tuning_survives_a_restart() {
+        let d = dir("tuning");
+        let path = d.join("h.db");
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.tuning("hid:x").unwrap(), Tuning::default());
+        let t = Tuning {
+            sidetone: Some(64),
+            eq: None,
+        };
+        s.set_tuning("hid:x", t).unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.tuning("hid:x").unwrap(), t);
+        // Out of range in the file is unknown, never shown or sent.
+        s.set_tuning(
+            "hid:x",
+            Tuning {
+                sidetone: Some(200),
+                eq: Some(9),
+            },
+        )
+        .unwrap();
+        assert_eq!(s.tuning("hid:x").unwrap(), Tuning::default());
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -120,6 +120,25 @@ headset: it is listed as not connected, without a battery, until a report
 comes. `[headset]` applies as soon as the config is saved; with
 `enabled = false` nothing is read or asked.
 
+Sidetone and the EQ preset are set by running `headsetcontrol -d
+1038:<product> -o json -s LEVEL -p SLOT` (`tuning.rs`). It has a thread of
+its own and one run at a time, with 5 seconds each. A change waits 200 ms for
+a newer one (1 second at most), so a dragged slider is one write to the base
+station's flash, and everyone who asked hears what was set. The report's
+`actions` say whether it worked: `headsetcontrol` exits 0 either way. Nothing
+runs unless the headset is on and linked.
+
+Sidetone is 0 to 128 and the headset plays four steps of it: 0 off, 1 to 42
+low, 43 to 85 medium, above that high. The EQ slots are the base station's
+own: 0 flat, 1 bass boost, 2 focus, 3 smiley. The headset reports neither
+back, so the store keeps what Coupler last set, and the snapshot has it as
+the headset's `tuning` (`sidetone`, `eq`, each left out until it was set
+once). A change made on the base station does not show. The base saves both,
+so Coupler sets nothing at start or when the headset connects. Without
+`headsetcontrol` on the daemon's `PATH` there is no `tuning`, the drawer
+leaves the controls out and `coupler doctor` says why; Coupler looks again
+each time the drawer opens.
+
 No base station: the reader waits on inotify for `/dev` and starts when
 one appears. A read error (the base unplugged) closes the node and goes
 back to waiting. The headset is listed as `hid:1038:12e0` once a base has
@@ -243,6 +262,7 @@ when there is something to say, `message`:
 | `toggle`, `show` | `anchor`, `session` | `ok` |
 | `hide` | | `ok` |
 | `light` | `action`: `on`, `off`, `toggle`, `{"preset":"NAME"}` or `{"custom":{"key":36,...}}` | `ok` and a `message` |
+| `headset` | `action`: `{"sidetone":0..128}` or `{"eq":0..3}` | `ok` and a `message` with what was set, or why not |
 | `connect`, `disconnect` | `id` (`bt:...`) | `ok` and a `message` once BlueZ answers |
 | `discover` | `on` | `ok` once discovery is on (or off) |
 | `pair` | `address`, `auto_trust` (default `true`) | `ok` once paired, optionally trusted, and connected (up to 100 s) |
@@ -341,6 +361,7 @@ SQLite in WAL mode at `~/.local/state/coupler/history.db`, migrated by
   notification this discharge, and the percent they sent it at.
 - `wear_reported` (version 3): the devices whose wear `wear_command` has
   reported.
+- `tuning` (version 4): the sidetone and EQ preset last set on the headset.
 
 Lights are not recorded. Rows older than `[history] keep_days` (400) are
 pruned at start and once a day. The store has its own thread; the daemon
@@ -461,6 +482,11 @@ daemon start are tracked without auto-mounting.
   remove" only when clean and not lazy.
 
 ## Drawer
+
+A connected headset's card has a **Sidetone** slider (sent 250 ms after the
+last move) and its four EQ presets. As on the Lights tab, the list is not
+rebuilt for 3 seconds after a move. The wheel scrolls the list, never the
+slider.
 
 Tabs Devices, Drives, Lights, Pair and Log. Keys: `j`/`k` and the arrows move,
 `Enter` activates the selected row (Connect or Disconnect a Bluetooth device,

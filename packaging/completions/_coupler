@@ -11,6 +11,7 @@ _coupler() {
     'drive:mount, eject, unlock, lock, or inspect open handles'
     'watch:every device or volume, then a line per change'
     'light:the key lights: on, off, toggle or a preset'
+    'headset:the headset sidetone and EQ preset'
     'connect:connect a paired Bluetooth device'
     'disconnect:disconnect a Bluetooth device'
     'forget:remove a paired Bluetooth device from BlueZ'
@@ -35,6 +36,14 @@ _coupler() {
     watch) _arguments '--kind[device or volume]:kind:(device volume)' '--json[JSON]' ;;
     status) _arguments '--json[JSON]' ;;
     light) _values 'action' on off toggle status ;;
+    headset)
+      if (( CURRENT == 3 )); then
+        _values 'setting' sidetone eq
+      elif [[ $words[3] == eq ]]; then
+        _values 'preset' flat bass focus smiley
+      elif [[ $words[3] == sidetone ]]; then
+        _message 'level, 0 to 128'
+      fi ;;
     log) _arguments '--since[how far back]:span:' '--limit[most lines]:number:' '--json[JSON]' ;;
     toggle|show) _arguments '--center[open at the middle of the bar]' '--tab[open on a tab]:tab:(devices drives lights pair log)' ;;
     bar) _arguments '--lights[the key lights lamp]:state:(on off)' '--drives[the removable drives lamp]' ;;

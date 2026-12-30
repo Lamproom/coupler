@@ -16,6 +16,7 @@ mod lock_guard;
 mod notify;
 mod pair;
 mod system;
+mod tuning;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -6,13 +6,17 @@
 //!   goes out to the subscribers at once (bar lines, drawer snapshots,
 //!   `coupler watch` lines) and to the store thread.
 //! - `system`: BlueZ and UPower signals. `hid`: the headset's base station.
-//!   `lights`: the key lights. A config watch rereads the config.
+//!   `lights`: the key lights. `tuning`: the headset's sidetone and EQ. A
+//!   config watch rereads the config.
 //! - The drawer process (`coupler-board`) is started when it is first
 //!   needed.
 
 use anyhow::Result;
 use coupler_core::config::Config;
-use coupler_core::protocol::{Event, Lamp, Reply, Request, Session, SubKind};
+use coupler_core::headset::{self, Tuning};
+use coupler_core::protocol::{
+    Event, HEADSET_WAIT, HeadsetAction, Lamp, Reply, Request, Session, SubKind,
+};
 use coupler_core::store::Store;
 use coupler_core::transport::{Listener, Stream};
 use coupler_core::yard::{Change, Yard};
@@ -103,6 +107,7 @@ pub struct Daemon {
     state: Mutex<State>,
     store: mpsc::Sender<StoreOp>,
     lights: mpsc::Sender<crate::lights::Cmd>,
+    tuning: mpsc::Sender<crate::tuning::Cmd>,
     pub follow: FollowSignal,
     /// Starts `coupler-board`; off in tests (`COUPLER_NO_BOARD=1`).
     board: bool,
@@ -120,9 +125,17 @@ impl Daemon {
         let (tx, _rx) = mpsc::channel();
         let _ = self.lights.send(crate::lights::Cmd::Apply(action, tx));
     }
+
+    /// Has the store keep what was set on the headset.
+    pub fn keep_tuning(&self, t: Tuning) {
+        let _ = self.store.send(StoreOp::Tuning(t));
+    }
 }
 
-struct StoreOp(Vec<Change>, u64);
+enum StoreOp {
+    Changes(Vec<Change>, u64),
+    Tuning(Tuning),
+}
 
 fn send_line(s: &mut Stream, line: &str) -> bool {
     s.write_all(line.as_bytes())
@@ -330,7 +343,7 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
     emit_watches(&mut st, &changes);
     emit_volume_watches(&mut st);
     refresh(&mut st);
-    let _ = d.store.send(StoreOp(changes, now));
+    let _ = d.store.send(StoreOp::Changes(changes, now));
 }
 
 /// Sends each bar its line (when it changed) and the drawer a snapshot (when
@@ -677,6 +690,13 @@ fn handle(d: Shared, stream: Stream) {
                     Err(_) => Reply::err("the lights did not answer in time"),
                 }
             }
+            Request::Headset { action } => match set_headset(&d, action) {
+                Ok(what) => Reply {
+                    message: Some(what),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(e),
+            },
             Request::SavePreset { preset } => match save_preset(&preset) {
                 Ok(()) => {
                     // The lights are on it now.
@@ -780,6 +800,7 @@ fn handle(d: Shared, stream: Stream) {
                 }
                 if open {
                     crate::drives::refresh_usage(&d);
+                    let _ = d.tuning.send(crate::tuning::Cmd::Look);
                 }
                 Reply::ok()
             }
@@ -868,6 +889,32 @@ fn handle(d: Shared, stream: Stream) {
     }
 }
 
+/// Sets the headset's sidetone or EQ preset, waiting for the `tuning`
+/// thread.
+fn set_headset(d: &Shared, action: HeadsetAction) -> Result<String, String> {
+    let asked = match action {
+        HeadsetAction::Sidetone(v) => Tuning {
+            sidetone: Some(v),
+            ..Default::default()
+        },
+        HeadsetAction::Eq(slot) => Tuning {
+            eq: Some(slot),
+            ..Default::default()
+        },
+    };
+    if asked.valid() != asked {
+        return Err(format!(
+            "sidetone is 0 to {}, an EQ preset 0 to {}",
+            headset::SIDETONE_MAX,
+            headset::EQ_PRESETS.len() - 1
+        ));
+    }
+    let (tx, rx) = mpsc::channel();
+    let _ = d.tuning.send(crate::tuning::Cmd::Set(action, tx));
+    rx.recv_timeout(HEADSET_WAIT)
+        .unwrap_or_else(|_| Err("the headset did not answer in time".into()))
+}
+
 /// Writes a preset into config.toml, keeping its comments. A stowed
 /// symlink stays a symlink: the file it points at is rewritten (through a
 /// temporary file beside it). The config watch applies it.
@@ -929,7 +976,12 @@ fn store_thread(d: Shared, store: Store, rx: mpsc::Receiver<StoreOp>) {
     loop {
         let wait = next_prune.saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
-            Ok(StoreOp(changes, now)) => {
+            Ok(StoreOp::Tuning(t)) => {
+                if let Err(e) = store.set_tuning(&headset::device_id(), t) {
+                    eprintln!("coupler: history: {e:#}");
+                }
+            }
+            Ok(StoreOp::Changes(changes, now)) => {
                 let r = store.record(&changes, now);
                 let ids: Vec<String> = changes
                     .iter()
@@ -1191,8 +1243,13 @@ pub fn run() -> Result<i32> {
     let store = open_store(cfg.history.keep_days as u64 * 86_400_000)?;
     let (store_tx, store_rx) = mpsc::channel::<StoreOp>();
     let (lights_tx, lights_rx) = mpsc::channel();
+    let (tuning_tx, tuning_rx) = mpsc::channel();
     let board = std::env::var_os("COUPLER_NO_BOARD").is_none_or(|v| v.is_empty() || v == "0");
     let mut yard = Yard::new(cfg);
+    match store.tuning(&headset::device_id()) {
+        Ok(t) => yard.set_tuning(t),
+        Err(e) => eprintln!("coupler: history: {e:#}"),
+    }
     yard.refresh(now_ms());
     let d: Shared = Arc::new(Daemon {
         state: Mutex::new(State {
@@ -1218,6 +1275,7 @@ pub fn run() -> Result<i32> {
         }),
         store: store_tx,
         lights: lights_tx,
+        tuning: tuning_tx,
         follow: FollowSignal::new(),
         board,
     });
@@ -1238,6 +1296,10 @@ pub fn run() -> Result<i32> {
     {
         let d = d.clone();
         std::thread::spawn(move || crate::lights::run(d, lights_rx));
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || crate::tuning::run(d, tuning_rx));
     }
     if std::env::var_os("COUPLER_NO_SYSTEM").is_none_or(|v| v.is_empty() || v == "0") {
         let d1 = d.clone();
@@ -1286,10 +1348,12 @@ mod tests {
     pub(crate) fn test_shared() -> Shared {
         let (store_tx, _store_rx) = mpsc::channel();
         let (lights_tx, _lights_rx) = mpsc::channel();
+        let (tuning_tx, _tuning_rx) = mpsc::channel();
         Arc::new(Daemon {
             state: Mutex::new(tests::test_state()),
             store: store_tx,
             lights: lights_tx,
+            tuning: tuning_tx,
             follow: FollowSignal::new(),
             board: false,
         })

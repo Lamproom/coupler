@@ -9,6 +9,13 @@
 //!
 //! The layout follows HeadsetControl's `steelseries_arctis_nova_pro_wireless.c`
 //! and was checked against Nate's base station on 17 Dec 2026.
+//!
+//! Sidetone and the equalizer preset are set by running `headsetcontrol`,
+//! which knows the write side of the protocol and saves the setting in the
+//! base. This headset cannot report either back, so what Coupler shows is
+//! what it last set ([`Tuning`]).
+
+use serde::{Deserialize, Serialize};
 
 /// SteelSeries.
 pub const VENDOR: u16 = 0x1038;
@@ -61,9 +68,9 @@ pub fn parse(report: &[u8]) -> Option<Reading> {
     })
 }
 
-/// The base station's name, when a hidraw node's `device/uevent` is its
-/// status interface.
-pub fn matches_uevent(uevent: &str) -> Option<&'static str> {
+/// The base station's product id and name, when a hidraw node's
+/// `device/uevent` is its status interface.
+pub fn matches_uevent(uevent: &str) -> Option<(u16, &'static str)> {
     let mut id = None;
     let mut phys = None;
     for line in uevent.lines() {
@@ -81,10 +88,100 @@ pub fn matches_uevent(uevent: &str) -> Option<&'static str> {
     if vendor != VENDOR as u32 || !phys?.ends_with(&format!("/{INTERFACE}")) {
         return None;
     }
-    PRODUCTS
-        .iter()
-        .find(|(p, _)| *p as u32 == product)
-        .map(|(_, name)| *name)
+    PRODUCTS.iter().find(|(p, _)| *p as u32 == product).copied()
+}
+
+/// `headsetcontrol`'s sidetone scale tops out here.
+pub const SIDETONE_MAX: u8 = 128;
+
+/// The base station's own equalizer presets, by slot: the word the CLI
+/// takes and the name on the base's screen. (Slot 4 is its custom curve.)
+pub const EQ_PRESETS: [(&str, &str); 4] = [
+    ("flat", "Flat"),
+    ("bass", "Bass Boost"),
+    ("focus", "Focus"),
+    ("smiley", "Smiley"),
+];
+
+/// What Coupler last set on the headset; `None` for what it never set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Tuning {
+    /// 0 to [`SIDETONE_MAX`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidetone: Option<u8>,
+    /// A slot of [`EQ_PRESETS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq: Option<u8>,
+}
+
+impl Tuning {
+    /// Without values this headset does not have (from a damaged history).
+    pub fn valid(self) -> Tuning {
+        Tuning {
+            sidetone: self.sidetone.filter(|v| *v <= SIDETONE_MAX),
+            eq: self.eq.filter(|s| (*s as usize) < EQ_PRESETS.len()),
+        }
+    }
+}
+
+/// The step the headset really plays for a sidetone level: it has four, and
+/// `headsetcontrol` maps its 0 to 128 onto them.
+pub fn sidetone_step(level: u8) -> &'static str {
+    match level {
+        0 => "off",
+        1..=42 => "low",
+        43..=85 => "medium",
+        _ => "high",
+    }
+}
+
+/// `64 (medium)`.
+pub fn sidetone_words(level: u8) -> String {
+    format!("{level} ({})", sidetone_step(level))
+}
+
+/// `focus (2)`.
+pub fn eq_words(slot: u8) -> String {
+    match EQ_PRESETS.get(slot as usize) {
+        Some((word, _)) => format!("{word} ({slot})"),
+        None => slot.to_string(),
+    }
+}
+
+pub fn parse_sidetone(s: &str) -> Result<u8, String> {
+    s.parse()
+        .ok()
+        .filter(|v| *v <= SIDETONE_MAX)
+        .ok_or_else(|| format!("sidetone is 0 to {SIDETONE_MAX}, not `{s}`"))
+}
+
+/// An equalizer slot by number or name.
+pub fn parse_eq(s: &str) -> Result<u8, String> {
+    (0..EQ_PRESETS.len() as u8)
+        .find(|i| s == i.to_string() || s.eq_ignore_ascii_case(EQ_PRESETS[*i as usize].0))
+        .ok_or_else(|| {
+            let names: Vec<&str> = EQ_PRESETS.iter().map(|(w, _)| *w).collect();
+            format!("no EQ preset `{s}`: use 0 to 3, or {}", names.join(", "))
+        })
+}
+
+/// Whether `headsetcontrol -o json` carried out the action `capability`
+/// (`CAP_SIDETONE`). It exits 0 even when the headset refused, so only its
+/// report says.
+pub fn action_result(json: &str, capability: &str) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_str(json)
+        .map_err(|_| "headsetcontrol gave an answer Coupler cannot read".to_string())?;
+    let action = v["actions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|a| a["capability"] == capability))
+        .ok_or("headsetcontrol did not find the headset")?;
+    if action["status"] == "success" {
+        return Ok(());
+    }
+    Err(match action["error_message"].as_str() {
+        Some(e) => format!("headsetcontrol: {}", crate::sources::clean(e)),
+        None => "headsetcontrol could not set it".into(),
+    })
 }
 
 /// The id the headset has in the public JSON.
@@ -155,11 +252,45 @@ mod tests {
     #[test]
     fn finds_the_status_interface() {
         let base = "DRIVER=hid-generic\nHID_ID=0003:00001038:000012E0\nHID_NAME=SteelSeries Arctis Nova Pro Wireless\nHID_PHYS=usb-0000:0a:00.0-2.1.1.4.4.4/input4\nHID_UNIQ=\nMODALIAS=hid:b0003g0001v00001038p000012E0\n";
-        assert_eq!(matches_uevent(base), Some("Arctis Nova Pro"));
+        assert_eq!(matches_uevent(base), Some((0x12e0, "Arctis Nova Pro")));
         let other_iface = base.replace("/input4", "/input3");
         assert_eq!(matches_uevent(&other_iface), None);
         let mouse = "HID_ID=0005:0000046D:0000B034\nHID_PHYS=20:e1:5d:b2:0a:65\n";
         assert_eq!(matches_uevent(mouse), None);
         assert_eq!(device_id(), "hid:1038:12e0");
+    }
+
+    #[test]
+    fn sidetone_and_eq_words() {
+        assert_eq!(parse_sidetone("0"), Ok(0));
+        assert_eq!(parse_sidetone("128"), Ok(128));
+        for bad in ["129", "300", "-1", "loud", ""] {
+            assert!(parse_sidetone(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_eq("0"), Ok(0));
+        assert_eq!(parse_eq("bass"), Ok(1));
+        assert_eq!(parse_eq("Focus"), Ok(2));
+        assert_eq!(parse_eq("3"), Ok(3));
+        // Slot 4 is the custom curve, not a preset.
+        for bad in ["4", "voice", ""] {
+            assert!(parse_eq(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `headsetcontrol` 4.4.0 exits 0 whether or not the action worked.
+    #[test]
+    fn headsetcontrol_reports_each_action() {
+        let out = r#"{"actions": [
+            {"capability": "CAP_SIDETONE", "device": "x", "status": "success", "value": 64},
+            {"capability": "CAP_EQUALIZER_PRESET", "device": "x", "status": "failure",
+             "value": -1, "error_message": "HID write failed"}
+        ], "device_count": 1}"#;
+        assert_eq!(action_result(out, "CAP_SIDETONE"), Ok(()));
+        assert_eq!(
+            action_result(out, "CAP_EQUALIZER_PRESET"),
+            Err("headsetcontrol: HID write failed".into())
+        );
+        assert!(action_result(r#"{"device_count": 0, "devices": []}"#, "CAP_SIDETONE").is_err());
+        assert!(action_result("", "CAP_SIDETONE").is_err());
     }
 }

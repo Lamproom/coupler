@@ -220,6 +220,10 @@ pub struct Device {
     /// Short capability labels derived from BlueZ `UUIDs` (e.g. `A2DP`, `HID`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// The sidetone and EQ preset Coupler last set, for a headset it
+    /// can set them on (`headsetcontrol` is installed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning: Option<crate::headset::Tuning>,
 }
 
 impl Device {

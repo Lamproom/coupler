@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills. Coupler's battery gauge shows a mouse at 85 percent. The headset is switched on at 22 percent and the lamp turns amber with a headset and 22 percent: it is now the battery that runs out first. A click on the lamp opens the Coupler drawer out of it: 2 devices, 1 needs a charge, the lights off, and an amber Charge soon chip. Under Connected the MX Master 3S mouse at 85 percent over Bluetooth with 18 days left and Disconnect, and the Arctis Nova Pro headset at 22 percent with 3 hours left, an amber meter and border, connected just now through its base station; under Not connected the Razer Leviathan soundbar with Connect. A click on Connect says Connecting, and the soundbar moves up among the connected devices. A click on the Lights tab shows the switch off, two answering, the camera and evening presets and both lights off; a click on the camera preset turns both lights on at 36 and 11 percent, lighting a warm Kelvin dot beside the gauge and marking the preset on. A click outside closes the drawer.">
+  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills. Coupler's battery gauge shows a mouse at 85 percent. The headset is switched on at 22 percent and the lamp turns amber with a headset and 22 percent: it is now the battery that runs out first. A click on the lamp opens the Coupler drawer out of it: 2 devices, 1 needs a charge, the lights off, and an amber Charge soon chip. Under Connected the MX Master 3S mouse at 85 percent over Bluetooth with 18 days left and Disconnect, and the Arctis Nova Pro headset at 22 percent with 3 hours left, an amber meter and border, connected just now through its base station, its sidetone at medium and its EQ on Focus; under Not connected the Razer Leviathan soundbar with Connect. A click on Connect says Connecting, and the soundbar moves up among the connected devices. A click on the Lights tab shows the switch off, two answering, the camera and evening presets and both lights off; a click on the camera preset turns both lights on at 36 and 11 percent, lighting a warm Kelvin dot beside the gauge and marking the preset on. A click outside closes the drawer.">
 </p>
 
 <!-- docs -->
@@ -64,7 +64,8 @@ away. Coupler replaces all of that with one daemon.
   device, whichever of BlueZ or UPower saw it first.
 - **The headset you could not see.** Coupler reads the Arctis Nova Pro's
   base station over hidraw, the same report the old loop threw away, so the
-  headset's battery and whether it is on are in the lamp and the drawer.
+  headset's battery and whether it is on are in the lamp and the drawer. Its
+  sidetone and EQ preset are on its card, and in `coupler headset`.
 - **Key lights from one file.** Your presets live in one TOML file with
   the lights' addresses, and `coupler light camera` sets them. A right-click
   on the lamp turns the lights on to your default preset or off. Change a
@@ -103,7 +104,8 @@ A click on the lamp opens the drawer out of it, with the same look and keys
 as every other drawer in the suite. **Devices** lists everything Coupler
 knows, connected first: its battery and a meter, how long it has been
 connected or when it was last seen, and Connect or Disconnect for a paired
-Bluetooth device. **Drives** manages removable USB drives, SD cards, and
+Bluetooth device. A connected headset also has a sidetone slider and its
+four EQ presets. **Drives** manages removable USB drives, SD cards, and
 encrypted volumes via UDisks2 (auto-mount with lock-screen hold policy,
 credential-broker or passphrase unlock, honest `syncfs` flush progress, and
 `/proc` open-handle safe-eject diagnostics). **Lights** has the switch, your presets (a click applies
@@ -132,6 +134,8 @@ coupler drive unlock ID [--broker|--stdin]
 coupler drive lock ID                    lock an unmounted encrypted volume
 coupler drive handles ID [--json]        list processes holding a mount open
 coupler light [on|off|toggle|PRESET]     the key lights (no argument: their state)
+coupler headset [sidetone [LEVEL]|eq [PRESET]]
+                                         the headset's sidetone and EQ preset
 coupler connect DEVICE                   connect a paired Bluetooth device
 coupler disconnect DEVICE                by id or any part of its name
 coupler forget DEVICE                    remove a paired Bluetooth device
@@ -149,6 +153,14 @@ coupler restart                          restart the daemon and the drawer
 `coupler light camera` is the one I use most. `coupler log --since 1d`
 shows what connected and dropped overnight. SPAN is `45s`, `30m`, `2h`, `1d`
 or `2w`.
+
+`coupler headset sidetone 64` sets how much of your own voice you hear, 0
+(off) to 128, and `coupler headset eq focus` picks one of the base station's
+presets: `flat`, `bass`, `focus` or `smiley` (`0` to `3`). The Arctis Nova Pro
+Wireless has four sidetone steps, so 1 to 42 is low, 43 to 85 medium and
+anything above high. It can't report either setting back: with no value, both
+commands print what Coupler last set, and a change made on the base station
+itself doesn't show.
 
 ## For other programs
 
@@ -230,6 +242,10 @@ The headset reader needs read and write access to the base station's
 `/dev/hidraw*` node. On Arch, systemd's uaccess rule gives the seat user
 that for every USB HID device, so there is nothing to set up; check with
 `getfacl /dev/hidraw*`.
+
+Sidetone and EQ need [`headsetcontrol`](https://github.com/Sapd/HeadsetControl)
+(`sudo pacman -S headsetcontrol`; tested with 4.4). Without it the drawer
+leaves them out and everything else works.
 
 The two repair buttons for a TP-Link UB500 dongle need a polkit rule, which
 the package puts in `/usr/share/doc/lamproom-coupler-bin/polkit/` rather

@@ -3,7 +3,7 @@ _coupler() {
   local cur prev
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="devices ls volumes drives drive watch light connect disconnect forget trust log status doctor toggle show hide bar daemon restart help --version"
+  local cmds="devices ls volumes drives drive watch light headset connect disconnect forget trust log status doctor toggle show hide bar daemon restart help --version"
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=($(compgen -W "$cmds" -- "$cur"))
     return
@@ -30,6 +30,12 @@ _coupler() {
       fi ;;
     status) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
     light) COMPREPLY=($(compgen -W "on off toggle status" -- "$cur")) ;;
+    headset)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=($(compgen -W "sidetone eq" -- "$cur"))
+      elif [[ $prev == eq ]]; then
+        COMPREPLY=($(compgen -W "flat bass focus smiley" -- "$cur"))
+      fi ;;
     log) COMPREPLY=($(compgen -W "--since --limit --json" -- "$cur")) ;;
     toggle|show)
       if [[ $prev == --tab ]]; then

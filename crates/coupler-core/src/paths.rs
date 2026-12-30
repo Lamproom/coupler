@@ -119,6 +119,24 @@ pub fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Whether `bin` (a name, or a path) is a program this process could run.
+pub fn on_path(bin: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if bin.contains('/') {
+        return std::path::Path::new(bin).is_file();
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        let cand = dir.join(bin);
+        cand.is_file()
+            && std::fs::metadata(&cand)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    })
+}
+
 /// Waybar's config directory.
 pub fn waybar_dir() -> PathBuf {
     xdg_config().join("waybar")

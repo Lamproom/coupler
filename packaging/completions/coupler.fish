@@ -1,5 +1,5 @@
 # fish completion for coupler
-set -l cmds devices ls volumes drives drive watch light connect disconnect forget trust log status doctor toggle show hide bar daemon restart
+set -l cmds devices ls volumes drives drive watch light headset connect disconnect forget trust log status doctor toggle show hide bar daemon restart
 complete -c coupler -f
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a devices -d 'every device, its battery and connection'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a ls -d 'every device'
@@ -8,6 +8,7 @@ complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a drives -d 'rem
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a drive -d 'mount, eject, unlock, lock, or list open handles'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a watch -d 'every device or volume, then a line per change'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a light -d 'the key lights'
+complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a headset -d 'the headset sidetone and EQ preset'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a connect -d 'connect a paired Bluetooth device'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a disconnect -d 'disconnect a Bluetooth device'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a forget -d 'remove a paired Bluetooth device'
@@ -25,6 +26,8 @@ complete -c coupler -n "__fish_seen_subcommand_from watch" -l kind -xa 'device v
 complete -c coupler -n "__fish_seen_subcommand_from devices ls volumes drives watch status log drive" -l json -d 'JSON'
 complete -c coupler -n "__fish_seen_subcommand_from drive" -a 'mount eject unlock lock handles'
 complete -c coupler -n "__fish_seen_subcommand_from light" -xa 'on off toggle status'
+complete -c coupler -n "__fish_seen_subcommand_from headset; and not __fish_seen_subcommand_from sidetone eq" -xa 'sidetone eq'
+complete -c coupler -n "__fish_seen_subcommand_from headset; and __fish_seen_subcommand_from eq" -xa 'flat bass focus smiley'
 complete -c coupler -n "__fish_seen_subcommand_from log" -l since -x -d 'how far back: 30m, 2h, 1d'
 complete -c coupler -n "__fish_seen_subcommand_from log" -l limit -x -d 'most lines'
 complete -c coupler -n "__fish_seen_subcommand_from toggle show" -l center -d 'open at the middle of the bar'

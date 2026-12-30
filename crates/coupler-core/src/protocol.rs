@@ -56,6 +56,16 @@ pub enum LightAction {
     Custom(crate::config::Preset),
 }
 
+/// What `coupler headset` asks for.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadsetAction {
+    /// 0 to [`crate::headset::SIDETONE_MAX`].
+    Sidetone(u8),
+    /// A slot of [`crate::headset::EQ_PRESETS`].
+    Eq(u8),
+}
+
 fn default_true() -> bool {
     true
 }
@@ -92,6 +102,10 @@ pub enum Request {
     /// The key lights.
     Light {
         action: LightAction,
+    },
+    /// The headset's sidetone or EQ preset.
+    Headset {
+        action: HeadsetAction,
     },
     /// Connects a Bluetooth device, by id (`bt:...`).
     Connect {
@@ -316,6 +330,10 @@ pub enum Event {
 /// sleeping mouse connects only once it advertises again.
 pub const BLUETOOTH_WAIT: Duration = Duration::from_secs(30);
 
+/// How long the daemon gives a sidetone or EQ change: one run of
+/// `headsetcontrol` under way, then this one.
+pub const HEADSET_WAIT: Duration = Duration::from_secs(15);
+
 impl Request {
     /// How long a client waits for the reply: past BlueZ's own wait for a
     /// connect, a few seconds for everything else.
@@ -329,6 +347,7 @@ impl Request {
                 Duration::from_secs(65) + BLUETOOTH_WAIT + Duration::from_secs(5)
             }
             Request::RePair { .. } => Duration::from_secs(120),
+            Request::Headset { .. } => HEADSET_WAIT + Duration::from_secs(3),
             Request::ResetAdapter => Duration::from_secs(90),
             Request::ForceCentral => Duration::from_secs(20),
             Request::DriveEject { .. } => Duration::from_secs(30),
@@ -491,6 +510,11 @@ mod tests {
                 action: LightAction::Toggle
             }
         );
+        let s = serde_json::to_string(&Request::Headset {
+            action: HeadsetAction::Sidetone(64),
+        })
+        .unwrap();
+        assert_eq!(s, r#"{"cmd":"headset","action":{"sidetone":64}}"#);
         let s = serde_json::to_string(&Request::Connect { id: "bt:aa".into() }).unwrap();
         assert_eq!(s, r#"{"cmd":"connect","id":"bt:aa"}"#);
         let line = subscribe_line(SubKind::Bar, Some(Lamp::LightsOn));

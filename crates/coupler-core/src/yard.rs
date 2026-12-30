@@ -18,7 +18,7 @@
 
 use crate::config::{Config, LightConfig};
 use crate::forecast::Drain;
-use crate::headset::Reading;
+use crate::headset::{Reading, Tuning};
 use crate::model::{
     AdapterHealth, AdapterState, Confirm, Device, Drift, Kind, Level, LightState, Lights, LinkRole,
     LinkTransport, Nearby, PairError, PairStage, Pairing, PinPrompt, PresetInfo, Snapshot, Via,
@@ -61,6 +61,10 @@ pub struct Yard {
     /// By object path.
     up: BTreeMap<String, UpDevice>,
     headset: Option<HeadsetSource>,
+    /// The sidetone and EQ preset Coupler last set on it.
+    tuning: Tuning,
+    /// `headsetcontrol` is there to set them with.
+    can_tune: bool,
     lights: Vec<(LightConfig, Option<LightState>)>,
     cfg: Config,
     bluetooth: Option<bool>,
@@ -295,6 +299,25 @@ impl Yard {
         if let Some(h) = &mut self.headset {
             h.reading = None;
         }
+    }
+
+    /// The headset's name and whether it is on and linked, once its base
+    /// station is plugged in.
+    pub fn headset_link(&self) -> Option<(&str, bool)> {
+        let h = self.headset.as_ref().filter(|h| h.present)?;
+        Some((&h.name, h.reading.is_some_and(|r| r.linked)))
+    }
+
+    pub fn tuning(&self) -> Tuning {
+        self.tuning
+    }
+
+    pub fn set_tuning(&mut self, t: Tuning) {
+        self.tuning = t;
+    }
+
+    pub fn set_can_tune(&mut self, yes: bool) {
+        self.can_tune = yes;
     }
 
     // ---- the lights
@@ -711,6 +734,7 @@ impl Yard {
                 link_role,
                 rssi: bt.filter(|d| d.connected).and_then(|d| d.rssi),
                 capabilities: bt.map(BtDevice::capabilities).unwrap_or_default(),
+                tuning: self.can_tune.then_some(self.tuning),
                 ..Default::default()
             });
         }
@@ -779,6 +803,7 @@ impl Yard {
                     || o.link_role != d.link_role
                     || o.rssi != d.rssi
                     || o.capabilities != d.capabilities
+                    || o.tuning != d.tuning
             });
             if connection || battery || other {
                 changes.push(Change {

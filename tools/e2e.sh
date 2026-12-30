@@ -172,6 +172,13 @@ out=$("$bin" light nosuch 2>&1 || true)
 echo "$out" | grep -q "no preset called nosuch" || fail "unknown preset: $out"
 ok
 
+check "sidetone out of range and with no headset is refused"
+out=$("$bin" headset sidetone 129 2>&1 || true)
+echo "$out" | grep -q "sidetone is 0 to 128" || fail "129: $out"
+out=$("$bin" headset sidetone 64 2>&1 || true)
+echo "$out" | grep -q "no headset base station" || fail "no headset: $out"
+ok
+
 check "forgetting a device takes it away"
 test_call Forget s 7C:96:D2:1D:71:D0
 until_ok sh -c "! '$bin' devices | grep -q Leviathan" || fail "$("$bin" devices)"

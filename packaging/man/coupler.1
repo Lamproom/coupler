@@ -36,6 +36,13 @@ Mounts, safely ejects, unlocks, locks, or lists open handles on a removable volu
 .BR light " [on|off|toggle|\fIPRESET\fR]"
 The key lights. With no argument, their state and the presets.
 .TP
+.BR headset " [" sidetone " [\fILEVEL\fR]|" eq " [\fIPRESET\fR]]"
+The headset's sidetone, from 0 (off) to 128, and its equalizer preset: flat,
+bass, focus or smiley, or its number, 0 to 3. The Arctis Nova Pro Wireless has
+four sidetone steps: off, low (1 to 42), medium (43 to 85) and high. With no
+value, prints what Coupler last set, because the headset cannot say. Needs
+.BR headsetcontrol (1).
+.TP
 .BI connect " DEVICE"
 Connects a paired Bluetooth device, named by its id or any part of its name.
 .TP

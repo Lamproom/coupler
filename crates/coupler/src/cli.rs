@@ -3,8 +3,9 @@
 use anyhow::{Result, anyhow};
 use coupler_core::config::Config;
 use coupler_core::drives::VolumeState;
+use coupler_core::headset;
 use coupler_core::model::{Device, Kind, Snapshot};
-use coupler_core::protocol::{Lamp, LightAction, Reply, Request, Session, SubKind};
+use coupler_core::protocol::{HeadsetAction, Lamp, LightAction, Reply, Request, Session, SubKind};
 use coupler_core::store::Store;
 use coupler_core::{now_ms, paths};
 use std::io::Write;
@@ -32,6 +33,10 @@ Usage:
   coupler drive handles ID [--json] list processes holding a mount open
   coupler light [on|off|toggle|PRESET]
                                     the key lights (no argument: their state)
+  coupler headset [sidetone [LEVEL]|eq [PRESET]]
+                                    the headset's sidetone, 0 (off) to 128, and
+                                    its EQ preset: flat, bass, focus or smiley,
+                                    or 0 to 3 (no value: what Coupler last set)
   coupler connect DEVICE            connect a paired Bluetooth device, by id or
   coupler disconnect DEVICE         name (any part of it, any case)
   coupler forget DEVICE             remove a paired Bluetooth device from BlueZ
@@ -128,6 +133,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some("_unlock-from-env") => unlock_from_env_cmd(rest),
         Some("watch") => watch(rest),
         Some("light" | "lights") => light(rest.first().map(String::as_str)),
+        Some("headset") => headset(rest),
         Some(cmd @ ("connect" | "disconnect")) => connect(cmd == "connect", rest),
         Some("forget") => forget(rest),
         Some("trust") => trust(rest),
@@ -625,6 +631,70 @@ fn light(arg: Option<&str>) -> Result<i32> {
     Ok(0)
 }
 
+/// What `coupler headset ...` asks: a change, or (`None`) to read one of the
+/// settings or both.
+#[derive(Debug, PartialEq)]
+enum HeadsetAsk {
+    Set(HeadsetAction),
+    Sidetone,
+    Eq,
+    Both,
+}
+
+fn headset_ask(args: &[String]) -> Result<HeadsetAsk> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    Ok(match args[..] {
+        [] | ["get" | "status"] => HeadsetAsk::Both,
+        ["sidetone"] | ["sidetone", "get"] => HeadsetAsk::Sidetone,
+        ["eq"] | ["eq", "get"] => HeadsetAsk::Eq,
+        ["sidetone", v] => HeadsetAsk::Set(HeadsetAction::Sidetone(
+            headset::parse_sidetone(v).map_err(|e| anyhow!(e))?,
+        )),
+        ["eq", v] => HeadsetAsk::Set(HeadsetAction::Eq(
+            headset::parse_eq(v).map_err(|e| anyhow!(e))?,
+        )),
+        _ => {
+            return Err(anyhow!(
+                "usage: coupler headset [sidetone [0..128]|eq [0..3|flat|bass|focus|smiley]]"
+            ));
+        }
+    })
+}
+
+/// `coupler headset`: the headset cannot say what it is set to, so reading
+/// prints what Coupler last set.
+fn headset(args: &[String]) -> Result<i32> {
+    let ask = headset_ask(args)?;
+    if let HeadsetAsk::Set(action) = ask {
+        let r = send_ensured(&Request::Headset { action })?;
+        println!("{}", r.message.unwrap_or_default());
+        return Ok(0);
+    }
+    let s = snapshot()?;
+    let Some(d) = s.device(&headset::device_id()) else {
+        return Err(anyhow!("no headset base station has been seen"));
+    };
+    let Some(t) = d.tuning else {
+        return Err(anyhow!(
+            "sidetone and EQ need headsetcontrol, which is not installed"
+        ));
+    };
+    let sidetone = t
+        .sidetone
+        .map_or("not set yet".into(), headset::sidetone_words);
+    let eq = t.eq.map_or("not set yet".into(), headset::eq_words);
+    match ask {
+        HeadsetAsk::Sidetone => println!("sidetone {sidetone}"),
+        HeadsetAsk::Eq => println!("eq {eq}"),
+        _ => {
+            println!("{}", device_line(d));
+            println!("  {:<10}{sidetone}", "sidetone");
+            println!("  {:<10}{eq}", "eq");
+        }
+    }
+    Ok(0)
+}
+
 /// The device `query` names: its id, else the one name that contains it.
 pub fn pick<'a>(devices: &'a [Device], query: &str) -> Result<&'a Device> {
     if let Some(d) = devices.iter().find(|d| d.id == query) {
@@ -905,6 +975,20 @@ fn doctor(json: bool) -> Result<i32> {
                         ),
                     ));
                 }
+            }
+            if let Some(d) = s.device(&headset::device_id()) {
+                checks.push(match d.tuning {
+                    Some(_) => (
+                        "headset",
+                        "ok",
+                        "headsetcontrol sets sidetone and EQ".into(),
+                    ),
+                    None => (
+                        "headset",
+                        "info",
+                        "install headsetcontrol to set sidetone and EQ".into(),
+                    ),
+                });
             }
             if s.lights.configured > 0 {
                 checks.push((
@@ -1321,6 +1405,26 @@ mod tests {
     }
 
     #[test]
+    fn headset_words() {
+        let ask = |v: &[&str]| headset_ask(&s(v));
+        assert_eq!(ask(&[]).unwrap(), HeadsetAsk::Both);
+        assert_eq!(ask(&["sidetone"]).unwrap(), HeadsetAsk::Sidetone);
+        assert_eq!(ask(&["eq", "get"]).unwrap(), HeadsetAsk::Eq);
+        assert_eq!(
+            ask(&["sidetone", "128"]).unwrap(),
+            HeadsetAsk::Set(HeadsetAction::Sidetone(128))
+        );
+        assert_eq!(
+            ask(&["eq", "focus"]).unwrap(),
+            HeadsetAsk::Set(HeadsetAction::Eq(2))
+        );
+        assert!(ask(&["sidetone", "129"]).is_err());
+        assert!(ask(&["eq", "4"]).is_err());
+        assert!(ask(&["volume", "3"]).is_err());
+        assert!(ask(&["eq", "1", "2"]).is_err());
+    }
+
+    #[test]
     fn picks_devices_by_name() {
         let d = |id: &str, name: &str| Device {
             id: id.into(),
@@ -1358,6 +1462,9 @@ mod tests {
             "drive",
             "watch",
             "light",
+            "headset",
+            "sidetone",
+            "eq",
             "connect",
             "disconnect",
             "forget",

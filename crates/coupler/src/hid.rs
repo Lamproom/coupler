@@ -17,14 +17,18 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The status interface's node and the base's name, from sysfs.
-pub fn find(sys: &Path) -> Option<(PathBuf, &'static str)> {
+/// Where the kernel lists the hidraw nodes.
+pub const SYS: &str = "/sys/class/hidraw";
+
+/// The status interface's node and the base's product id and name, from
+/// sysfs.
+pub fn find(sys: &Path) -> Option<(PathBuf, u16, &'static str)> {
     let mut entries: Vec<_> = std::fs::read_dir(sys).ok()?.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     entries.into_iter().find_map(|e| {
         let uevent = std::fs::read_to_string(e.path().join("device/uevent")).ok()?;
-        let name = headset::matches_uevent(&uevent)?;
-        Some((Path::new("/dev").join(e.file_name()), name))
+        let (product, name) = headset::matches_uevent(&uevent)?;
+        Some((Path::new("/dev").join(e.file_name()), product, name))
     })
 }
 
@@ -178,7 +182,7 @@ fn follow(d: &Shared, node: &Path, name: &str) -> io::Result<()> {
 }
 
 pub fn run(d: Shared) {
-    let sys = Path::new("/sys/class/hidraw");
+    let sys = Path::new(SYS);
     let ino = Inotify::new().ok();
     if let Some(i) = &ino {
         let _ = i.add(Path::new("/dev"), notify::CHANGES);
@@ -191,7 +195,7 @@ pub fn run(d: Shared) {
             continue;
         }
         match find(sys) {
-            Some((node, name)) => {
+            Some((node, _, name)) => {
                 was_present = true;
                 if let Err(e) = follow(&d, &node, name) {
                     eprintln!("coupler: {}: {e}", node.display());
