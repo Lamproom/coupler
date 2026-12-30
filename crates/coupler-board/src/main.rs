@@ -17,8 +17,6 @@ mod drives_view;
 mod linux;
 #[cfg(target_os = "linux")]
 mod unlock_dialog;
-#[cfg(target_os = "linux")]
-mod wrap_box;
 
 #[cfg(target_os = "linux")]
 fn main() -> gtk::glib::ExitCode {

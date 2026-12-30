@@ -95,6 +95,7 @@ show_percent = true
 width = 400        # the panel's width in pixels
 max_height = 0.8   # its most height, as a share of the screen; past it, it scrolls
 gap = 8            # pixels between the bar and the panel
+# terminal = "foot"  # for the Pair tab's bluetoothctl; $TERMINAL, or the first installed, when unset
 
 [theme]
 # font = "JetBrains Mono"   # the drawer's font family; the suite's when unset

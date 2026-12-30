@@ -5,13 +5,6 @@
    chip padding, tinted fills <= 0.08 on tile, and outline-only badges inside
    tinted surfaces so all dark and light palettes stay legible. */
 
-/* Compact tab padding so 5 natural-width tabs fit cleanly inside 400px
-   (default) and 500px (large) without horizontal overflow. */
-window.coupler .tabs button,
-window.drawer.coupler .tabs button {
-  padding: 4px 7px;
-}
-
 .group { margin-top: 6px; }
 .group:first-child { margin-top: 0; }
 .note-line { font-size: 0.90em; }
@@ -43,81 +36,6 @@ window.drawer.coupler .tabs button {
 .log .time { font-feature-settings: "tnum"; font-size: 0.88em; }
 .log label { font-size: 0.92em; }
 
-/* ---- kit-aligned helpers (mirrored from bar-anchor::kit / Tablet) ---- */
-.k-go { color: @ba_go; }
-.k-caution { color: @ba_caution; }
-.k-stop { color: @ba_stop; }
-.k-frost { color: @ba_frost; }
-.k-dim { color: @ba_dim; }
-.k-plain { color: @ba_fg; }
-.k-num { font-feature-settings: "tnum"; }
-
-.k-label {
-  font-size: 0.82em;
-  font-weight: bold;
-  letter-spacing: 0.9px;
-  color: @ba_dim;
-}
-.k-label.k-stop { color: @ba_stop; }
-.k-label.k-caution { color: @ba_caution; }
-.k-label.k-frost { color: @ba_frost; }
-
-.k-card {
-  background: @ba_tile;
-  border: 1px solid alpha(@ba_border, 0.55);
-  border-radius: 11px;
-  padding: 10px 11px;
-  color: @ba_fg;
-}
-.k-card.k-quiet { border-color: alpha(@ba_border, 0.50); }
-.k-card.k-outline.k-frost { border-color: alpha(@ba_frost, 0.72); }
-.k-card.k-outline.k-go { border-color: alpha(@ba_go, 0.72); }
-.k-card.k-tint.k-caution {
-  border-color: alpha(@ba_caution, 0.74);
-  background: mix(@ba_tile, @ba_caution, 0.06);
-}
-.k-card.k-tint.k-stop {
-  border-color: alpha(@ba_stop, 0.78);
-  background: mix(@ba_tile, @ba_stop, 0.07);
-}
-.k-card.k-tint.k-frost {
-  border-color: alpha(@ba_frost, 0.72);
-  background: mix(@ba_tile, @ba_frost, 0.06);
-}
-.k-card.selected {
-  border-color: @ba_accent;
-  background: mix(@ba_tile, @ba_accent, 0.08);
-}
-
-.k-badge {
-  border: 1px solid alpha(@ba_border, 0.78);
-  border-radius: 5px;
-  padding: 0.24em 0.55em 0.16em 0.55em;
-  font-size: 0.82em;
-  font-weight: bold;
-  color: @ba_dim;
-  background: @ba_well;
-  font-feature-settings: "tnum";
-}
-.k-badge.k-go { color: @ba_go; border-color: alpha(@ba_go, 0.70); background: alpha(@ba_go, 0.06); }
-.k-badge.k-caution { color: @ba_caution; border-color: alpha(@ba_caution, 0.70); background: alpha(@ba_caution, 0.06); }
-.k-badge.k-stop { color: @ba_stop; border-color: alpha(@ba_stop, 0.72); background: alpha(@ba_stop, 0.06); }
-.k-badge.k-frost { color: @ba_frost; border-color: alpha(@ba_frost, 0.70); background: alpha(@ba_frost, 0.06); }
-.k-badge.k-plain { color: @ba_fg; border-color: alpha(@ba_border, 0.78); background: @ba_well; }
-
-/* Outline-only badges inside tinted cards keep >= 4.5:1 across all themes. */
-.k-card.k-tint .k-badge,
-.k-card.selected .k-badge {
-  background: transparent;
-}
-
-.k-chip-row {
-  padding: 0;
-  margin: 0;
-  background: transparent;
-  border: none;
-}
-
 /* ---- removable drives tab ---- */
 .drv-glyph {
   font-size: 1.38em;
@@ -131,11 +49,6 @@ window.drawer.coupler .tabs button {
   font-size: 1.00em;
   font-weight: bold;
   color: @ba_bright;
-}
-.drv-size {
-  font-size: 0.85em;
-  color: @ba_dim;
-  font-feature-settings: "tnum";
 }
 .drv-meta {
   font-size: 0.84em;
@@ -325,7 +238,7 @@ button.escape-link:hover { color: @ba_bright; }
 .signal.dim { color: @ba_dim; }
 
 .passkey-digits { font-size: 2.15em; font-weight: bold; letter-spacing: 5px; font-feature-settings: "tnum"; }
-.tile.passkey.stop .passkey-digits { color: @ba_stop; }
+.tile.passkey.caution .passkey-digits { color: @ba_caution; }
 .tile.passkey.frost .passkey-digits { color: @ba_frost; }
 
 .passkey-slots {

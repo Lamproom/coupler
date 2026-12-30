@@ -339,6 +339,11 @@ pub struct DrawerConfig {
     pub width: f64,
     pub max_height: f64,
     pub gap: f64,
+    /// The terminal the Pair tab opens `bluetoothctl` in. Empty: `$TERMINAL`,
+    /// else the first of kitty, foot, alacritty, ghostty, wezterm, konsole,
+    /// gnome-terminal and xterm that is installed. With arguments
+    /// (`kitty --class float-term -e`) the program goes after them.
+    pub terminal: String,
 }
 
 impl Default for DrawerConfig {
@@ -347,6 +352,7 @@ impl Default for DrawerConfig {
             width: 400.0,
             max_height: 0.8,
             gap: 8.0,
+            terminal: String::new(),
         }
     }
 }

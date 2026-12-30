@@ -243,14 +243,8 @@ impl Board {
         }
         let items: Vec<(View, &str)> = View::ALL.iter().map(|v| (*v, v.label())).collect();
         let tabs = Tabs::new(&items, false);
-        if let Ok(row) = tabs.widget().clone().downcast::<gtk::Box>() {
-            row.set_homogeneous(false);
-            let mut c = row.first_child();
-            while let Some(child) = c {
-                child.set_hexpand(true);
-                c = child.next_sibling();
-            }
-        }
+        // Five tabs in 400 px.
+        tabs.set_compact(true);
         tabs.select(View::Devices);
 
         let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -888,7 +882,13 @@ impl Board {
             ]
         } else {
             match self.view.get() {
-                View::Devices => &[("j/k", "move"), ("i", "info"), ("p", "pair"), ("Esc", "")],
+                View::Devices => &[
+                    ("j/k", "move"),
+                    ("\u{23ce}", "connect"),
+                    ("i", "info"),
+                    ("p", "pair"),
+                    ("Esc", ""),
+                ],
                 View::Drives => &[
                     ("j/k", "move"),
                     ("e", "eject"),
@@ -924,6 +924,16 @@ impl Board {
         let mut sig_snap = s.clone();
         for v in &mut sig_snap.volumes {
             v.flush = None;
+        }
+        // A scan reports every nearby device's signal about once a second:
+        // rebuild for a change you could see, and not for rows in a fold.
+        for n in &mut sig_snap.pairing.nearby {
+            n.rssi = n.rssi.map(|r| r / 5);
+        }
+        if !self.show_unnamed.get() {
+            for n in &mut sig_snap.pairing.unnamed {
+                n.rssi = None;
+            }
         }
         self.lazy_armed.borrow_mut().retain(|id| {
             s.volumes
@@ -1000,11 +1010,12 @@ impl Board {
         let lamp = s.lamp.as_deref().and_then(|id| s.device(id));
         self.header.lamp.set_text(match lamp {
             Some(d) => d.kind.glyph(),
-            None if s.bluetooth == Some(false) => coupler_core::bar::BLUETOOTH_OFF,
+            None if s.bluetooth != Some(true) => coupler_core::bar::BLUETOOTH_OFF,
             None => coupler_core::bar::BLUETOOTH,
         });
+        let drives = s.drives_state();
         let (status, chip) = if s.pairing.confirm.is_some() {
-            (Status::Stop, "confirm passkey")
+            (Status::Caution, "confirm passkey")
         } else if s.pairing.pin.is_some() {
             (Status::Caution, "enter PIN")
         } else if s.pairing.error.is_some() && self.view.get() == View::Pair {
@@ -1017,6 +1028,16 @@ impl Board {
             (Status::Stop, "adapter fault")
         } else if s.pairing.discovering && self.view.get() == View::Pair {
             (Status::Frost, "scanning")
+        } else if drives.level() > s.level {
+            (status_of(drives.level()), drives.words())
+        } else if s.level == Level::Quiet && s.bluetooth != Some(true) {
+            (
+                Status::Idle,
+                match s.bluetooth {
+                    None => "no Bluetooth",
+                    _ => "Bluetooth off",
+                },
+            )
         } else {
             match s.level {
                 Level::Red => (Status::Stop, "nearly empty"),
@@ -1464,8 +1485,8 @@ impl Board {
         if let Some(w) = d.wear_percent {
             sub.push(format!("battery wearing: drains {w}% faster"));
         }
-        if let Some(h) = d.hours_left {
-            sub.push(format!("{} left", coupler_core::forecast::words(h)));
+        if let Some(left) = d.left_words() {
+            sub.push(left);
             // A date is worth reading within a fortnight.
             if let Some(by) = d.charge_by(&s.thresholds, now)
                 && by < now + 14 * 86_400_000
@@ -1853,7 +1874,7 @@ impl Board {
     }
 
     /// Inline radio/bond diagnostics card for one Bluetooth device.
-    /// Keeps audio routing and active codecs strictly in Points.
+    /// Keeps audio routing strictly in Points.
     fn build_detail(self: &Rc<Self>, d: &Device, s: &Snapshot) {
         widgets::clear(&self.list);
         self.tiles.borrow_mut().clear();
@@ -1931,8 +1952,8 @@ impl Board {
             if d.charging == Some(true) {
                 parts.push("charging".into());
             }
-            if let Some(h) = d.hours_left {
-                parts.push(format!("{} left", coupler_core::forecast::words(h)));
+            if let Some(left) = d.left_words() {
+                parts.push(left);
                 if let Some(by) = d.charge_by(&s.thresholds, now)
                     && by < now + 14 * 86_400_000
                 {
@@ -1982,6 +2003,7 @@ impl Board {
         if bt_on
             && d.transport == Some(LinkTransport::Classic)
             && d.link_role == Some(LinkRole::Peripheral)
+            && s.adapter.as_ref().is_some_and(|a| a.can_force_central)
         {
             let fc = gtk::Button::with_label("Force Central");
             fc.add_css_class("flat-chip");
@@ -2209,16 +2231,31 @@ impl Board {
     }
 
     fn open_external(self: &Rc<Self>, tool: &str) {
-        let (argv, required): (Vec<&str>, Vec<&str>) = match tool {
-            "blueman" => (vec!["blueman-manager"], vec!["blueman-manager"]),
-            "bluetoothctl" => (
-                vec!["kitty", "--class", "float-term", "-e", "bluetoothctl"],
-                vec!["kitty", "bluetoothctl"],
-            ),
+        let argv = match tool {
+            "blueman" => vec!["blueman-manager".to_string()],
+            "bluetoothctl" => {
+                let set = self.cfg.borrow().drawer.terminal.clone();
+                match terminal(&set) {
+                    Some(t) => in_terminal(&t, "bluetoothctl"),
+                    None => {
+                        self.notice.flash(
+                            "No terminal found: set [drawer] terminal",
+                            Tone::Error,
+                            Tone::Error.lasts(),
+                        );
+                        return;
+                    }
+                }
+            }
             _ => return,
         };
+        let needs = if tool == "blueman" {
+            "blueman-manager"
+        } else {
+            "bluetoothctl"
+        };
         if !self.shooting.get()
-            && let Some(missing) = required.into_iter().find(|b| !on_path(b))
+            && let Some(missing) = [argv[0].as_str(), needs].into_iter().find(|b| !on_path(b))
         {
             self.notice.flash(
                 &format!("{missing} is not installed"),
@@ -2245,7 +2282,7 @@ impl Board {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
         let spawned = cmd.spawn().or_else(|_| {
-            std::process::Command::new(argv[0])
+            std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -2445,7 +2482,7 @@ impl Board {
         if let Some(c) = &p.confirm {
             let tile = gtk::Box::new(gtk::Orientation::Vertical, 8);
             tile.add_css_class("tile");
-            tile.add_css_class("stop");
+            tile.add_css_class("caution");
             tile.add_css_class("passkey");
             let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let title = label(&format!("{} shows a passkey", c.name), &["name"]);
@@ -2453,7 +2490,7 @@ impl Board {
             top.append(&title);
             if let Some(deadline) = c.deadline_ms {
                 let left = deadline.saturating_sub(now) / 1000;
-                let timer = label(&format!("{left}s"), &["badge", "stop"]);
+                let timer = label(&format!("{left}s"), &["badge", "caution"]);
                 self.clock_labels.borrow_mut().confirm = Some((timer.clone(), deadline));
                 top.append(&timer);
             }
@@ -2956,7 +2993,14 @@ impl Board {
     fn mark_selected(&self) {
         let sel = self.selected.borrow();
         for t in self.tiles.borrow().iter() {
-            set_class(&t.root, "selected", sel.as_deref() == Some(t.id.as_str()));
+            let on = sel.as_deref() == Some(t.id.as_str());
+            // A drive's card is the kit's, every other tile the suite's.
+            let class = if t.root.has_css_class("k-card") {
+                "k-selected"
+            } else {
+                "selected"
+            };
+            set_class(&t.root, class, on);
         }
     }
 
@@ -3308,8 +3352,68 @@ fn amber_chip(s: &Snapshot) -> &'static str {
     }
 }
 
+/// The window class of a terminal the drawer opens, for a window rule.
+const TERMINAL_CLASS: &str = "io.github.nathanielinman.Coupler.terminal";
+
+/// The terminal to open: `set` from the config, `$TERMINAL`, else the first
+/// one installed.
+fn terminal(set: &str) -> Option<String> {
+    let named = |s: String| (!s.trim().is_empty()).then(|| s.trim().to_string());
+    named(set.into())
+        .or_else(|| std::env::var("TERMINAL").ok().and_then(named))
+        .or_else(|| {
+            [
+                "kitty",
+                "foot",
+                "alacritty",
+                "ghostty",
+                "wezterm",
+                "konsole",
+                "gnome-terminal",
+                "xterm",
+            ]
+            .into_iter()
+            .find(|t| on_path(t))
+            .map(String::from)
+        })
+}
+
+/// The command that opens `program` in the terminal `term`. A `term` with
+/// arguments of its own is used as written, the program after it.
+fn in_terminal(term: &str, program: &str) -> Vec<String> {
+    if term.contains(char::is_whitespace) {
+        return term
+            .split_whitespace()
+            .chain([program])
+            .map(String::from)
+            .collect();
+    }
+    let name = term.rsplit('/').next().unwrap_or(term);
+    let class = format!("--class={TERMINAL_CLASS}");
+    let args: Vec<String> = match name {
+        "kitty" | "alacritty" => vec!["--class".into(), TERMINAL_CLASS.into(), "-e".into()],
+        "foot" => vec![format!("--app-id={TERMINAL_CLASS}")],
+        "ghostty" => vec![class, "-e".into()],
+        "wezterm" => vec![
+            "start".into(),
+            "--class".into(),
+            TERMINAL_CLASS.into(),
+            "--".into(),
+        ],
+        "gnome-terminal" => vec!["--".into()],
+        _ => vec!["-e".into()],
+    };
+    let mut out = vec![term.to_string()];
+    out.extend(args);
+    out.push(program.into());
+    out
+}
+
 fn on_path(bin: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
+    if bin.contains('/') {
+        return std::path::Path::new(bin).is_file();
+    }
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };

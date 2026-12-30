@@ -220,9 +220,14 @@ and codecs (A2DP vs HFP/mSBC) remain strictly in Points.
 An optional polkit rule (`packaging/polkit/50-coupler.rules`) lets active
 local `wheel` users start `bt-dongle-watchdog.service` (replug a
 firmware-stuck UB500) and `bt-force-central.service` (force classic links
-back to `CENTRAL`) from the drawer. Quiet escape-hatch links launch
-`blueman-manager` or `kitty --class float-term -e bluetoothctl` for OBEX,
-PAN, or raw CLI edge cases.
+back to `CENTRAL`) from the drawer. Each button shows only where its unit is
+installed. Quiet escape-hatch links launch `blueman-manager`, or
+`bluetoothctl` in a terminal, for OBEX, PAN, or raw CLI edge cases. The
+terminal is `[drawer] terminal`, else `$TERMINAL`, else the first of kitty,
+foot, alacritty, ghostty, wezterm, konsole, gnome-terminal and xterm that is
+installed, with the window class `io.github.nathanielinman.Coupler.terminal`
+where the terminal can set one. A `terminal` with arguments is run as
+written, with the program after it.
 
 ## Socket protocol
 

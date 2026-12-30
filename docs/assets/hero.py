@@ -186,9 +186,11 @@ def panel(d: Desk) -> kit.Drawn:
                    valign="center")
     header = kit.HBox([kit.Label(lamp_dev.glyph, ["lamp", tone], valign="center"), who,
                        kit.Label(chip, ["chip", tone], valign="center")], 10, "header")
-    tabs = kit.tabs([("Devices", low or None, level == "red"), "Lights", "Pair", "Log"], d.tab)
+    tabs = kit.tabs([("Devices", low or None, level == "red"), "Drives", "Lights", "Pair", "Log"], d.tab)
     rows = devices(d) if d.tab == "Devices" else lights(d)
-    keys = [("j/k", "move"), ("\u23ce", "connect" if d.tab == "Devices" else "set"), ("l", "lights"), ("Esc", "")]
+    keys = [("j/k", "move"), ("\u23ce", "connect" if d.tab == "Devices" else "set")]
+    keys += [("i", "info"), ("p", "pair")] if d.tab == "Devices" else [("l", "lights")]
+    keys += [("Esc", "")]
     body = [header, tabs, kit.VBox(rows, 6, "devices"), kit.footer(keys)]
     return kit.Panel(LOOK, "coupler", DRAWER_W, body, spacing=10, max_h=MAX_H).draw()
 

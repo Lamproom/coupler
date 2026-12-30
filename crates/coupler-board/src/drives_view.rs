@@ -2,8 +2,8 @@
 //! honest dirty-page flush progress, and `/proc` open-handle eject diagnostics.
 
 use crate::drawer::{Board, describe};
-use crate::wrap_box::WrapBox;
-use bar_anchor::widgets::{Tone, label};
+use bar_anchor::kit::{self, Emphasis, WrapBox, badge};
+use bar_anchor::widgets::{Status, Tone, label};
 use coupler_core::drives::{Volume, VolumeState, format_bytes, format_rate};
 use coupler_core::model::Snapshot;
 use coupler_core::protocol::Request;
@@ -11,17 +11,7 @@ use gtk::prelude::*;
 use std::rc::Rc;
 
 fn chip_wrap() -> WrapBox {
-    let w = WrapBox::new(4, 4);
-    w.add_css_class("k-chip-row");
-    w
-}
-
-fn badge(text: &str, tone: Option<&str>) -> gtk::Label {
-    let l = label(text, &["k-badge"]);
-    if let Some(t) = tone {
-        l.add_css_class(t);
-    }
-    l
+    kit::badge_row([])
 }
 
 fn action_btn(text: &str, class: Option<&str>, tip: &str) -> gtk::Button {
@@ -61,9 +51,7 @@ pub fn build(board: &Rc<Board>, s: &Snapshot) {
     }
 
     if s.volumes.is_empty() {
-        let empty = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        empty.add_css_class("k-card");
-        empty.add_css_class("k-quiet");
+        let empty = kit::card(None, Emphasis::Quiet);
         empty.append(&label(
             "No removable drives connected",
             &["drv-empty-title"],
@@ -118,29 +106,16 @@ pub fn build(board: &Rc<Board>, s: &Snapshot) {
 }
 
 fn render_volume(board: &Rc<Board>, v: &Volume) {
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 7);
-    card.add_css_class("k-card");
-    card.add_css_class("drv-card");
-
-    let (tone_cls, badge_cls, glyph_tone) = match v.state {
-        VolumeState::EjectBlocked => ("k-tint", Some("k-stop"), "k-stop"),
-        VolumeState::Error => ("k-tint", Some("k-stop"), "k-stop"),
-        VolumeState::Flushing => ("k-tint", Some("k-caution"), "k-caution"),
-        VolumeState::Locked | VolumeState::HeldWhileLocked => {
-            ("k-tint", Some("k-caution"), "k-caution")
-        }
-        VolumeState::Mounted => ("k-outline", Some("k-frost"), "k-frost"),
-        VolumeState::Unmounted => ("k-quiet", None, ""),
-    };
-    card.add_css_class(tone_cls);
-    match v.state {
-        VolumeState::EjectBlocked | VolumeState::Error => card.add_css_class("k-stop"),
+    let (tone, emphasis) = match v.state {
+        VolumeState::EjectBlocked | VolumeState::Error => (Some(Status::Stop), Emphasis::Tint),
         VolumeState::Flushing | VolumeState::Locked | VolumeState::HeldWhileLocked => {
-            card.add_css_class("k-caution")
+            (Some(Status::Caution), Emphasis::Tint)
         }
-        VolumeState::Mounted => card.add_css_class("k-frost"),
-        VolumeState::Unmounted => {}
-    }
+        VolumeState::Mounted => (Some(Status::Frost), Emphasis::Outline),
+        VolumeState::Unmounted => (None, Emphasis::Quiet),
+    };
+    let card = kit::card(tone, emphasis);
+    card.add_css_class("drv-card");
 
     let is_busy = board.is_busy(&format!("drv:{}", v.id));
 
@@ -154,8 +129,8 @@ fn render_volume(board: &Rc<Board>, v: &Volume) {
         coupler_core::bar::DRIVE
     };
     let glyph = label(glyph_str, &["drv-glyph"]);
-    if !glyph_tone.is_empty() {
-        glyph.add_css_class(glyph_tone);
+    if tone.is_some() {
+        glyph.add_css_class(kit::tone_class(tone));
     }
     glyph.set_valign(gtk::Align::Center);
     top.append(&glyph);
@@ -177,9 +152,7 @@ fn render_volume(board: &Rc<Board>, v: &Volume) {
     title_col.append(&sub_lbl);
     top.append(&title_col);
 
-    let status_badge = badge(v.state.label(), badge_cls);
-    status_badge.set_valign(gtk::Align::Center);
-    top.append(&status_badge);
+    top.append(&badge(v.state.label(), tone));
     card.append(&top);
 
     // ---- metadata badge row (wraps cleanly across widths & scales) ----
@@ -191,7 +164,7 @@ fn render_volume(board: &Rc<Board>, v: &Volume) {
         chips.append(&badge(&format_bytes(v.size_bytes), None));
     }
     if v.read_only {
-        chips.append(&badge("RO", Some("k-caution")));
+        chips.append(&badge("RO", Some(Status::Caution)));
     }
     if v.encrypted {
         let enc_label = if v.unlocked {
@@ -203,11 +176,15 @@ fn render_volume(board: &Rc<Board>, v: &Volume) {
         };
         chips.append(&badge(
             &enc_label,
-            Some(if v.unlocked { "k-go" } else { "k-caution" }),
+            Some(if v.unlocked {
+                Status::Go
+            } else {
+                Status::Caution
+            }),
         ));
     }
     if v.broker_secret.is_some() {
-        chips.append(&badge("Broker", Some("k-frost")));
+        chips.append(&badge("Broker", Some(Status::Frost)));
     }
     if !v.connection_bus.is_empty() {
         chips.append(&badge(&v.connection_bus.to_ascii_uppercase(), None));
@@ -291,7 +268,7 @@ fn render_volume(board: &Rc<Board>, v: &Volume) {
             actions.append(&ej_b);
         }
         VolumeState::Flushing => {
-            let note = badge("Syncing writes, do not unplug", Some("k-caution"));
+            let note = badge("Syncing writes, do not unplug", Some(Status::Caution));
             actions.append(&note);
         }
         VolumeState::EjectBlocked => {
@@ -519,7 +496,7 @@ fn render_blockers(board: &Rc<Board>, card: &gtk::Box, v: &Volume, is_busy: bool
         } else {
             format!("{} (PID {})", h.app, h.pid)
         };
-        let app_lbl = label(&app_title, &["drv-handle-app", "k-num"]);
+        let app_lbl = label(&app_title, &["drv-handle-app"]);
         app_lbl.set_hexpand(true);
         app_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
         top.append(&app_lbl);
@@ -529,11 +506,7 @@ fn render_blockers(board: &Rc<Board>, card: &gtk::Box, v: &Volume, is_busy: bool
         }
         top.append(&badge(
             h.kind.short_label(),
-            if h.kind.is_write() {
-                Some("k-stop")
-            } else {
-                None
-            },
+            h.kind.is_write().then_some(Status::Stop),
         ));
         row.append(&top);
 
