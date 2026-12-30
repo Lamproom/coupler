@@ -115,7 +115,10 @@ def device_tile(d: Dev):
     cls = ["tile", "device"] + {"red": ["stop"], "amber": ["caution"]}.get(d.level, [])
     cls += [] if d.connected else ["away"]
     sub = [d.since] + ([d.via] if d.via else []) + ([d.left] if d.left else [])
-    text = kit.VBox([kit.Label(d.name, "name", ellipsize=True), kit.Label(DOT.join(sub), "sub")], 2, hexpand=True)
+    # The drawer wraps a long line; the kit's labels do not.
+    lines = [sub] if len(sub) < 3 else [sub[:-1], sub[-1:]]
+    text = kit.VBox([kit.Label(d.name, "name", ellipsize=True)] + [kit.Label(DOT.join(x), "sub") for x in lines], 2,
+                    hexpand=True)
     top = [kit.Label(d.glyph, "glyph", valign="center"), text]
     if d.percent is not None:
         pct = ["percent"] + ({"red": ["stop"], "amber": ["caution"], "frost": ["frost"]}.get(d.level, []))
