@@ -1341,6 +1341,8 @@ mod tests {
                 {
                     break;
                 }
+                // A read with a timeout is not restarted after a signal.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => panic!("unexpected read error: {e}"),
             }
         }
