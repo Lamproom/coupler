@@ -309,7 +309,7 @@ pub fn probe_adapter(
     let onboard_disabled =
         find_usb_device(MEDIATEK_VID, MEDIATEK_PID).and_then(|(_, auth)| auth.map(|a| !a));
     let autosuspend_off = btusb_autosuspend_off();
-    classify_adapter(UsbFacts {
+    let mut health = classify_adapter(UsbFacts {
         hci,
         powered,
         bluez_running,
@@ -317,7 +317,24 @@ pub fn probe_adapter(
         ub500_present,
         onboard_disabled,
         autosuspend_off,
-    })
+    });
+    // Both units are the user's own; without them the buttons could only
+    // fail.
+    health.can_reset_ub500 &= unit_installed(WATCHDOG_UNIT);
+    health.can_force_central = unit_installed(FORCE_CENTRAL_UNIT);
+    health
+}
+
+/// Whether a system unit is on disk.
+fn unit_installed(unit: &str) -> bool {
+    [
+        "/etc/systemd/system",
+        "/run/systemd/system",
+        "/usr/local/lib/systemd/system",
+        "/usr/lib/systemd/system",
+    ]
+    .iter()
+    .any(|dir| std::path::Path::new(dir).join(unit).exists())
 }
 
 /// Starts one of Coupler's allowlisted systemd system units through polkit.

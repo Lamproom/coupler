@@ -5,7 +5,7 @@
 //! `[calls] poll_minutes`, keeps the next call that starts within
 //! `lookahead_hours` (or the one running), and warns while there is still
 //! time to charge: a device of a kind the config names that is connected,
-//! discharging and has fewer hours left (its forecast) than it takes to
+//! discharging and has fewer hours of use left (its forecast) than it takes to
 //! reach the end of the call.
 
 use crate::model::{Device, Kind};
@@ -27,7 +27,7 @@ pub struct CallWarning {
     pub device: String,
     pub name: String,
     pub call: Call,
-    /// Hours the device has left.
+    /// Hours of use the device has left.
     pub hours_left: f64,
 }
 
@@ -102,7 +102,7 @@ pub fn warnings(
         .iter()
         .filter(|d| kinds.contains(&d.kind) && d.connected && d.charging != Some(true))
         .filter_map(|d| {
-            let h = d.hours_left?;
+            let h = d.hours_to_empty()?;
             (h < need).then(|| CallWarning {
                 device: d.id.clone(),
                 name: d.name.clone(),

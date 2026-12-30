@@ -87,6 +87,8 @@ pub struct State {
     session_locked: bool,
     /// Last unlock prompt broadcast.
     unlock_prompt: Option<coupler_core::drives::UnlockPrompt>,
+    /// An [`update_soon`] is waiting to be sent.
+    soon: bool,
     /// Whether the drawer is currently open (gates Telegraph pairing prompts).
     board_visible: bool,
 }
@@ -191,7 +193,8 @@ fn emit_watches(st: &mut State, changes: &[Change]) {
         return;
     }
     for c in changes {
-        let public = c.device.public();
+        let mut public = c.device.public();
+        public.removed = c.removed;
         if st.last_watches.get(&c.device.id) == Some(&public) {
             continue;
         }
@@ -200,8 +203,7 @@ fn emit_watches(st: &mut State, changes: &[Change]) {
             st.last_watches.clear();
             return;
         }
-        let gone = !c.device.connected && !st.yard.devices().iter().any(|d| d.id == c.device.id);
-        if gone {
+        if c.removed {
             st.last_watches.remove(&c.device.id);
         } else {
             st.last_watches.insert(c.device.id.clone(), public);
@@ -266,6 +268,27 @@ fn bar_line(st: &State, lamp: Lamp) -> String {
     .unwrap_or_default()
 }
 
+/// How long [`update_soon`] gathers changes for.
+const SOON: Duration = Duration::from_secs(1);
+
+/// Changes the yard now and hands it on within a second, together with
+/// whatever else came in meanwhile: for changes that come many at a time and
+/// that nobody waits for.
+pub fn update_soon(d: &Shared, f: impl FnOnce(&mut Yard)) {
+    let mut st = d.lock();
+    f(&mut st.yard);
+    if std::mem::replace(&mut st.soon, true) {
+        return;
+    }
+    drop(st);
+    let d = d.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(SOON);
+        d.lock().soon = false;
+        update(&d, |_| {});
+    });
+}
+
 /// Changes the yard and hands on what changed: to the store, the watchers,
 /// the bars and the drawer. Every source goes through here.
 pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
@@ -299,6 +322,8 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
         }
         return;
     }
+    st.pairing = st.yard.pairing();
+    st.adapter = st.yard.adapter_health().cloned();
     st.volumes = st.yard.volumes().to_vec();
     st.session_locked = st.yard.session_locked();
     st.unlock_prompt = st.yard.unlock_prompt().cloned();
@@ -982,18 +1007,13 @@ fn check_wear(d: &Shared, store: &Store, now: u64) {
                 .replace("{note}", &note)
         };
         let argv: Vec<String> = cmd.iter().map(fill).collect();
-        match std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .status()
-        {
-            Ok(s) if s.success() => {
+        // The history waits on this thread, so the command gets a limit.
+        match crate::calls::output(&argv, Duration::from_secs(30)) {
+            Ok(_) => {
                 eprintln!("coupler: reported {name}'s battery wear");
                 let _ = store.set_wear_reported(&id, now);
             }
-            Ok(s) => eprintln!("coupler: wear_command exited with {s}"),
-            Err(e) => eprintln!("coupler: cannot run wear_command: {e}"),
+            Err(e) => eprintln!("coupler: wear_command: {e}"),
         }
     }
     update(d, |y| {
@@ -1109,6 +1129,52 @@ fn watch_config(d: Shared) {
     }
 }
 
+/// The history, or one in memory when the file cannot be used (a full disk,
+/// a damaged database): the lamp and the alerts matter more than the log.
+fn open_store(keep_ms: u64) -> Result<Store> {
+    let file = paths::db_file();
+    let opened = Store::open(&file).and_then(|s| {
+        s.prune(now_ms().saturating_sub(keep_ms))?;
+        Ok(s)
+    });
+    opened.or_else(|e| {
+        eprintln!(
+            "coupler: history: {e:#}; running without {} until the daemon restarts",
+            paths::tilde(&file)
+        );
+        Store::in_memory()
+    })
+}
+
+/// Ends the daemon when its socket is gone or another took its place:
+/// nobody can reach it any more, so it would only go on watching drives and
+/// lights unseen. Test runs that delete their runtime folder used to leave
+/// such daemons behind for days. systemd starts the real one again.
+fn guard_socket(d: Shared) {
+    use std::os::unix::fs::MetadataExt;
+    let path = paths::socket_path();
+    let id = || std::fs::metadata(&path).ok().map(|m| (m.dev(), m.ino()));
+    let bound = id();
+    let Ok(ino) = crate::notify::Inotify::new() else {
+        return;
+    };
+    let mask = crate::notify::CHANGES | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+    if ino.add(&paths::runtime_dir(), mask).is_err() {
+        return;
+    }
+    loop {
+        if id() != bound {
+            eprintln!("coupler: {} is gone; quitting", path.display());
+            broadcast(&mut d.lock().boards, &event_line(&Event::Quit));
+            std::thread::sleep(Duration::from_millis(200));
+            std::process::exit(1);
+        }
+        if ino.wait(None).is_err() {
+            return;
+        }
+    }
+}
+
 /// `coupler daemon`.
 pub fn run() -> Result<i32> {
     let (cfg, cfg_error) = Config::load();
@@ -1122,9 +1188,7 @@ pub fn run() -> Result<i32> {
         );
         return Ok(coupler_core::transport::ALREADY_RUNNING);
     };
-    let store = Store::open(&paths::db_file())?;
-    let keep_ms = cfg.history.keep_days as u64 * 86_400_000;
-    store.prune(now_ms().saturating_sub(keep_ms))?;
+    let store = open_store(cfg.history.keep_days as u64 * 86_400_000)?;
     let (store_tx, store_rx) = mpsc::channel::<StoreOp>();
     let (lights_tx, lights_rx) = mpsc::channel();
     let board = std::env::var_os("COUPLER_NO_BOARD").is_none_or(|v| v.is_empty() || v == "0");
@@ -1149,6 +1213,7 @@ pub fn run() -> Result<i32> {
             volumes: vec![],
             session_locked: false,
             unlock_prompt: None,
+            soon: false,
             board_visible: false,
         }),
         store: store_tx,
@@ -1166,6 +1231,10 @@ pub fn run() -> Result<i32> {
         coupler_core::version(),
         paths::tilde(&paths::db_file())
     );
+    {
+        let d = d.clone();
+        std::thread::spawn(move || guard_socket(d));
+    }
     {
         let d = d.clone();
         std::thread::spawn(move || crate::lights::run(d, lights_rx));
@@ -1245,6 +1314,7 @@ mod tests {
             volumes: vec![],
             session_locked: false,
             unlock_prompt: None,
+            soon: false,
             board_visible: false,
         }
     }
@@ -1327,6 +1397,7 @@ mod tests {
                 connection: false,
                 battery: false,
                 first: false,
+                removed: !d.connected,
             }]
         };
 

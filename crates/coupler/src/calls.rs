@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-fn pidfd_open(pid: u32) -> Option<OwnedFd> {
+pub fn pidfd_open(pid: u32) -> Option<OwnedFd> {
     // SAFETY: plain syscall on our unreaped child pid; fd is checked >= 0.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
     if fd < 0 {
@@ -22,7 +22,7 @@ fn pidfd_open(pid: u32) -> Option<OwnedFd> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn pidfd_open(_pid: u32) -> Option<OwnedFd> {
+pub fn pidfd_open(_pid: u32) -> Option<OwnedFd> {
     None
 }
 
@@ -110,8 +110,8 @@ fn wait_with_pidfd(
 }
 
 /// Runs `argv` and returns its output, giving up after `timeout`.
-fn output(argv: &[String], timeout: Duration) -> Result<String, String> {
-    let (cmd, args) = argv.split_first().ok_or("[calls] command is empty")?;
+pub fn output(argv: &[String], timeout: Duration) -> Result<String, String> {
+    let (cmd, args) = argv.split_first().ok_or("the command is empty")?;
     let mut child = std::process::Command::new(cmd)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -149,8 +149,9 @@ fn output(argv: &[String], timeout: Duration) -> Result<String, String> {
 
 pub fn run(d: Shared) {
     let mut notifier = crate::alerts::Notifier::new();
-    // (device, call) pairs already told about.
-    let mut told: HashSet<(String, String)> = HashSet::new();
+    // What was told already: the device, the call and when it starts (every
+    // meeting of a series has the series' uid).
+    let mut told: HashSet<(String, String, u64)> = HashSet::new();
     let mut last_error = String::new();
     loop {
         let cfg = d.lock().yard.config().clone();
@@ -187,7 +188,8 @@ pub fn run(d: Shared) {
             st.yard.call_warnings()
         };
         for w in warnings {
-            if !told.insert((w.device.clone(), w.call.uid.clone())) || !cfg.battery.notify {
+            let key = (w.device.clone(), w.call.uid.clone(), w.call.start);
+            if !cfg.battery.notify || told.contains(&key) {
                 continue;
             }
             let summary = w.words(now);
@@ -195,8 +197,12 @@ pub fn run(d: Shared) {
                 "About {} left. Charge it before the call.",
                 coupler_core::forecast::words(w.hours_left)
             );
-            if let Err(e) = notifier.send(&summary, &body, 1) {
-                eprintln!("coupler: cannot notify: {e:#}");
+            // One that did not get through is tried again next time.
+            match notifier.send(&summary, &body, 1) {
+                Ok(_) => {
+                    told.insert(key);
+                }
+                Err(e) => eprintln!("coupler: cannot notify: {e:#}"),
             }
         }
         std::thread::sleep(every);

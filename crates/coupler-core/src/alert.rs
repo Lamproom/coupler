@@ -52,7 +52,7 @@ pub fn step(d: &Device, t: &Thresholds, alerted: Option<u8>) -> Step {
 pub fn message(d: &Device, t: &Thresholds) -> (String, String) {
     let p = d.battery_percent.unwrap_or_default();
     let summary = format!("{} is at {p}%", d.name);
-    let body = match d.hours_left {
+    let body = match d.hours_to_empty() {
         Some(h) if d.short(t) && p > t.amber => format!(
             "It won't last the day: about {} left. Charge it soon.",
             crate::forecast::words(h)

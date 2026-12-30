@@ -112,20 +112,7 @@ fn load_bluez(conn: &Connection, d: &Shared) -> Option<String> {
                     ));
                 }
             }
-            let powered = if adapters.is_empty() {
-                None
-            } else {
-                Some(adapters.iter().any(|(_, p)| *p))
-            };
-            let adapter = adapters
-                .iter()
-                .map(|(p, _)| p.as_str())
-                .min()
-                .map(String::from);
-            update(d, |y| {
-                y.bluez_reset(devices, powered);
-                y.set_adapter(adapter);
-            });
+            update(d, |y| y.bluez_reset(devices, adapters));
             refresh_diagnostics(d);
         }
         Err(e) => eprintln!("coupler: BlueZ: {e:#}"),
@@ -200,14 +187,21 @@ fn handle(conn: &Connection, d: &Shared, m: &Message, owners: &mut Owners) {
                         let conn_changed = changed.contains_key("Connected");
                         let rssi_invalidated = !changed.contains_key("RSSI")
                             && invalidated.iter().any(|k| k == "RSSI");
-                        update(d, |y| {
+                        let apply = |y: &mut coupler_core::yard::Yard| {
                             if !changed.is_empty() {
                                 y.bluez_changed(&path, &changed);
                             }
                             if rssi_invalidated {
                                 y.bluez_invalidated(&path, &invalidated);
                             }
-                        });
+                        };
+                        // A scan hears every beacon in the building several
+                        // times a second: signal strength alone can wait.
+                        if BtDevice::only_signal(&changed) {
+                            crate::daemon::update_soon(d, apply);
+                        } else {
+                            update(d, apply);
+                        }
                         if conn_changed {
                             // Delay slightly so BlueZ/HCI settles link role after connect.
                             let d2 = d.clone();
@@ -225,7 +219,7 @@ fn handle(conn: &Connection, d: &Shared, m: &Message, owners: &mut Owners) {
                 }
                 dbus::ADAPTER1 => {
                     if let Some(on) = changed.get("Powered").and_then(Value::as_bool) {
-                        update(d, |y| y.adapter_powered(on));
+                        update(d, |y| y.adapter_powered(&path, on));
                         refresh_diagnostics(d);
                     }
                 }
@@ -253,12 +247,7 @@ fn handle(conn: &Connection, d: &Shared, m: &Message, owners: &mut Owners) {
             }
             if let Some(a) = ifaces.get(dbus::ADAPTER1) {
                 let on = a.get("Powered").and_then(Value::as_bool).unwrap_or(false);
-                update(d, |y| {
-                    if y.adapter().is_none_or(|cur| obj.as_str() < cur) {
-                        y.set_adapter(Some(obj.clone()));
-                    }
-                    y.adapter_powered(on);
-                });
+                update(d, |y| y.adapter_powered(&obj, on));
                 refresh_diagnostics(d);
             }
         }

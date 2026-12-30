@@ -51,7 +51,13 @@ From `org.bluez.Device1` Coupler reads `Address`, `Alias` (else `Name`),
 `Percentage`. Only paired devices are listed. The kind comes from `Icon`:
 `input-mouse` and `input-tablet` are a mouse, `audio-headset` and `audio-headphones` a headset,
 `input-keyboard` a keyboard, `input-gaming` a controller, anything else
-other. `Adapter1.Powered` is the lamp's Bluetooth on or off.
+other. Bluetooth is on while any adapter's `Adapter1.Powered` is, and a
+device paired with two adapters is one entry, taken from the adapter it is
+connected through.
+
+BlueZ sends a new `RSSI` for every nearby device about once a second during
+a scan. A change that is only signal waits up to a second and goes out with
+the others, so a busy room is one redraw a second, not dozens.
 
 Connect and Disconnect call `Device1.Connect` and `Device1.Disconnect` on
 their own connection with a 30 second timeout, off the daemon's lock, and
@@ -75,7 +81,9 @@ reports, the battery and charging come from UPower (it reads HID++ and
 knows when it charges) and everything else from BlueZ. A disconnected
 device has no battery: the old percent is history, not state. A UPower
 device that vanishes (the mouse asleep) stays listed as not connected for
-the rest of the session.
+the rest of the session. A device you forget leaves the list at once and
+does not come back as a UPower row; its last public line has
+`"removed": true`.
 
 The list is ordered connected first, then by kind (mouse, keyboard,
 headset, controller, other, lights), then by name. Each device carries
@@ -188,8 +196,8 @@ agent callback pins requests to the active target device path (except
 flows:
 
 - Just Works (`RequestAuthorization`): inline stage trail, zero modal popup.
-- Numeric comparison (`RequestConfirmation`): red tile with 6-digit code,
-  30s countdown, bar lamp red, and Telegraph toast when the drawer is hidden.
+- Numeric comparison (`RequestConfirmation`): caution tile with 6-digit code,
+  30s countdown, bar lamp amber, and Telegraph toast when the drawer is hidden.
 - Keyboard passkey (`DisplayPasskey`, `DisplayPinCode`): frost tile with
   per-digit slots driven live by BlueZ's `entered` counter and Cancel.
 - PIN / passkey input (`RequestPinCode`, `RequestPasskey`): caution tile
@@ -256,20 +264,30 @@ Fields may be added, never renamed or removed.
 
 The devices lamp shows the connected device with the lowest battery that
 is not charging; with none, the one that is charging; with none at all, the
-Bluetooth glyph (crossed out while the adapter is off). Its level:
+Bluetooth glyph, crossed out while the adapter is off (class
+`bluetooth-off`) or BlueZ or its adapter is missing (`bluetooth-missing`).
+Its level:
 
 | Level | When |
 | --- | --- |
 | `quiet` | every battery above `[battery] amber` |
 | `frost` | the lamp's device is charging |
-| `amber` | a connected device at or under `amber` (25), or with fewer than `amber_hours` (8) left at its own drain |
+| `amber` | a connected device at or under `amber` (25), or with fewer than `amber_hours` (8) of use left at its own drain; a passkey or PIN waiting for you |
 | `red` | a connected device at or under `red` (10) |
 
 Any device at amber or red colors the lamp, even when the lamp shows
 another. The devices lamp emits the battery value as `percentage` and shows
 it beside the glyph when `[bar] show_percent = true` (the default). The
 tooltip lists each connected device and its battery; it never holds anything
-but device names and numbers.
+but device names and numbers. When the config names lights, the line also
+has `lights_on` (`true` or `false`), for a bar that draws both on one lamp.
+
+The drives lamp (`--drives`) shows the most urgent thing any drive is
+doing. Its first class is the color and its second the state, which is also
+`alt`: `red blocked`, `amber flushing`, `red error`, `amber locked` (also
+held while the screen is locked), `frost mounted`, `quiet` for a drive that
+is only plugged in, and empty text with none. The drawer's header chip says
+the same when it is more urgent than any battery.
 
 The lights lamp is a bulb, on or off. `--lights on` and `--lights off`
 print empty text (waybar hides the module) unless the lights are in that
@@ -292,7 +310,10 @@ SQLite in WAL mode at `~/.local/state/coupler/history.db`, migrated by
 
 Lights are not recorded. Rows older than `[history] keep_days` (400) are
 pruned at start and once a day. The store has its own thread; the daemon
-never waits on the disk.
+never waits on the disk. A history that cannot be opened (a newer version's
+file, a damaged one, a full disk) does not stop Coupler: it logs why, leaves
+the file alone and keeps this run's history in memory, and `coupler doctor`
+warns.
 
 ## Time left
 
@@ -345,9 +366,16 @@ Every `[calls] poll_minutes` (5) the daemon runs `[calls] command`
 call (`calls.rs`): not all day, with a meeting link or kind, running or
 starting within `lookahead_hours` (4). The yard warns for each device of
 `[calls] kinds` (headset, mouse) that is connected, discharging and has
-fewer hours left than until the call ends. A warning turns the lamp amber,
+fewer hours of use left than until the call ends. A warning turns the lamp amber,
 adds a line to the tooltip and to the top of the Devices tab, and sends one
-notification per device per call. A missing Timetable is logged once and
+notification per device per call (a call that moves is a new one, and a
+notification that could not be sent is tried again at the next ask). A missing Timetable is logged once and
+A headset that is off all night drains over days but lasts hours on a call.
+So the fit also counts only the time the device was connected
+(`in_use_per_hour`, from the connects and disconnects in the store), and
+`hours_in_use` from it is what the lamp, `amber_hours` and the call warning
+use. The public `hours_left` stays the time by the clock.
+
 means no call.
 
 ## Config

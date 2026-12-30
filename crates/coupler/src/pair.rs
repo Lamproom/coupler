@@ -221,6 +221,15 @@ fn cached_or_discover_adapter(d: &Shared, conn: &Connection) -> Result<String> {
     Ok(p)
 }
 
+/// The adapter a device belongs to, from its object path
+/// (`/org/bluez/hci1/dev_...`): the only one that can remove it.
+fn adapter_of(device_path: &str) -> Result<&str> {
+    device_path
+        .rsplit_once("/dev_")
+        .map(|(adapter, _)| adapter)
+        .ok_or_else(|| anyhow!("{device_path} is not a BlueZ device"))
+}
+
 fn call<B>(conn: &Connection, path: &str, iface: &str, method: &str, body: &B) -> Result<()>
 where
     B: serde::ser::Serialize + zbus::zvariant::DynamicType,
@@ -519,10 +528,9 @@ pub fn set_trusted(d: &Shared, id: &str, trusted: bool) -> Result<()> {
 pub fn forget(d: &Shared, id: &str) -> Result<()> {
     let (_addr, _name, path) = device_path_for(d, id)?;
     let conn = dbus::system(Duration::from_secs(5))?;
-    let adapter_path = cached_or_discover_adapter(d, &conn)?;
     call(
         &conn,
-        &adapter_path,
+        adapter_of(&path)?,
         dbus::ADAPTER1,
         "RemoveDevice",
         &(OwnedObjectPath::try_from(path.as_str())?,),
@@ -548,10 +556,9 @@ pub fn re_pair(d: &Shared, id: &str, auto_trust: bool) -> Result<()> {
     if let Some(path) = existing_path {
         let removed = (|| -> Result<()> {
             let conn = dbus::system(Duration::from_secs(5))?;
-            let adapter_path = cached_or_discover_adapter(d, &conn)?;
             call(
                 &conn,
-                &adapter_path,
+                adapter_of(&path)?,
                 dbus::ADAPTER1,
                 "RemoveDevice",
                 &(OwnedObjectPath::try_from(path.as_str())?,),
@@ -1211,7 +1218,7 @@ mod tests {
                         ..Default::default()
                     },
                 ],
-                Some(true),
+                vec![("/org/bluez/hci0".into(), true)],
             );
             st.yard.base_station(Some("Arctis Nova Pro"));
             st.yard.refresh(1);

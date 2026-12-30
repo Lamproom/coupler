@@ -90,6 +90,16 @@ impl Store {
         Ok(store)
     }
 
+    /// A history kept in memory for this run, when the file cannot be used:
+    /// alerts and forecasts still work, and nothing is written.
+    pub fn in_memory() -> Result<Store> {
+        let store = Store {
+            conn: Connection::open_in_memory()?,
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
     /// Opens the history to read, or `None` when there is none yet.
     pub fn open_read(path: &Path) -> Result<Option<Store>> {
         if !path.exists() {
@@ -267,7 +277,31 @@ impl Store {
     /// A device's drain, fit from its readings over the last weeks.
     pub fn drain(&self, device: &str, now: u64) -> Result<Option<crate::forecast::Drain>> {
         let since = now.saturating_sub(crate::forecast::WINDOW_MS);
-        Ok(crate::forecast::fit(&self.readings(device, since)?))
+        Ok(crate::forecast::fit(
+            &self.readings(device, since)?,
+            &self.away(device, since)?,
+        ))
+    }
+
+    /// When a device was disconnected since `since`, oldest first.
+    fn away(&self, device: &str, since: u64) -> Result<Vec<(u64, u64)>> {
+        let mut out = vec![];
+        // The first thing known being a connect means it was away until then.
+        let mut from = None;
+        let mut first = true;
+        for e in self
+            .events_for(device, since, usize::MAX >> 1)?
+            .iter()
+            .rev()
+        {
+            if e.what == "disconnected" {
+                from.get_or_insert(e.at);
+            } else if let Some(f) = from.take().or(first.then_some(0)) {
+                out.push((f, e.at));
+            }
+            first = false;
+        }
+        Ok(out)
     }
 
     /// Connects and disconnects, newest first.
@@ -333,6 +367,7 @@ mod tests {
             connection,
             battery,
             first: false,
+            removed: false,
         }
     }
 

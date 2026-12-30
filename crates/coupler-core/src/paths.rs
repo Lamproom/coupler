@@ -46,6 +46,17 @@ pub fn runtime_dir() -> PathBuf {
     base.join(format!("coupler-{}", unsafe { libc::getuid() }))
 }
 
+/// Whether this process has a runtime folder of its own, not the login
+/// session's: a test run or a sandbox. The user's `coupler.service` is not
+/// this one's daemon, and none is started here unasked.
+pub fn private_runtime() -> bool {
+    if env_dir("COUPLER_RUNTIME_DIR").is_some() {
+        return true;
+    }
+    let session = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+    env_dir("XDG_RUNTIME_DIR").is_some_and(|d| d != session && session.is_dir())
+}
+
 pub fn socket_path() -> PathBuf {
     runtime_dir().join("coupler.sock")
 }

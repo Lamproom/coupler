@@ -17,6 +17,8 @@ pub const WINDOW_MS: u64 = 8 * 7 * 86_400_000;
 const MIN_DROP: f64 = 10.0;
 /// ... and hours of discharge.
 const MIN_HOURS: f64 = 24.0;
+/// ... and hours connected, for the drain in use.
+const MIN_HOURS_IN_USE: f64 = 2.0;
 
 /// A device's drain.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,6 +27,9 @@ pub struct Drain {
     pub per_hour: f64,
     /// Hours of discharge the fit saw.
     pub hours: f64,
+    /// Percent per hour counting only the time it was connected, when the
+    /// history says enough about that.
+    pub in_use_per_hour: Option<f64>,
 }
 
 impl Drain {
@@ -32,12 +37,22 @@ impl Drain {
     pub fn hours_left(&self, percent: u8, to: u8) -> f64 {
         (percent.saturating_sub(to)) as f64 / self.per_hour
     }
+
+    /// Hours of use until `percent` runs down to `to`: what a headset that
+    /// spends most of the day switched off has left on a call.
+    pub fn hours_in_use(&self, percent: u8, to: u8) -> Option<f64> {
+        self.in_use_per_hour
+            .map(|r| (percent.saturating_sub(to)) as f64 / r)
+    }
 }
 
 /// Fits the drain from readings, oldest first. `None` until there is
 /// enough history: at least 10% dropped over at least a day of discharge.
-pub fn fit(readings: &[Reading]) -> Option<Drain> {
-    let (mut drop, mut ms) = (0.0f64, 0u64);
+///
+/// `away` is when the device was disconnected (from, to), oldest first: the
+/// same drop over the rest of the time is the drain in use.
+pub fn fit(readings: &[Reading], away: &[(u64, u64)]) -> Option<Drain> {
+    let (mut drop, mut ms, mut away_ms) = (0.0f64, 0u64, 0u64);
     // The current discharge: its first step down (at, percent), and the
     // last level and step.
     let mut first: Option<(u64, u8)> = None;
@@ -50,6 +65,10 @@ pub fn fit(readings: &[Reading]) -> Option<Drain> {
         {
             drop += (p0 - p1) as f64;
             ms += t1 - t0;
+            away_ms += away
+                .iter()
+                .map(|&(from, to)| to.min(t1).saturating_sub(from.max(t0)))
+                .sum::<u64>();
         }
         *first = None;
         *last = None;
@@ -76,9 +95,11 @@ pub fn fit(readings: &[Reading]) -> Option<Drain> {
     }
     close(&mut first, &mut last);
     let hours = ms as f64 / 3_600_000.0;
+    let in_use = ms.saturating_sub(away_ms) as f64 / 3_600_000.0;
     (drop >= MIN_DROP && hours >= MIN_HOURS).then_some(Drain {
         per_hour: drop / hours,
         hours,
+        in_use_per_hour: (in_use >= MIN_HOURS_IN_USE).then_some(drop / in_use),
     })
 }
 
@@ -136,8 +157,8 @@ pub fn wear(readings: &[Reading], now: u64) -> Option<Wear> {
         .copied()
         .collect();
     let w = Wear {
-        drain_then: fit(&then)?.per_hour * 24.0,
-        drain_now: fit(&recent)?.per_hour * 24.0,
+        drain_then: fit(&then, &[])?.per_hour * 24.0,
+        drain_now: fit(&recent, &[])?.per_hour * 24.0,
         charge_then: charge_hours(&then)?,
         charge_now: charge_hours(&recent)?,
     };
@@ -183,11 +204,29 @@ mod tests {
             rs.push(r(i * 40, p, None));
             rs.push(r(i * 40 + 20, p, Some(false)));
         }
-        let d = fit(&rs).unwrap();
+        let d = fit(&rs, &[]).unwrap();
         assert!((d.per_hour - 0.125).abs() < 1e-9, "{d:?}");
         assert_eq!(d.hours, 120.0);
         assert!((d.hours_left(70, 0) - 560.0).abs() < 1e-6);
         assert!((d.hours_left(70, 10) - 480.0).abs() < 1e-6);
+    }
+
+    /// Six hours of use a day: the headset drops 40% over 24 hours of use,
+    /// not over the four days they were spread across.
+    #[test]
+    fn time_switched_off_is_not_use() {
+        let mut rs = vec![r(0, 100, Some(false))];
+        let mut away = vec![];
+        for day in 0..5u64 {
+            rs.push(r(day * 24, 90 - 10 * day as u8, Some(false)));
+            away.push(((day * 24 + 6) * H, (day * 24 + 24) * H));
+        }
+        let d = fit(&rs, &away).unwrap();
+        assert!((d.per_hour - 40.0 / 96.0).abs() < 1e-9, "{d:?}");
+        assert!((d.in_use_per_hour.unwrap() - 40.0 / 24.0).abs() < 1e-9);
+        assert!((d.hours_in_use(50, 0).unwrap() - 30.0).abs() < 1e-6);
+        // Hardly connected at all: no drain in use to trust.
+        assert_eq!(fit(&rs, &[(0, 200 * H)]).unwrap().in_use_per_hour, None);
     }
 
     #[test]
@@ -206,7 +245,7 @@ mod tests {
             r(60, 100, Some(false)),
             r(70, 90, Some(false)),
         ];
-        let d = fit(&rs).unwrap();
+        let d = fit(&rs, &[]).unwrap();
         // (10 + 5) percent over (20 + 10) hours; the third has one step.
         assert!((d.per_hour - 0.5).abs() < 1e-9, "{d:?}");
         assert_eq!(d.hours, 30.0);
@@ -214,14 +253,14 @@ mod tests {
 
     #[test]
     fn too_little_history() {
-        assert!(fit(&[]).is_none());
+        assert!(fit(&[], &[]).is_none());
         // One step: no span to measure.
-        assert!(fit(&[r(0, 85, None), r(70, 80, None)]).is_none());
+        assert!(fit(&[r(0, 85, None), r(70, 80, None)], &[]).is_none());
         // Enough drop, not a day of it.
-        assert!(fit(&[r(0, 100, None), r(1, 95, None), r(10, 80, None)]).is_none());
+        assert!(fit(&[r(0, 100, None), r(1, 95, None), r(10, 80, None)], &[]).is_none());
         // A day, not enough drop.
-        assert!(fit(&[r(0, 100, None), r(1, 95, None), r(40, 90, None)]).is_none());
-        assert!(fit(&[r(0, 100, None), r(1, 95, None), r(40, 85, None)]).is_some());
+        assert!(fit(&[r(0, 100, None), r(1, 95, None), r(40, 90, None)], &[]).is_none());
+        assert!(fit(&[r(0, 100, None), r(1, 95, None), r(40, 85, None)], &[]).is_some());
     }
 
     #[test]

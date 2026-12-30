@@ -148,6 +148,9 @@ pub struct AdapterHealth {
     pub autosuspend_off: Option<bool>,
     #[serde(default)]
     pub can_reset_ub500: bool,
+    /// `bt-force-central.service` is installed.
+    #[serde(default)]
+    pub can_force_central: bool,
 }
 
 /// One key light as it last answered.
@@ -190,6 +193,10 @@ pub struct Device {
     /// history only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hours_left: Option<f64>,
+    /// The same counting only time connected: how long it lasts in use. A
+    /// headset off all night has days left and only hours on a call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours_in_use: Option<f64>,
     /// How much faster it drains than months ago, in percent, when its
     /// battery is wearing (`forecast::wear`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,12 +243,30 @@ impl Device {
         }
     }
 
-    /// It will not last the day: fewer than `amber_hours` left.
+    /// Hours of use left, else hours left: what a call or the day needs.
+    pub fn hours_to_empty(&self) -> Option<f64> {
+        self.hours_in_use.or(self.hours_left)
+    }
+
+    /// `2 days left`, and how much of that is use when that is what runs
+    /// out: `2 days left (4 hours of use)`.
+    pub fn left_words(&self) -> Option<String> {
+        let left = self.hours_left?;
+        let words = crate::forecast::words;
+        Some(match self.hours_in_use {
+            Some(h) if h < left * 0.8 => format!("{} left ({} of use)", words(left), words(h)),
+            _ => format!("{} left", words(left)),
+        })
+    }
+
+    /// It will not last the day: fewer than `amber_hours` of use left.
     pub fn short(&self, t: &Thresholds) -> bool {
         t.amber_hours > 0
             && self.connected
             && self.charging != Some(true)
-            && self.hours_left.is_some_and(|h| h < t.amber_hours as f64)
+            && self
+                .hours_to_empty()
+                .is_some_and(|h| h < t.amber_hours as f64)
     }
 
     /// When it reaches the red level, in Unix milliseconds: the date to
@@ -266,6 +291,7 @@ impl Device {
             battery_percent: self.battery_percent,
             charging: self.charging,
             hours_left: self.hours_left.map(|h| (h * 10.0).round() / 10.0),
+            removed: false,
         }
     }
 }
@@ -282,6 +308,38 @@ pub struct Public {
     pub charging: Option<bool>,
     /// Hours until empty at its own drain, or `null` (added in 0.4).
     pub hours_left: Option<f64>,
+    /// True on the last `coupler watch` line of a device that left the list
+    /// (forgotten). Absent otherwise (added in 0.7).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
+}
+
+/// What `coupler status --json` prints: a contract like [`Public`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicStatus {
+    pub level: Level,
+    /// The device the lamp shows.
+    pub lamp: Option<Public>,
+    /// How many devices need a charge.
+    pub low: usize,
+    /// How many devices are connected, lights aside.
+    pub connected: usize,
+    /// `null` when BlueZ is not running.
+    pub bluetooth: Option<bool>,
+    pub lights: PublicLights,
+    pub drives: Vec<crate::drives::PublicVolume>,
+    pub flushing_drives: usize,
+    /// The drives lamp's color (added in 0.7).
+    pub drives_level: Level,
+}
+
+/// The key lights in [`PublicStatus`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicLights {
+    pub configured: usize,
+    pub reachable: usize,
+    pub on: bool,
+    pub preset: Option<String>,
 }
 
 /// Battery percentages at or under which the lamp turns amber and red, and
@@ -453,7 +511,7 @@ pub struct Pairing {
     /// Stage of the active pairing attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<PairStage>,
-    /// A passkey to confirm: turns the lamp red.
+    /// A passkey to confirm: turns the lamp amber.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm: Option<Confirm>,
     /// A code to type on the device (`DisplayPasskey`, `DisplayPinCode`).
@@ -530,6 +588,55 @@ impl Snapshot {
             .count()
     }
 
+    /// What `coupler status --json` prints.
+    pub fn public_status(&self) -> PublicStatus {
+        PublicStatus {
+            level: self.level,
+            lamp: self
+                .lamp
+                .as_deref()
+                .and_then(|id| self.device(id))
+                .map(Device::public),
+            low: self.low(),
+            connected: self
+                .devices
+                .iter()
+                .filter(|d| d.connected && d.kind != Kind::Lights)
+                .count(),
+            bluetooth: self.bluetooth,
+            lights: PublicLights {
+                configured: self.lights.configured,
+                reachable: self.lights.reachable,
+                on: self.lights.on,
+                preset: self.lights.preset.clone(),
+            },
+            drives: self.volumes.iter().map(|v| v.public()).collect(),
+            flushing_drives: self.flushing_drives(),
+            drives_level: self.drives_state().level(),
+        }
+    }
+
+    /// What the drives need, the most urgent first.
+    pub fn drives_state(&self) -> DrivesState {
+        use crate::drives::VolumeState;
+        let any = |f: fn(&VolumeState) -> bool| self.volumes.iter().any(|v| f(&v.state));
+        if self.volumes.is_empty() {
+            DrivesState::Empty
+        } else if any(|s| *s == VolumeState::EjectBlocked) {
+            DrivesState::Blocked
+        } else if any(|s| *s == VolumeState::Flushing) {
+            DrivesState::Flushing
+        } else if any(|s| *s == VolumeState::Error) {
+            DrivesState::Error
+        } else if any(|s| matches!(s, VolumeState::Locked | VolumeState::HeldWhileLocked)) {
+            DrivesState::Locked
+        } else if self.volumes.iter().any(|v| v.is_mounted()) {
+            DrivesState::Mounted
+        } else {
+            DrivesState::Quiet
+        }
+    }
+
     /// Number of removable drives currently flushing dirty pages for eject.
     pub fn flushing_drives(&self) -> usize {
         self.volumes.iter().filter(|v| v.is_flushing()).count()
@@ -538,6 +645,59 @@ impl Snapshot {
     /// Number of removable drives whose eject is blocked by open handles.
     pub fn blocked_drives(&self) -> usize {
         self.volumes.iter().filter(|v| v.is_blocked()).count()
+    }
+}
+
+/// The removable drives together: one state for the bar's lamp, the
+/// drawer's chip and `coupler status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrivesState {
+    /// No drive is plugged in.
+    Empty,
+    Quiet,
+    Mounted,
+    /// Encrypted or held, waiting for you.
+    Locked,
+    Error,
+    /// Writing out what is left before an eject.
+    Flushing,
+    /// Something holds a drive open, so it cannot be ejected.
+    Blocked,
+}
+
+impl DrivesState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DrivesState::Empty => "empty",
+            DrivesState::Quiet => "quiet",
+            DrivesState::Mounted => "mounted",
+            DrivesState::Locked => "locked",
+            DrivesState::Error => "error",
+            DrivesState::Flushing => "flushing",
+            DrivesState::Blocked => "blocked",
+        }
+    }
+
+    pub fn level(self) -> Level {
+        match self {
+            DrivesState::Empty | DrivesState::Quiet => Level::Quiet,
+            DrivesState::Mounted => Level::Frost,
+            DrivesState::Locked | DrivesState::Flushing => Level::Amber,
+            DrivesState::Error | DrivesState::Blocked => Level::Red,
+        }
+    }
+
+    /// The drawer header's words when a drive is what needs attention.
+    pub fn words(self) -> &'static str {
+        match self {
+            DrivesState::Empty => "no drives",
+            DrivesState::Quiet => "drives idle",
+            DrivesState::Mounted => "drive mounted",
+            DrivesState::Locked => "drive locked",
+            DrivesState::Error => "drive error",
+            DrivesState::Flushing => "writing to drive",
+            DrivesState::Blocked => "eject blocked",
+        }
     }
 }
 
@@ -590,6 +750,82 @@ mod tests {
         let by = m.charge_by(&t, 0).unwrap();
         assert_eq!(by / 3_600_000, 41);
         assert_eq!(m.public().hours_left, Some(50.0));
+    }
+
+    /// Night hours are not use: two days left by the clock can be four hours
+    /// on a headset.
+    #[test]
+    fn short_counts_hours_of_use() {
+        let t = Thresholds::default();
+        let mut m = mouse(60, Some(false));
+        m.hours_left = Some(48.0);
+        m.hours_in_use = Some(4.0);
+        assert_eq!(m.level(&t), Level::Amber);
+        assert_eq!(m.public().hours_left, Some(48.0));
+        assert_eq!(m.left_words().unwrap(), "2 days left (4 hours of use)");
+    }
+
+    /// `coupler volumes --json`, `watch --kind volume` and `status --json`
+    /// are contracts too: Freight and Depot read them.
+    #[test]
+    fn public_drive_and_status_shapes() {
+        let vol = crate::drives::Volume {
+            id: "uuid:1".into(),
+            label: "USB".into(),
+            device: "/dev/sdb1".into(),
+            mount_point: Some("/media/USB".into()),
+            state: crate::drives::VolumeState::Mounted,
+            ..Default::default()
+        };
+        let volume = serde_json::json!({
+            "id": "uuid:1",
+            "label": "USB",
+            "device": "/dev/sdb1",
+            "uuid": null,
+            "fs_type": null,
+            "mount_point": "/media/USB",
+            "size_bytes": 0,
+            "used_bytes": null,
+            "read_only": false,
+            "encrypted": false,
+            "unlocked": false,
+            "state": "mounted",
+            "blocker_count": 0
+        });
+        assert_eq!(serde_json::to_value(vol.public()).unwrap(), volume);
+        let s = Snapshot {
+            devices: vec![mouse(85, None)],
+            lamp: Some("bt:aa".into()),
+            bluetooth: Some(true),
+            volumes: vec![vol],
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(s.public_status()).unwrap(),
+            serde_json::json!({
+                "level": "quiet",
+                "lamp": serde_json::to_value(s.devices[0].public()).unwrap(),
+                "low": 0,
+                "connected": 1,
+                "bluetooth": true,
+                "lights": {"configured": 0, "reachable": 0, "on": false, "preset": null},
+                "drives": [volume],
+                "flushing_drives": 0,
+                "drives_level": "frost"
+            })
+        );
+        use crate::drives::VolumeState as V;
+        for (v, name) in [
+            (V::Unmounted, "unmounted"),
+            (V::Mounted, "mounted"),
+            (V::Flushing, "flushing"),
+            (V::EjectBlocked, "eject-blocked"),
+            (V::Locked, "locked"),
+            (V::HeldWhileLocked, "held-while-locked"),
+            (V::Error, "error"),
+        ] {
+            assert_eq!(serde_json::to_value(v).unwrap(), serde_json::json!(name));
+        }
     }
 
     /// The public JSON is a contract: exactly these fields, these names.

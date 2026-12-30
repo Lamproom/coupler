@@ -24,7 +24,7 @@ use crate::model::{
     LinkTransport, Nearby, PairError, PairStage, Pairing, PinPrompt, PresetInfo, Snapshot, Via,
 };
 use crate::sources::{BtDevice, Props, UpDevice};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 struct HeadsetSource {
@@ -44,19 +44,27 @@ pub struct Change {
     pub battery: bool,
     /// The first time this run sees it: not a connect or disconnect.
     pub first: bool,
+    /// It left the list: forgotten, or gone from the config.
+    pub removed: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct Yard {
-    /// By address.
+    /// By object path: with two adapters one address can be known twice, and
+    /// [`Yard::bt_at`] picks the one that counts.
     bt: BTreeMap<String, BtDevice>,
+    /// Each BlueZ adapter by object path, and whether it is powered.
+    adapters: BTreeMap<String, bool>,
+    /// Addresses BlueZ no longer knows. UPower drops a forgotten device's
+    /// battery a moment later; until then it is not a device of its own.
+    forgotten: HashSet<String>,
     /// By object path.
     up: BTreeMap<String, UpDevice>,
     headset: Option<HeadsetSource>,
     lights: Vec<(LightConfig, Option<LightState>)>,
     cfg: Config,
     bluetooth: Option<bool>,
-    /// First BlueZ adapter object path, cached from BlueZ signals.
+    /// The adapter in use: the first powered one, else the first.
     adapter: Option<String>,
     /// Devices as of the last refresh, by id, in order.
     last: Vec<Device>,
@@ -122,12 +130,48 @@ impl Yard {
     // ---- BlueZ
 
     /// Everything BlueZ has, after a (re)start.
-    pub fn bluez_reset(&mut self, devices: Vec<BtDevice>, powered: Option<bool>) {
-        self.bt = devices
-            .into_iter()
-            .map(|d| (d.address.clone(), d))
-            .collect();
-        self.bluetooth = powered;
+    pub fn bluez_reset(&mut self, devices: Vec<BtDevice>, adapters: Vec<(String, bool)>) {
+        let before: Vec<String> = self.bt.values().map(|d| d.address.clone()).collect();
+        self.bt = devices.into_iter().map(|d| (d.path.clone(), d)).collect();
+        for a in before {
+            self.note_forgotten(a);
+        }
+        self.adapters = adapters.into_iter().collect();
+        self.adapter = None;
+        self.adapters_changed();
+    }
+
+    /// Bluetooth is on while any adapter is, and the adapter in use stays
+    /// until another is powered and it is not.
+    fn adapters_changed(&mut self) {
+        self.bluetooth = (!self.adapters.is_empty()).then(|| self.adapters.values().any(|on| *on));
+        let in_use = self.adapter.as_ref().and_then(|a| self.adapters.get(a));
+        if in_use != Some(&true) {
+            let powered = self.adapters.iter().find(|(_, on)| **on);
+            if let Some((path, _)) = powered.or_else(|| {
+                // Nothing powered: keep the one in use, if it is still there.
+                self.adapters.iter().next().filter(|_| in_use.is_none())
+            }) {
+                self.adapter = Some(path.clone());
+            } else if in_use.is_none() {
+                self.adapter = None;
+            }
+        }
+    }
+
+    /// Remembers an address BlueZ dropped, unless another adapter has it.
+    fn note_forgotten(&mut self, address: String) {
+        if !self.bt.values().any(|d| d.address == address) {
+            self.forgotten.insert(address);
+        }
+    }
+
+    /// The device at `address`, on whichever adapter has the better claim.
+    fn bt_at(&self, address: &str) -> Option<&BtDevice> {
+        self.bt
+            .values()
+            .filter(|d| d.address.eq_ignore_ascii_case(address))
+            .max_by_key(|d| claim(d))
     }
 
     /// BlueZ went away.
@@ -137,15 +181,17 @@ impl Yard {
             d.battery = None;
         }
         self.bluetooth = None;
+        self.adapters.clear();
         self.adapter = None;
     }
 
     pub fn bluez_device(&mut self, d: BtDevice) {
-        self.bt.insert(d.address.clone(), d);
+        self.forgotten.remove(&d.address);
+        self.bt.insert(d.path.clone(), d);
     }
 
     pub fn bluez_changed(&mut self, path: &str, changed: &Props) {
-        if let Some(d) = self.bt.values_mut().find(|d| d.path == path) {
+        if let Some(d) = self.bt.get_mut(path) {
             d.update(changed);
             if !d.connected {
                 d.battery = None;
@@ -154,24 +200,28 @@ impl Yard {
     }
 
     pub fn bluez_invalidated(&mut self, path: &str, invalidated: &[String]) {
-        if let Some(d) = self.bt.values_mut().find(|d| d.path == path) {
+        if let Some(d) = self.bt.get_mut(path) {
             d.invalidate(invalidated);
         }
     }
 
     pub fn bluez_battery(&mut self, path: &str, percent: Option<u8>) {
-        if let Some(d) = self.bt.values_mut().find(|d| d.path == path) {
+        if let Some(d) = self.bt.get_mut(path) {
             d.battery = percent;
         }
     }
 
     /// The device was removed (forgotten, or it was never paired and went).
     pub fn bluez_removed(&mut self, path: &str) {
-        self.bt.retain(|_, d| d.path != path);
+        if let Some(d) = self.bt.remove(path) {
+            self.note_forgotten(d.address);
+        }
     }
 
-    pub fn adapter_powered(&mut self, on: bool) {
-        self.bluetooth = Some(on);
+    /// An adapter appeared, or was switched on or off.
+    pub fn adapter_powered(&mut self, path: &str, on: bool) {
+        self.adapters.insert(path.to_string(), on);
+        self.adapters_changed();
     }
 
     pub fn set_adapter(&mut self, path: Option<String>) {
@@ -183,18 +233,22 @@ impl Yard {
     }
 
     pub fn bt_path(&self, address: &str) -> Option<&str> {
-        self.bt
-            .get(&address.to_ascii_uppercase())
-            .map(|d| d.path.as_str())
+        self.bt_at(address).map(|d| d.path.as_str())
     }
 
     // ---- UPower
 
     pub fn upower_reset(&mut self, devices: Vec<UpDevice>) {
         self.up = devices.into_iter().map(|d| (d.path.clone(), d)).collect();
+        self.forgotten.clear();
     }
 
     pub fn upower_device(&mut self, d: UpDevice) {
+        // A battery that appears after its device was forgotten is a new
+        // connection (a controller on its cable).
+        if let Some(a) = d.bt_address() {
+            self.forgotten.remove(&a);
+        }
         self.up.insert(d.path.clone(), d);
     }
 
@@ -205,7 +259,9 @@ impl Yard {
     }
 
     pub fn upower_removed(&mut self, path: &str) {
-        self.up.remove(path);
+        if let Some(a) = self.up.remove(path).and_then(|d| d.bt_address()) {
+            self.forgotten.remove(&a);
+        }
     }
 
     // ---- the headset
@@ -230,6 +286,14 @@ impl Yard {
     pub fn headset(&mut self, r: Reading) {
         if let Some(h) = &mut self.headset {
             h.reading = Some(r);
+        }
+    }
+
+    /// The base station stopped answering: its last reading is no longer
+    /// known to be true.
+    pub fn headset_silent(&mut self) {
+        if let Some(h) = &mut self.headset {
+            h.reading = None;
         }
     }
 
@@ -371,17 +435,13 @@ impl Yard {
     /// The name BlueZ gives the device at `path`, for the agent's questions.
     pub fn bt_by_path(&self, path: &str) -> Option<(String, String)> {
         self.bt
-            .values()
-            .find(|d| d.path == path)
+            .get(path)
             .map(|d| (d.address.clone(), d.name.clone()))
     }
 
     /// Whether the device at `path` is already marked Trusted in BlueZ.
     pub fn bt_trusted_by_path(&self, path: &str) -> bool {
-        self.bt
-            .values()
-            .find(|d| d.path == path)
-            .is_some_and(|d| d.trusted)
+        self.bt.get(path).is_some_and(|d| d.trusted)
     }
 
     /// Updates cached nearby ordering with a 2-second hysteresis so RSSI
@@ -392,9 +452,9 @@ impl Yard {
             self.nearby_sorted_at = 0;
             return;
         }
-        let mut named: Vec<&BtDevice> = self
-            .bt
-            .values()
+        let known = by_address(&self.bt);
+        let mut named: Vec<&BtDevice> = known
+            .into_iter()
             .filter(|d| !d.paired && !d.connected && !d.is_unnamed())
             .collect();
         let rank = |d: &&BtDevice| {
@@ -447,9 +507,9 @@ impl Yard {
             vendor: d.vendor().map(String::from),
             transport: d.inferred_transport(),
         };
-        let mut named: Vec<Nearby> = self
-            .bt
-            .values()
+        let known = by_address(&self.bt);
+        let mut named: Vec<Nearby> = known
+            .iter()
             .filter(|d| !d.paired && !d.connected && !d.is_unnamed())
             .map(|d| to_nearby(d, false))
             .collect();
@@ -470,9 +530,8 @@ impl Yard {
                 n.name.to_lowercase(),
             )
         });
-        let mut unnamed: Vec<Nearby> = self
-            .bt
-            .values()
+        let mut unnamed: Vec<Nearby> = known
+            .iter()
             .filter(|d| !d.paired && !d.connected && d.is_unnamed())
             .map(|d| to_nearby(d, true))
             .collect();
@@ -536,7 +595,7 @@ impl Yard {
             .as_deref()
             .map(str::to_ascii_uppercase)
             .filter(|_| self.headset.is_some());
-        for d in self.bt.values() {
+        for d in by_address(&self.bt) {
             if !d.paired && !d.connected {
                 continue;
             }
@@ -589,6 +648,9 @@ impl Yard {
             if claimed.contains(&u.path) || !u.is_peripheral() {
                 continue;
             }
+            if u.bt_address().is_some_and(|a| self.forgotten.contains(&a)) {
+                continue;
+            }
             out.push(Device {
                 id: u.id(),
                 kind: u.device_kind(),
@@ -601,7 +663,14 @@ impl Yard {
             });
         }
         for g in self.ghosts.values() {
-            if !out.iter().any(|d| d.id == g.id) {
+            // A controller first seen on its cable, then paired: one device.
+            let listed = out.iter().any(|d| {
+                d.id == g.id
+                    || d.address
+                        .as_deref()
+                        .is_some_and(|a| g.id.eq_ignore_ascii_case(&format!("upower:{a}")))
+            });
+            if !listed {
                 out.push(Device {
                     connected: false,
                     battery_percent: None,
@@ -615,7 +684,7 @@ impl Yard {
             let linked = r.is_some_and(|r| r.linked);
             let bt = headset_bt
                 .as_deref()
-                .and_then(|a| self.bt.get(a))
+                .and_then(|a| self.bt_at(a))
                 .filter(|d| d.paired || d.connected);
             let (transport, link_role) = bt
                 .filter(|d| d.connected)
@@ -689,11 +758,11 @@ impl Yard {
             }
             d.since = self.since.get(&d.id).copied().unwrap_or(now);
             d.wear_percent = self.wear.get(&d.id).copied();
-            d.hours_left = match (self.drains.get(&d.id), d.battery_percent) {
+            (d.hours_left, d.hours_in_use) = match (self.drains.get(&d.id), d.battery_percent) {
                 (Some(drain), Some(p)) if d.connected && d.charging != Some(true) => {
-                    Some(drain.hours_left(p, 0))
+                    (Some(drain.hours_left(p, 0)), drain.hours_in_use(p, 0))
                 }
-                _ => None,
+                _ => (None, None),
             };
             let battery = before.is_some_and(|o| {
                 o.battery_percent != d.battery_percent || o.charging != d.charging
@@ -703,6 +772,7 @@ impl Yard {
                     || o.name != d.name
                     || o.light != d.light
                     || o.hours_left != d.hours_left
+                    || o.hours_in_use != d.hours_in_use
                     || o.wear_percent != d.wear_percent
                     || o.trusted != d.trusted
                     || o.transport != d.transport
@@ -716,6 +786,7 @@ impl Yard {
                     connection,
                     battery,
                     first: before.is_none(),
+                    removed: false,
                 });
             }
             if d.via == Via::Upower {
@@ -723,9 +794,10 @@ impl Yard {
             }
         }
         // A device that left the list (a Bluetooth device forgotten) is
-        // reported once, disconnected.
+        // reported once, disconnected. It is a disconnect only if it was
+        // connected.
         for o in &self.last {
-            if o.connected && !devices.iter().any(|d| d.id == o.id) {
+            if !devices.iter().any(|d| d.id == o.id) {
                 changes.push(Change {
                     device: Device {
                         connected: false,
@@ -733,9 +805,10 @@ impl Yard {
                         charging: None,
                         ..o.clone()
                     },
-                    connection: true,
+                    connection: o.connected,
                     battery: false,
                     first: false,
+                    removed: true,
                 });
             }
         }
@@ -802,7 +875,7 @@ impl Yard {
         }
         let pairing = self.pairing();
         if pairing.confirm.is_some() || pairing.pin.is_some() {
-            level = Level::Red;
+            level = level.max(Level::Amber);
         }
         if let Some(a) = &self.adapter_health {
             match a.state {
@@ -835,6 +908,24 @@ impl Yard {
     }
 }
 
+/// Which of two entries for one address counts: connected before paired
+/// before merely seen, then the first adapter's.
+fn claim(d: &BtDevice) -> (bool, bool, std::cmp::Reverse<&str>) {
+    (d.connected, d.paired, std::cmp::Reverse(d.path.as_str()))
+}
+
+/// Every address BlueZ knows, once each, in address order.
+fn by_address(bt: &BTreeMap<String, BtDevice>) -> Vec<&BtDevice> {
+    let mut best: BTreeMap<&str, &BtDevice> = BTreeMap::new();
+    for d in bt.values() {
+        let e = best.entry(d.address.as_str()).or_insert(d);
+        if claim(d) > claim(e) {
+            *e = d;
+        }
+    }
+    best.into_values().collect()
+}
+
 fn kind_rank(k: Kind) -> u8 {
     match k {
         Kind::Mouse => 0,
@@ -858,7 +949,7 @@ fn light_name(l: &LightConfig) -> String {
 
 /// The device the lamp shows: the connected battery that runs out first,
 /// those not charging first, then the most urgent level, then the fewest
-/// hours left where the history knows, then the lowest percent.
+/// hours of use left where the history knows, then the lowest percent.
 pub fn lamp_device<'a>(devices: &'a [Device], t: &crate::model::Thresholds) -> Option<&'a Device> {
     devices
         .iter()
@@ -867,7 +958,7 @@ pub fn lamp_device<'a>(devices: &'a [Device], t: &crate::model::Thresholds) -> O
             (
                 d.charging == Some(true),
                 std::cmp::Reverse(d.level(t)),
-                d.hours_left.map_or(u64::MAX, |h| (h * 60.0) as u64),
+                d.hours_to_empty().map_or(u64::MAX, |h| (h * 60.0) as u64),
                 d.battery_percent,
             )
         })
@@ -907,6 +998,11 @@ mod tests {
         }
     }
 
+    /// One powered adapter.
+    fn on() -> Vec<(String, bool)> {
+        vec![("/org/bluez/hci0".into(), true)]
+    }
+
     fn yard() -> Yard {
         Yard::new(Config::parse(include_str!("../../../packaging/examples/config.toml")).unwrap())
     }
@@ -914,7 +1010,7 @@ mod tests {
     #[test]
     fn one_mouse_from_two_sources() {
         let mut y = yard();
-        y.bluez_reset(vec![mouse_bt(true)], Some(true));
+        y.bluez_reset(vec![mouse_bt(true)], on());
         y.upower_reset(vec![mouse_up(80, 2)]);
         y.refresh(1);
         let s = y.snapshot();
@@ -932,7 +1028,7 @@ mod tests {
     #[test]
     fn a_new_sysfs_index_is_the_same_mouse() {
         let mut y = yard();
-        y.bluez_reset(vec![mouse_bt(true)], Some(true));
+        y.bluez_reset(vec![mouse_bt(true)], on());
         y.upower_reset(vec![mouse_up(80, 2)]);
         y.refresh(1);
         y.upower_removed("/org/freedesktop/UPower/devices/battery_hidpp_battery_1");
@@ -951,7 +1047,7 @@ mod tests {
     #[test]
     fn bluez_alone_and_disconnects() {
         let mut y = yard();
-        y.bluez_reset(vec![mouse_bt(true)], Some(true));
+        y.bluez_reset(vec![mouse_bt(true)], on());
         let ch = y.refresh(1);
         assert!(ch.iter().all(|c| c.first));
         let m = &y.devices()[0];
@@ -976,7 +1072,7 @@ mod tests {
     #[test]
     fn forgotten_devices_leave() {
         let mut y = yard();
-        y.bluez_reset(vec![mouse_bt(true)], Some(true));
+        y.bluez_reset(vec![mouse_bt(true)], on());
         y.refresh(1);
         y.bluez_removed(&mouse_bt(true).path);
         let ch = y.refresh(2);
@@ -985,12 +1081,103 @@ mod tests {
         assert!(!y.devices().iter().any(|d| d.kind == Kind::Mouse));
     }
 
+    /// UPower still lists a forgotten mouse for a moment, and its battery
+    /// used to come back as a device of its own that never left.
+    #[test]
+    fn a_forgotten_device_does_not_come_back_as_its_battery() {
+        let mut y = yard();
+        y.bluez_reset(vec![mouse_bt(true)], on());
+        y.upower_reset(vec![mouse_up(80, 2)]);
+        y.refresh(1);
+        y.bluez_removed(&mouse_bt(true).path);
+        let ch = y.refresh(2);
+        assert_eq!(ch.len(), 1, "{ch:?}");
+        assert!(ch[0].removed && ch[0].connection);
+        y.upower_removed(&mouse_up(80, 2).path);
+        assert!(y.refresh(3).is_empty());
+        assert!(!y.devices().iter().any(|d| d.kind == Kind::Mouse));
+        // A pad on its cable, with an address BlueZ never knew, still shows.
+        y.upower_device(mouse_up(80, 2));
+        y.refresh(4);
+        assert_eq!(y.devices()[0].via, Via::Upower);
+    }
+
+    /// Forgetting a device that was not connected used to change nothing, so
+    /// the drawer and `coupler watch` kept it.
+    #[test]
+    fn forgetting_an_absent_device_is_a_change() {
+        let mut y = yard();
+        y.bluez_reset(vec![mouse_bt(false)], on());
+        y.refresh(1);
+        y.bluez_removed(&mouse_bt(false).path);
+        let ch = y.refresh(2);
+        assert_eq!(ch.len(), 1);
+        assert!(ch[0].removed);
+        assert!(!ch[0].connection, "it did not disconnect just now");
+    }
+
+    #[test]
+    fn two_adapters_are_one_bluetooth() {
+        let mut y = yard();
+        let (hci0, hci1) = ("/org/bluez/hci0", "/org/bluez/hci1");
+        let mut other = mouse_bt(false);
+        other.path = "/org/bluez/hci1/dev_DF_53_2C_74_9A_18".into();
+        other.paired = false;
+        // The second adapter's stale entry must not hide the connected one.
+        y.bluez_reset(
+            vec![mouse_bt(true), other.clone()],
+            vec![(hci0.into(), true), (hci1.into(), false)],
+        );
+        y.refresh(1);
+        let mice = |y: &Yard| {
+            y.devices()
+                .iter()
+                .filter(|d| d.kind == Kind::Mouse)
+                .map(|d| d.connected)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(mice(&y), vec![true]);
+        assert_eq!(
+            y.bt_path("df:53:2c:74:9a:18"),
+            Some(mouse_bt(true).path.as_str())
+        );
+        // Switching off the spare leaves Bluetooth on.
+        y.adapter_powered(hci1, true);
+        y.adapter_powered(hci1, false);
+        assert_eq!(y.snapshot().bluetooth, Some(true));
+        assert_eq!(y.adapter(), Some(hci0));
+        y.adapter_powered(hci1, true);
+        y.adapter_powered(hci0, false);
+        assert_eq!(y.snapshot().bluetooth, Some(true));
+        assert_eq!(y.adapter(), Some(hci1));
+        // Dropped by one adapter only: still there.
+        y.bluez_removed(&other.path);
+        assert_eq!(mice(&y), vec![true]);
+    }
+
+    #[test]
+    fn a_silent_base_station_has_no_reading() {
+        let mut y = yard();
+        y.base_station(Some("Arctis Nova Pro"));
+        y.headset(Reading {
+            linked: true,
+            battery: Some(75),
+            charging: false,
+        });
+        y.refresh(1);
+        y.headset_silent();
+        let ch = y.refresh(2);
+        assert_eq!(ch.len(), 1);
+        assert!(!ch[0].device.connected);
+        assert_eq!(ch[0].device.battery_percent, None);
+    }
+
     #[test]
     fn unpaired_strangers_stay_out() {
         let mut y = yard();
         let mut stranger = mouse_bt(false);
         stranger.paired = false;
-        y.bluez_reset(vec![stranger], Some(true));
+        y.bluez_reset(vec![stranger], on());
         y.refresh(1);
         assert!(!y.devices().iter().any(|d| d.kind == Kind::Mouse));
     }
@@ -1067,7 +1254,7 @@ mod tests {
     #[test]
     fn the_lamp_shows_the_lowest_battery() {
         let mut y = yard();
-        y.bluez_reset(vec![mouse_bt(true)], Some(true));
+        y.bluez_reset(vec![mouse_bt(true)], on());
         y.upower_reset(vec![mouse_up(20, 2)]);
         y.base_station(Some("Arctis Nova Pro"));
         y.headset(Reading {
@@ -1099,7 +1286,7 @@ mod tests {
             battery: None,
             ..Default::default()
         };
-        y.bluez_reset(vec![bt], Some(true));
+        y.bluez_reset(vec![bt], on());
         y.base_station(Some("Arctis Nova Pro"));
         y.headset(Reading {
             linked: false,
@@ -1122,7 +1309,7 @@ mod tests {
         assert_eq!(h.address.as_deref(), Some("28:9A:4B:3D:60:CB"));
         // Without the key, two devices.
         let mut y2 = yard();
-        y2.bluez_reset(y.bt.values().cloned().collect(), Some(true));
+        y2.bluez_reset(y.bt.values().cloned().collect(), on());
         y2.base_station(Some("Arctis Nova Pro"));
         y2.refresh(1);
         assert_eq!(
@@ -1159,7 +1346,7 @@ mod tests {
                 dev("AA:00:00:00:00:02", "AA-00-00-00-00-02", false),
                 dev("AA:00:00:00:00:03", "Paired one", true),
             ],
-            Some(true),
+            on(),
         );
         y.refresh(1);
         // Not discovering: nothing to offer, and nothing unpaired listed.
@@ -1177,14 +1364,14 @@ mod tests {
         assert_eq!(p.nearby.len(), 1);
         assert_eq!(p.nearby[0].name, "MX Keys");
         assert_eq!(p.nearby[0].kind, Kind::Keyboard);
-        // A passkey to confirm turns the lamp red.
+        // A passkey to confirm turns the lamp amber: a decision to make.
         y.set_confirm(Some(Confirm {
             address: "AA:00:00:00:00:01".into(),
             name: "MX Keys".into(),
             passkey: "012345".into(),
             ..Default::default()
         }));
-        assert_eq!(y.snapshot().level, Level::Red);
+        assert_eq!(y.snapshot().level, Level::Amber);
         assert_eq!(
             y.bt_by_path("/org/bluez/hci0/dev_AA_00_00_00_00_01")
                 .unwrap()
@@ -1210,7 +1397,7 @@ mod tests {
                 mk("AA:00:00:00:00:02", "Close Pad", -42, Some("input-gaming")),
                 mk("AA:00:00:00:00:03", "AA-00-00-00-00-03", -50, None),
             ],
-            Some(true),
+            on(),
         );
         y.set_discovering(true);
         y.refresh(1_000);
@@ -1248,7 +1435,7 @@ mod tests {
         spk.path = "/org/bluez/hci0/dev_28_9A_4B_3D_60_CB".into();
         spk.icon = Some("audio-headset".into());
         spk.battery = None;
-        y.bluez_reset(vec![spk], Some(true));
+        y.bluez_reset(vec![spk], on());
         let mut links = HashMap::new();
         links.insert(
             "28:9A:4B:3D:60:CB".into(),
@@ -1281,6 +1468,7 @@ mod tests {
             Some(crate::forecast::Drain {
                 per_hour: 5.0,
                 hours: 100.0,
+                in_use_per_hour: None,
             }),
         );
         y.refresh(0);
@@ -1318,6 +1506,7 @@ mod tests {
             Some(crate::forecast::Drain {
                 per_hour: 10.0,
                 hours: 100.0,
+                in_use_per_hour: None,
             }),
         );
         y.refresh(0);
@@ -1349,7 +1538,7 @@ mod tests {
     #[test]
     fn time_left_from_the_drain() {
         let mut y = yard();
-        y.bluez_reset(vec![mouse_bt(true)], Some(true));
+        y.bluez_reset(vec![mouse_bt(true)], on());
         y.upower_reset(vec![mouse_up(60, 2)]);
         y.base_station(Some("Arctis Nova Pro"));
         y.headset(Reading {
@@ -1365,6 +1554,7 @@ mod tests {
         let drain = |per_hour| crate::forecast::Drain {
             per_hour,
             hours: 100.0,
+            in_use_per_hour: None,
         };
         y.set_drain(&crate::headset::device_id(), Some(drain(12.5)));
         y.set_drain(mouse, Some(drain(0.1)));

@@ -219,6 +219,13 @@ impl BtDevice {
         }) || invalidated.iter().any(|k| k == "RSSI")
     }
 
+    /// Whether a change is nothing but how strongly the device is heard.
+    pub fn only_signal(changed: &Props) -> bool {
+        changed
+            .keys()
+            .all(|k| matches!(k.as_str(), "RSSI" | "ManufacturerData" | "ServiceData"))
+    }
+
     /// Applies a PropertiesChanged on Device1.
     pub fn update(&mut self, changed: &Props) {
         if changed.contains_key("Alias") || changed.contains_key("Name") {

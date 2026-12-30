@@ -8,7 +8,7 @@
 //!   print it only in that state (an empty text hides the module), so a bar
 //!   can keep the lit lamp in view and the unlit one in a drawer.
 
-use crate::model::{Device, Level, Snapshot};
+use crate::model::{Device, DrivesState, Level, Snapshot};
 use crate::protocol::Lamp;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +23,10 @@ pub struct BarLine {
     /// The battery percent for the devices lamp, for waybar's `{percentage}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub percentage: Option<u8>,
+    /// Whether any key light is on, on the devices lamp when the config
+    /// names lights, for bars that draw both on one lamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lights_on: Option<bool>,
 }
 
 /// Bluetooth, and Bluetooth off.
@@ -65,7 +69,7 @@ fn devices(s: &Snapshot, cfg: &crate::config::BarConfig) -> BarLine {
             };
             (text, vec![d.level(&s.thresholds).as_str().to_string()])
         }
-        None if s.bluetooth == Some(false) => (BLUETOOTH_OFF.to_string(), vec!["quiet".into()]),
+        None if s.bluetooth != Some(true) => (BLUETOOTH_OFF.to_string(), vec!["quiet".into()]),
         None => (BLUETOOTH.to_string(), vec!["quiet".into()]),
     };
     // Something else that needs a charge colors the lamp too.
@@ -75,8 +79,11 @@ fn devices(s: &Snapshot, cfg: &crate::config::BarConfig) -> BarLine {
     if lamp.is_some_and(|d| d.charging == Some(true)) {
         class.push("charging".into());
     }
-    if s.bluetooth == Some(false) {
-        class.push("bluetooth-off".into());
+    match s.bluetooth {
+        Some(true) => {}
+        Some(false) => class.push("bluetooth-off".into()),
+        // BlueZ is not running, or there is no adapter.
+        None => class.push("bluetooth-missing".into()),
     }
     BarLine {
         text,
@@ -84,6 +91,7 @@ fn devices(s: &Snapshot, cfg: &crate::config::BarConfig) -> BarLine {
         class,
         tooltip: tooltip(s),
         percentage,
+        lights_on: (s.lights.configured > 0).then_some(s.lights.on),
     }
 }
 
@@ -105,8 +113,8 @@ fn tooltip(s: &Snapshot) -> String {
         if d.charging == Some(true) {
             l += ", charging";
         }
-        if let Some(h) = d.hours_left {
-            l += &format!(", {} left", crate::forecast::words(h));
+        if let Some(left) = d.left_words() {
+            l += &format!(", {left}");
         }
         if d.short(&s.thresholds) && d.battery_percent.is_some_and(|p| p > s.thresholds.amber) {
             l += ", won't last the day";
@@ -203,7 +211,7 @@ fn lights(s: &Snapshot, only: Option<bool>) -> BarLine {
         alt: state.into(),
         class,
         tooltip: tip,
-        percentage: None,
+        ..Default::default()
     }
 }
 
@@ -215,7 +223,7 @@ fn drives(s: &Snapshot) -> BarLine {
             class: vec!["empty".into()],
             alt: "empty".into(),
             tooltip: String::new(),
-            percentage: None,
+            ..Default::default()
         };
     }
     let blocked: usize = s
@@ -230,7 +238,6 @@ fn drives(s: &Snapshot) -> BarLine {
         .iter()
         .filter(|v| matches!(v.state, VolumeState::Locked | VolumeState::HeldWhileLocked))
         .count();
-    let has_error = s.volumes.iter().any(|v| v.state == VolumeState::Error);
     let mounted = s.volumes.iter().filter(|v| v.is_mounted()).count();
     let any_sd = s
         .volumes
@@ -244,58 +251,33 @@ fn drives(s: &Snapshot) -> BarLine {
         DRIVE
     };
 
-    let (class, alt, percentage, text) = if blocked > 0 {
-        (
-            vec!["red".into(), "blocked".into()],
-            "blocked".into(),
-            None,
-            format!("{glyph} {blocked}"),
-        )
-    } else if let Some(v) = flushing {
-        let text = match v.flush.as_ref().filter(|f| f.rate_bps > 0.0) {
-            Some(f) => format!("{glyph} {}", crate::drives::format_rate(f.rate_bps)),
-            None => glyph.to_string(),
-        };
-        (
-            vec!["amber".into(), "flushing".into()],
-            "flushing".into(),
-            None,
-            text,
-        )
-    } else if has_error {
-        (
-            vec!["red".into(), "error".into()],
-            "error".into(),
-            None,
-            glyph.to_string(),
-        )
-    } else if locked > 0 {
-        (
-            vec!["amber".into(), "locked".into()],
-            "locked".into(),
-            None,
-            format!("{glyph} {locked}"),
-        )
-    } else if mounted > 0 {
-        let text = if mounted > 1 {
-            format!("{glyph} {mounted}")
+    let state = s.drives_state();
+    let counted = |n: usize| {
+        if n > 0 {
+            format!("{glyph} {n}")
         } else {
             glyph.to_string()
-        };
-        (
-            vec!["frost".into(), "mounted".into()],
-            "mounted".into(),
-            None,
-            text,
-        )
-    } else {
-        (
-            vec!["quiet".into()],
-            "quiet".into(),
-            None,
-            glyph.to_string(),
-        )
+        }
     };
+    let text = match state {
+        DrivesState::Blocked => counted(blocked),
+        DrivesState::Locked => counted(locked),
+        DrivesState::Mounted if mounted > 1 => counted(mounted),
+        DrivesState::Flushing => {
+            match flushing
+                .and_then(|v| v.flush.as_ref())
+                .filter(|f| f.rate_bps > 0.0)
+            {
+                Some(f) => format!("{glyph} {}", crate::drives::format_rate(f.rate_bps)),
+                None => glyph.to_string(),
+            }
+        }
+        _ => glyph.to_string(),
+    };
+    let mut class = vec![state.level().as_str().to_string()];
+    if state != DrivesState::Quiet {
+        class.push(state.as_str().into());
+    }
 
     let mut lines = vec![];
     for v in &s.volumes {
@@ -341,9 +323,9 @@ fn drives(s: &Snapshot) -> BarLine {
     BarLine {
         text,
         class,
-        alt,
+        alt: state.as_str().into(),
         tooltip: lines.join("\n"),
-        percentage,
+        ..Default::default()
     }
 }
 
@@ -367,7 +349,7 @@ pub fn offline(lamp: Lamp) -> BarLine {
         class: vec!["offline".into()],
         alt: "offline".into(),
         tooltip: "Coupler is not running".into(),
-        percentage: None,
+        ..Default::default()
     }
 }
 

@@ -170,6 +170,7 @@ $ coupler devices --json
 
 `coupler devices --json` prints one array and exits. `coupler watch --json`
 prints one object per line: every device once, then the device again each
+| `removed` | `true` on a device's last line, once you forget it or it is gone for good; left out otherwise. Since 0.7. |
 time it connects, disconnects, is renamed or its battery or charging
 changes, and runs until you stop it. A device seen for the first time gets
 a line too. `devices` starts the daemon if none is running (through
