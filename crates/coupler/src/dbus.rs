@@ -108,6 +108,17 @@ pub fn next_signal(streams: &mut Vec<MessageStream>, start: &mut usize) -> Optio
     }))
 }
 
+/// Throws away every signal already waiting in `streams`, without blocking.
+/// For a watcher that answers any signal with one full read.
+pub fn drain(streams: &mut [MessageStream]) {
+    zbus::block_on(std::future::poll_fn(|cx| {
+        for s in streams.iter_mut() {
+            while let Poll::Ready(Some(_)) = Pin::new(&mut *s).poll_next(cx) {}
+        }
+        Poll::Ready(())
+    }));
+}
+
 /// The rules the watcher follows: properties under BlueZ's and UPower's
 /// trees, BlueZ's object manager, UPower's device list, and both names
 /// coming and going.

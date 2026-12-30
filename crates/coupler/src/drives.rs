@@ -6,6 +6,7 @@
 
 use crate::daemon::{Shared, update};
 use crate::dbus;
+use crate::lock_guard::LockState;
 use coupler_core::config::{DrivesConfig, LockedPolicy};
 use coupler_core::drives::{
     OpenHandle, SecretString, UdBlock, UdDrive, UnlockPrompt, Volume, VolumeOverlay, VolumeState,
@@ -14,6 +15,7 @@ use coupler_core::drives::{
 use coupler_core::now_ms;
 use coupler_core::paths;
 use std::collections::{HashMap, HashSet};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,7 +57,7 @@ struct Runtime {
     was_enabled: bool,
     notif_targets: HashMap<u32, String>,
     watcher_running: bool,
-    lock_poll_running: bool,
+    lock_followed: bool,
     active_unlocks: HashMap<String, ActiveUnlock>,
     cancelled_unlocks: HashMap<String, Instant>,
     next_unlock_token: u64,
@@ -77,7 +79,7 @@ impl Runtime {
             was_enabled: true,
             notif_targets: HashMap::new(),
             watcher_running: false,
-            lock_poll_running: false,
+            lock_followed: false,
             active_unlocks: HashMap::new(),
             cancelled_unlocks: HashMap::new(),
             next_unlock_token: 0,
@@ -207,6 +209,44 @@ fn parse_mountinfo_ro_line(line: &str) -> Option<(String, bool)> {
     let sb_opts = after.split(' ').nth(2).unwrap_or("");
     let ro = mount_opts.split(',').any(|o| o == "ro") || sb_opts.split(',').any(|o| o == "ro");
     Some((unescape_mountinfo(mp_raw), ro))
+}
+
+/// Where the block device `dev` (major, minor), one of whose names is in
+/// `names`, is mounted. btrfs reports a made-up device number, so its
+/// mounts are found by the source's name.
+fn mounts_of(mountinfo: &str, dev: (u32, u32), names: &[&str]) -> Vec<String> {
+    let number = format!("{}:{}", dev.0, dev.1);
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (before, after) = line.split_once(" - ")?;
+            let mut fields = before.split(' ').skip(2);
+            let here = fields.next()? == number;
+            let mount_point = fields.nth(1)?;
+            let source = unescape_mountinfo(after.split(' ').nth(1).unwrap_or(""));
+            (here || names.contains(&source.as_str())).then(|| unescape_mountinfo(mount_point))
+        })
+        .collect()
+}
+
+/// Where the filesystem at UDisks2 object `path` is still mounted.
+fn remaining_mounts(path: &str) -> Vec<String> {
+    let Some(b) = rt()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .blocks
+        .get(path)
+        .cloned()
+    else {
+        return vec![];
+    };
+    let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let dev = b.device_number as libc::dev_t;
+    let names: Vec<&str> = [b.device.as_str(), b.preferred_device.as_str()]
+        .into_iter()
+        .filter(|n| !n.is_empty())
+        .collect();
+    mounts_of(&text, (libc::major(dev), libc::minor(dev)), &names)
 }
 
 /// Reads `/proc/self/mountinfo` to determine the actual read-only mount flag
@@ -354,53 +394,77 @@ pub fn refresh_usage(d: &Shared) {
     rebuild_and_publish(d, &cfg);
 }
 
-fn ensure_lock_poll(d: &Shared) {
+/// The session's path, or `Err` when logind could not say.
+fn session_path(conn: &zbus::Connection) -> Result<Option<String>, ()> {
+    dbus::login1_session_path(conn).map_err(|_| ())
+}
+
+/// Sleeps until process `pid` exits, or for `at_most`.
+fn wait_for_exit(pid: u32, at_most: Duration) {
+    let Some(fd) = crate::calls::pidfd_open(pid) else {
+        // Gone already, or no pidfd: look again shortly.
+        std::thread::sleep(Duration::from_millis(500));
+        return;
+    };
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd on a descriptor we own.
+    unsafe { libc::poll(&mut p, 1, at_most.as_millis() as libc::c_int) };
+}
+
+/// Follows a lock until something says it is over. logind's hint has a
+/// signal, which the watcher in [`run`] already gets; a lock screen without
+/// one is followed by its process. Only a state nobody could read is retried
+/// on a timer.
+fn follow_lock(d: &Shared, state: LockState) {
+    if matches!(state, LockState::Unlocked | LockState::Hint) {
+        return;
+    }
     {
         let mut g = rt().lock().unwrap_or_else(|e| e.into_inner());
-        if g.lock_poll_running {
+        if g.lock_followed {
             return;
         }
-        g.lock_poll_running = true;
+        g.lock_followed = true;
     }
-    let d2 = d.clone();
+    let d = d.clone();
     std::thread::spawn(move || {
+        let mut state = state;
+        let mut conn = None;
         loop {
-            std::thread::sleep(Duration::from_millis(1500));
-            let conn = system_conn().ok();
-            let (sp_owned, lookup_err) = match conn.as_ref() {
-                Some(c) => match dbus::login1_session_path(c) {
-                    Ok(p) => (p, false),
-                    Err(_) => (None, true),
-                },
-                None => (None, true),
-            };
-            let sp_arg = if lookup_err {
-                Err(())
-            } else {
-                Ok(sp_owned.as_deref())
-            };
-            let locked = crate::lock_guard::is_locked(conn.as_ref(), sp_arg);
-            if !locked {
-                if let Some(c) = conn {
-                    rescan(&d2, &c, sp_owned.as_deref(), lookup_err);
+            match state {
+                LockState::Locker(pid) => wait_for_exit(pid, Duration::from_secs(60)),
+                LockState::Unknown => {
+                    conn = None;
+                    std::thread::sleep(Duration::from_secs(5));
                 }
-                let mut g = rt().lock().unwrap_or_else(|e| e.into_inner());
-                let still_locked = d2.lock().yard.session_locked();
-                if !still_locked {
-                    g.lock_poll_running = false;
-                    return;
-                }
+                LockState::Unlocked | LockState::Hint => break,
             }
+            if conn.is_none() {
+                conn = system_conn().ok();
+            }
+            state = match &conn {
+                Some(c) => rescan(&d, c, session_path(c)),
+                None => LockState::Unknown,
+            };
+        }
+        rt().lock().unwrap_or_else(|e| e.into_inner()).lock_followed = false;
+        // A new lock that began before the flag was cleared found it set.
+        if let Some(c) = &conn {
+            let session = session_path(c);
+            let now = crate::lock_guard::state(
+                Some(c),
+                session.as_ref().map(|s| s.as_deref()).map_err(|_| ()),
+            );
+            follow_lock(&d, now);
         }
     });
 }
 
-fn rescan(
-    d: &Shared,
-    conn: &zbus::Connection,
-    session_path: Option<&str>,
-    session_lookup_err: bool,
-) {
+fn rescan(d: &Shared, conn: &zbus::Connection, session: Result<Option<String>, ()>) -> LockState {
     let cfg = d.lock().yard.config().drives.clone();
     if !cfg.enabled {
         update(d, |y| {
@@ -408,21 +472,16 @@ fn rescan(
             y.set_volumes(vec![]);
             y.set_unlock_prompt(None);
         });
-        return;
+        return LockState::Unlocked;
     }
-    let sp_arg = if session_lookup_err {
-        Err(())
-    } else {
-        Ok(session_path)
-    };
-    let locked = crate::lock_guard::is_locked(Some(conn), sp_arg);
+    let session = session.as_ref().map(|s| s.as_deref()).map_err(|_| ());
+    let lock = crate::lock_guard::state(Some(conn), session);
+    let locked = lock.is_locked();
     let was_locked = d.lock().yard.session_locked();
     update(d, |y| {
         y.set_session_locked(locked);
     });
-    if locked {
-        ensure_lock_poll(d);
-    }
+    follow_lock(d, lock);
 
     let fetch_gen = {
         let mut g = rt().lock().unwrap_or_else(|e| e.into_inner());
@@ -430,7 +489,7 @@ fn rescan(
         g.next_bus_gen
     };
     let Ok(objs) = dbus::udisks_objects(conn) else {
-        return;
+        return lock;
     };
     let (drives, blocks) = parse_udisks_snapshot(objs);
     let (new_ids, is_boot, relock_paths) = {
@@ -447,7 +506,10 @@ fn rescan(
         let vols = build_volumes(&g.drives, &g.blocks, &cfg, &g.overlays, &prev, now_ms());
         let mut new_ids = Vec::new();
         let mut relock_paths = Vec::new();
-        let live: HashSet<String> = vols.iter().map(|v| v.id.clone()).collect();
+        // The object path too: a stick swapped for its clone (one UUID, a new
+        // block device) between two scans is a new drive.
+        let known = |v: &Volume| format!("{} {}", v.id, v.object_path);
+        let live: HashSet<String> = vols.iter().map(known).collect();
         g.known_ids.retain(|k| live.contains(k));
         for v in &vols {
             if g.cancelled_unlocks.contains_key(&v.object_path) {
@@ -456,7 +518,7 @@ fn rescan(
                 }
                 continue;
             }
-            if g.known_ids.insert(v.id.clone()) && !first_boot {
+            if g.known_ids.insert(known(v)) && !first_boot {
                 new_ids.push(v.clone());
             }
         }
@@ -512,7 +574,7 @@ fn rescan(
     }
 
     if is_boot {
-        return;
+        return lock;
     }
 
     for v in new_ids {
@@ -608,6 +670,7 @@ fn rescan(
             });
         }
     }
+    lock
 }
 
 /// Immediately re-applies `[drives]` configuration after a config file reload.
@@ -644,11 +707,7 @@ pub fn reload_config(d: &Shared) {
     let d2 = d.clone();
     std::thread::spawn(move || {
         if let Ok(conn) = system_conn() {
-            let (sp, lookup_err) = match dbus::login1_session_path(&conn) {
-                Ok(p) => (p, false),
-                Err(_) => (None, true),
-            };
-            rescan(&d2, &conn, sp.as_deref(), lookup_err);
+            rescan(&d2, &conn, session_path(&conn));
         } else if !was_disabled {
             let cfg = d2.lock().yard.config().drives.clone();
             rebuild_and_publish(&d2, &cfg);
@@ -1085,16 +1144,21 @@ fn finish_eject(
         refresh_from_bus(d, &conn);
     }
 
-    if v.encrypted && v.unlocked {
+    // `Unmount` undoes one mount. A second one (a bind, a btrfs subvolume)
+    // still has the drive in use.
+    let elsewhere = remaining_mounts(v.fs_object_path());
+
+    if v.encrypted && v.unlocked && elsewhere.is_empty() {
         dbus::udisks_lock(&conn, &v.object_path).map_err(|e| format!("lock failed: {e:#}"))?;
         refresh_from_bus(d, &conn);
     }
 
     refresh_from_bus(d, &conn);
-    let siblings = {
+    let mut siblings = {
         let g = rt().lock().unwrap_or_else(|e| e.into_inner());
         active_drive_siblings(&g.drives, &g.blocks, v)
     };
+    siblings.extend(elsewhere);
 
     let powered_off = if !quick && !lazy && siblings.is_empty() && !v.drive_path.is_empty() {
         if v.can_power_off {
@@ -1905,6 +1969,22 @@ fn handle_toast_action(d: &Shared, notif_id: u32, action: String) {
     });
 }
 
+/// A UDisks2 job starting, progressing or ending. What it did to a drive is
+/// announced on the drive itself.
+fn is_job(msg: &zbus::Message) -> bool {
+    const JOBS: &str = "/org/freedesktop/UDisks2/jobs/";
+    let header = msg.header();
+    if header.path().is_some_and(|p| p.as_str().starts_with(JOBS)) {
+        return true;
+    }
+    let object = match header.member().map(|m| m.as_str()) {
+        Some("InterfacesAdded") => dbus::interfaces_added(msg).map(|(p, _)| p),
+        Some("InterfacesRemoved") => dbus::interfaces_removed(msg).map(|(p, _)| p),
+        _ => None,
+    };
+    object.is_some_and(|p| p.starts_with(JOBS))
+}
+
 /// Long-running UDisks2 + login1 watcher thread spawned by `daemon::run()`.
 pub fn run(d: Shared) {
     let d_toast = d.clone();
@@ -1915,47 +1995,29 @@ pub fn run(d: Shared) {
     loop {
         let res = (|| -> anyhow::Result<()> {
             let conn = system_conn()?;
-            let (session_path, lookup_err) = match dbus::login1_session_path(&conn) {
-                Ok(p) => (p, false),
-                Err(_) => (None, true),
-            };
-            let mut subscribed_session = session_path.clone();
-            let rules = dbus::udisks_rules(session_path.as_deref())?;
+            let session = session_path(&conn);
+            let mut subscribed = session.clone().unwrap_or_default();
+            let rules = dbus::udisks_rules(subscribed.as_deref())?;
             let mut streams = dbus::subscribe_all(&conn, rules)?;
-            rescan(&d, &conn, session_path.as_deref(), lookup_err);
+            rescan(&d, &conn, session);
             let mut cursor = 0usize;
             while let Some(msg) = dbus::next_signal(&mut streams, &mut cursor) {
-                let member = msg
-                    .header()
-                    .member()
-                    .map(|m| m.to_string())
-                    .unwrap_or_default();
-                let iface = msg
-                    .header()
-                    .interface()
-                    .map(|i| i.to_string())
-                    .unwrap_or_default();
-                if iface == dbus::UDISKS2_BLOCK
-                    || iface == dbus::UDISKS2_FS
-                    || iface == dbus::UDISKS2_ENCRYPTED
-                    || iface == dbus::UDISKS2_DRIVE
-                    || member == "InterfacesAdded"
-                    || member == "InterfacesRemoved"
-                    || member == "PropertiesChanged"
-                    || member == "NameOwnerChanged"
-                {
-                    let (cur_sp, cur_err) = match dbus::login1_session_path(&conn) {
-                        Ok(p) => (p, false),
-                        Err(_) => (None, true),
-                    };
-                    if !cur_err && cur_sp != subscribed_session {
-                        let new_rules = dbus::udisks_rules(cur_sp.as_deref())?;
-                        streams = dbus::subscribe_all(&conn, new_rules)?;
-                        subscribed_session = cur_sp.clone();
-                        cursor = 0;
-                    }
-                    rescan(&d, &conn, cur_sp.as_deref(), cur_err);
+                if is_job(&msg) {
+                    continue;
                 }
+                // Plugging in a drive announces a dozen things at once: let
+                // them land, then read UDisks2 once for all of them.
+                std::thread::sleep(Duration::from_millis(50));
+                dbus::drain(&mut streams);
+                let session = session_path(&conn);
+                if let Ok(now) = &session
+                    && *now != subscribed
+                {
+                    streams = dbus::subscribe_all(&conn, dbus::udisks_rules(now.as_deref())?)?;
+                    subscribed = now.clone();
+                    cursor = 0;
+                }
+                rescan(&d, &conn, session);
             }
             Ok(())
         })();
@@ -1987,6 +2049,22 @@ mod tests {
             parse_mountinfo_ro_line(sb_ro),
             Some(("/media/My USB".into(), true))
         );
+    }
+
+    #[test]
+    fn a_second_mount_of_the_same_drive_is_found() {
+        let info = "\
+42 1 8:17 / /media/USB rw - ext4 /dev/sdb1 rw
+43 1 8:17 /photos /srv/my\\040photos rw - ext4 /dev/sdb1 rw
+44 1 0:51 /@home /mnt/home rw - btrfs /dev/sdc1 rw
+45 1 8:2 / / rw - ext4 /dev/sda2 rw
+";
+        assert_eq!(
+            mounts_of(info, (8, 17), &["/dev/sdb1"]),
+            ["/media/USB", "/srv/my photos"]
+        );
+        assert_eq!(mounts_of(info, (8, 33), &["/dev/sdc1"]), ["/mnt/home"]);
+        assert!(mounts_of(info, (8, 49), &["/dev/sdd1"]).is_empty());
     }
 
     #[test]

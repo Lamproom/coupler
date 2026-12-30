@@ -399,9 +399,11 @@ daemon start are tracked without auto-mounting.
 - **Lock-screen guard (`lock_guard.rs`):** fail-closed 3-signal check using
   Layover's `lock.pid` (`flock` + `locked` line + live PID), live non-zombie
   `/proc` locker processes, and `org.freedesktop.login1.Session.LockedHint`
-  (falling back to `User.Display` when `XDG_SESSION_ID` is unset). While
-  locked, a lightweight timer re-checks every 1.5 s so unlock reminders fire
-  reliably even right as `layover-lock` exits. `[drives] while_locked` supports
+  (falling back to `User.Display` when `XDG_SESSION_ID` is unset). Nothing
+  polls for the unlock: a running lock screen is followed by its process
+  (`pidfd`, with a look once a minute as a backstop) and a bare `LockedHint`
+  by its signal. Only a state that could not be read is retried, every 5 s.
+  `[drives] while_locked` supports
   `hold` (default), `deny`, and `known-only` (note: UUIDs are trivially copied
   on cloned media, so `known-only` is convenience policy, not physical auth).
 - **Encrypted unlock:** prompts in a centered `Layer::Overlay` dialog
@@ -416,8 +418,9 @@ daemon start are tracked without auto-mounting.
   bytes written, smoothed rate, and in-flight I/O without inventing global
   percentages. Eject checks all raw sibling blocks on the same `drive_path`
   or sharing the same UDisks2 `SiblingId` (including ignored/system partitions
-  and multi-slot card readers) and announces "Safe to remove" only when clean
-  and not lazy.
+  and multi-slot card readers), and that the volume itself is not mounted a
+  second time (a bind mount, a btrfs subvolume), and announces "Safe to
+  remove" only when clean and not lazy.
 
 ## Drawer
 
@@ -437,3 +440,7 @@ brings the lights, the calendar and pairing in.
   Switchyard's peer health carries a host battery (kind `deck`, an
   addition to the public JSON). Controllers already come through UPower,
   which reads the kernel's `power_supply` class.
+- **What counts as new:** a volume's id and its block device, so a clone of a
+  stick you just pulled is a new drive. Plugging one in is a burst of
+  signals: Coupler waits 50 ms and reads UDisks2 once for all of them, and
+  ignores UDisks2's job objects.

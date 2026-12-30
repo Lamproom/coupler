@@ -512,8 +512,11 @@ impl UdBlock {
         self.has_encrypted || self.id_usage == "crypto"
     }
 
+    /// Something UDisks2 can mount. `IdUsage` alone is not enough: a stick
+    /// written from an ISO says `filesystem` on the whole disk too, before
+    /// its partitions show, and only the partition can be mounted.
     pub fn is_filesystem(&self) -> bool {
-        self.has_fs || self.id_usage == "filesystem"
+        self.has_fs
     }
 
     pub fn device_basename(&self) -> &str {
@@ -868,7 +871,12 @@ pub fn clear_transitioned_overlays(
         let Some(p) = prev_by_id.get(v.id.as_str()) else {
             continue;
         };
-        if p.mount_point == v.mount_point && p.unlocked == v.unlocked {
+        // The same UUID on another block device: a stick's partition taking
+        // over from its whole disk. What failed there says nothing here.
+        if p.mount_point == v.mount_point
+            && p.unlocked == v.unlocked
+            && p.object_path == v.object_path
+        {
             continue;
         }
         if let Some(o) = overlays.get_mut(&v.id)
@@ -1242,6 +1250,41 @@ mod tests {
             mount_points: vec![format!("/media/{label}")],
             ..Default::default()
         }
+    }
+
+    /// A stick written from an ISO: the kernel announces the whole disk
+    /// first, which says it is a filesystem and cannot be mounted. Only the
+    /// partition is a volume.
+    #[test]
+    fn an_iso_stick_is_its_partition() {
+        let mut drives = HashMap::new();
+        drives.insert("/d/usb".into(), usb_drive("/d/usb", "Extreme"));
+        let mut disk = part_block("/b/sda", "/dev/sda", "/d/usb", "2026-12", "ARCH");
+        disk.has_fs = false;
+        disk.mount_points.clear();
+        let mut blocks = HashMap::from([("/b/sda".to_string(), disk)]);
+        let cfg = DrivesConfig::default();
+        let none = HashMap::new();
+        assert!(build_volumes(&drives, &blocks, &cfg, &none, &[], 1).is_empty());
+        let mut part = part_block("/b/sda1", "/dev/sda1", "/d/usb", "2026-12", "ARCH");
+        part.partition_table = "/b/sda".into();
+        blocks.insert("/b/sda1".into(), part);
+        let vols = build_volumes(&drives, &blocks, &cfg, &none, &[], 2);
+        assert_eq!(vols.len(), 1);
+        assert_eq!(vols[0].device, "/dev/sda1");
+        // An error left from the whole disk does not follow the UUID.
+        let mut was = vols[0].clone();
+        was.object_path = "/b/sda".into();
+        let mut overlays = HashMap::from([(
+            vols[0].id.clone(),
+            VolumeOverlay {
+                state: Some(VolumeState::Error),
+                error: Some("mount failed".into()),
+                ..Default::default()
+            },
+        )]);
+        clear_transitioned_overlays(&mut overlays, &[was], &vols);
+        assert_eq!(overlays[&vols[0].id].state, None);
     }
 
     #[test]

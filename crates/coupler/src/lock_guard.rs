@@ -14,6 +14,24 @@ use std::path::{Path, PathBuf};
 
 const LOCKERS: [&str; 5] = ["layover-lock", "hyprlock", "swaylock", "waylock", "gtklock"];
 
+/// Whether the session is locked, and what would announce that it no longer is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockState {
+    Unlocked,
+    /// A lock screen is running: its exit is the unlock.
+    Locker(u32),
+    /// Only logind says so: its `LockedHint` signal is the unlock.
+    Hint,
+    /// Something could not be read, so it counts as locked.
+    Unknown,
+}
+
+impl LockState {
+    pub fn is_locked(self) -> bool {
+        self != LockState::Unlocked
+    }
+}
+
 fn our_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
@@ -65,19 +83,19 @@ fn status_matches_live_locker(status: &str, uid: u32, exact_name: Option<&str>) 
 
 /// Probes Layover's `lock.pid` safely (`O_NOFOLLOW | O_NONBLOCK`, owner check,
 /// non-blocking shared `flock` probe, and live `/proc/<pid>/status` check).
-fn layover_lock_file_locked(path: &Path, uid: u32) -> bool {
+fn layover_lock_file_state(path: &Path, uid: u32) -> LockState {
     let Ok(file) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     else {
-        return false;
+        return LockState::Unlocked;
     };
     let Ok(meta) = file.metadata() else {
-        return false;
+        return LockState::Unlocked;
     };
     if !meta.is_file() || meta.uid() != uid {
-        return false;
+        return LockState::Unlocked;
     }
     let fd = file.as_raw_fd();
     // An active locker holds an exclusive flock; LOCK_SH | LOCK_NB returns
@@ -85,62 +103,66 @@ fn layover_lock_file_locked(path: &Path, uid: u32) -> bool {
     let rc = unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) };
     if rc == 0 {
         let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
-        return false;
+        return LockState::Unlocked;
     }
     let err = std::io::Error::last_os_error();
     if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
-        return false;
+        return LockState::Unlocked;
     }
     let mut text = String::new();
     if file.take(64).read_to_string(&mut text).is_err() {
-        return true;
+        return LockState::Unknown;
     }
-    let Some((pid, locked)) = parse_layover_lock(&text) else {
-        return false;
-    };
-    if !locked {
-        return false;
+    match parse_layover_lock(&text) {
+        Some((pid, true))
+            if fs::read_to_string(format!("/proc/{pid}/status"))
+                .is_ok_and(|s| status_matches_live_locker(&s, uid, Some("layover-lock"))) =>
+        {
+            LockState::Locker(pid)
+        }
+        _ => LockState::Unlocked,
     }
-    fs::read_to_string(format!("/proc/{pid}/status"))
-        .is_ok_and(|s| status_matches_live_locker(&s, uid, Some("layover-lock")))
 }
 
 /// Scans `/proc` for live lock-screen processes owned by the current effective
-/// UID. Returns `true` (fail closed) if `/proc` cannot be read.
-fn proc_locker_running(uid: u32) -> bool {
+/// UID. `Unknown` (fail closed) if `/proc` cannot be read.
+fn proc_locker_state(uid: u32) -> LockState {
     let Ok(entries) = fs::read_dir("/proc") else {
-        return true;
+        return LockState::Unknown;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(s) = name.to_str() else {
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
-        if !s.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
         if let Ok(status) = fs::read_to_string(entry.path().join("status"))
             && status_matches_live_locker(&status, uid, None)
         {
-            return true;
+            return LockState::Locker(pid);
         }
     }
-    false
+    LockState::Unlocked
 }
 
 /// Evaluates all 3 lock signals fail-closed.
-pub fn is_locked(conn: Option<&zbus::Connection>, session_path: Result<Option<&str>, ()>) -> bool {
+pub fn state(conn: Option<&zbus::Connection>, session_path: Result<Option<&str>, ()>) -> LockState {
     let uid = our_uid();
-    if layover_lock_file_locked(&layover_lock_file(), uid) {
-        return true;
+    let file = layover_lock_file_state(&layover_lock_file(), uid);
+    if file.is_locked() {
+        return file;
     }
-    if proc_locker_running(uid) {
-        return true;
+    let process = proc_locker_state(uid);
+    if process.is_locked() {
+        return process;
     }
     match (conn, session_path) {
-        (Some(c), Ok(Some(sp))) => crate::dbus::login1_locked_hint(c, sp).unwrap_or(true),
-        (Some(_), Ok(None)) => false,
-        (Some(_), Err(())) | (None, _) => true,
+        (Some(c), Ok(Some(sp))) => match crate::dbus::login1_locked_hint(c, sp) {
+            Ok(true) => LockState::Hint,
+            Ok(false) => LockState::Unlocked,
+            Err(_) => LockState::Unknown,
+        },
+        (Some(_), Ok(None)) => LockState::Unlocked,
+        (Some(_), Err(())) | (None, _) => LockState::Unknown,
     }
 }
 
@@ -151,8 +173,8 @@ mod tests {
 
     #[test]
     fn missing_bus_or_session_lookup_error_fails_closed() {
-        assert!(is_locked(None, Ok(None)));
-        assert!(is_locked(None, Err(())));
+        assert!(state(None, Ok(None)).is_locked());
+        assert!(state(None, Err(())).is_locked());
     }
 
     #[test]
@@ -205,7 +227,10 @@ mod tests {
             .unwrap();
         writeln!(f, "{}\nlocked", std::process::id()).unwrap();
         drop(f);
-        assert!(!layover_lock_file_locked(&path, our_uid()));
+        assert_eq!(
+            layover_lock_file_state(&path, our_uid()),
+            LockState::Unlocked
+        );
         let _ = fs::remove_file(path);
     }
 }
