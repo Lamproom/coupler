@@ -214,8 +214,8 @@ Bluetooth devices have an inline Device Details card (click row or press `i`)
 showing `CENTRAL` / `PERIPHERAL` HCI link role (via unprivileged
 `AF_BLUETOOTH` `HCIGETCONNLIST` ioctl), transport, RSSI, advertised BlueZ
 capability UUIDs, Connect/Disconnect, Trust toggle, atomic Re-pair, a
-1200ms hold-to-forget guard, and per-device history. Active audio routing
-and codecs (A2DP vs HFP/mSBC) remain strictly in Points.
+1200ms hold-to-forget guard, and per-device history. Audio routing stays in
+Points.
 
 An optional polkit rule (`packaging/polkit/50-coupler.rules`) lets active
 local `wheel` users start `bt-dongle-watchdog.service` (replug a
@@ -280,11 +280,6 @@ line of a device that is gone for good; `Device::public` and the
 `drives_level` (0.7); the `public_drive_and_status_shapes` test holds both.
 Fields may be added, never renamed or removed.
 
-## The lamp
-
-The devices lamp shows the connected device with the lowest battery that
-is not charging; with none, the one that is charging; with none at all, the
-Bluetooth glyph, crossed out while the adapter is off (class
 When its stream ends, `coupler watch --json` prints `{"daemon":"away"}`: a
 line with no `id`, after which everything printed before it is out of date
 until the daemon is back and every device is printed again.
@@ -299,6 +294,11 @@ daemon. In the second case the CLI does not start one there either: it says
 so, because a test of another app is not asking for a second daemon that
 mounts drives. `coupler volumes`, `status` and `watch` never start one.
 
+## The lamp
+
+The devices lamp shows the connected device with the lowest battery that
+is not charging; with none, the one that is charging; with none at all, the
+Bluetooth glyph, crossed out while the adapter is off (class
 `bluetooth-off`) or BlueZ or its adapter is missing (`bluetooth-missing`).
 Its level:
 
@@ -369,6 +369,12 @@ date it reaches `red` (`charge by Tue`, within a fortnight), the tooltip
 with each device, and the lamp turns amber under `[battery] amber_hours`
 and shows the device that runs out first.
 
+A headset that is off all night drains over days but lasts hours on a call.
+So the fit also counts only the time the device was connected
+(`in_use_per_hour`, from the connects and disconnects in the store), and
+`hours_in_use` from it is what the lamp, `amber_hours` and the call warning
+use. The public `hours_left` stays the time by the clock.
+
 ## Wear
 
 At start and once a day the store thread compares each device's first 60
@@ -404,12 +410,6 @@ fewer hours of use left than until the call ends. A warning turns the lamp amber
 adds a line to the tooltip and to the top of the Devices tab, and sends one
 notification per device per call (a call that moves is a new one, and a
 notification that could not be sent is tried again at the next ask). A missing Timetable is logged once and
-A headset that is off all night drains over days but lasts hours on a call.
-So the fit also counts only the time the device was connected
-(`in_use_per_hour`, from the connects and disconnects in the store), and
-`hours_in_use` from it is what the lamp, `amber_hours` and the call warning
-use. The public `hours_left` stays the time by the clock.
-
 means no call.
 
 ## Config
@@ -440,6 +440,10 @@ daemon start are tracked without auto-mounting.
   `[drives] while_locked` supports
   `hold` (default), `deny`, and `known-only` (note: UUIDs are trivially copied
   on cloned media, so `known-only` is convenience policy, not physical auth).
+- **What counts as new:** a volume's id and its block device, so a clone of a
+  stick you just pulled is a new drive. Plugging one in is a burst of
+  signals: Coupler waits 50 ms and reads UDisks2 once for all of them, and
+  ignores UDisks2's job objects.
 - **Encrypted unlock:** prompts in a centered `Layer::Overlay` dialog
   (`unlock_dialog.rs`) with `PasswordEntry` undo disabled and raw-buffer
   overwrite, or invokes `broker exec <SECRET> --request --reason ... -- coupler
@@ -474,7 +478,3 @@ brings the lights, the calendar and pairing in.
   Switchyard's peer health carries a host battery (kind `deck`, an
   addition to the public JSON). Controllers already come through UPower,
   which reads the kernel's `power_supply` class.
-- **What counts as new:** a volume's id and its block device, so a clone of a
-  stick you just pulled is a new drive. Plugging one in is a burst of
-  signals: Coupler waits 50 ms and reads UDisks2 once for all of them, and
-  ignores UDisks2's job objects.

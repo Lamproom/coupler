@@ -1,6 +1,7 @@
 # Starts the Coupler daemon with the graphical session. It reads BlueZ and
 # UPower on the system bus, the headset's base station over hidraw and the
-# key lights over HTTP, and keeps the history.
+# key lights over HTTP, mounts removable drives through UDisks2, and keeps the
+# history.
 #
 #   systemctl --user enable --now coupler.service
 #
@@ -8,7 +9,7 @@
 # ExecStart=%h/.local/bin/coupler daemon.
 
 [Unit]
-Description=Coupler: batteries, Bluetooth and key lights for waybar
+Description=Coupler: batteries, Bluetooth, drives and key lights for your bar
 Documentation=https://github.com/Lamproom/coupler
 PartOf=graphical-session.target
 After=graphical-session.target

@@ -16,14 +16,13 @@
 
 <p align="center">
   <b>Everything coupled to your desk, in one lamp.</b><br>
-  Batteries, Bluetooth and key lights for waybar: a lamp that shows<br>
-  the battery that runs out first, and a drawer that opens out of it.
+  Batteries, Bluetooth, USB drives and key lights for your bar: a lamp that<br>
+  shows the battery that runs out first, and a drawer that opens out of it.
 </p>
 
 <p align="center">
   <a href="https://github.com/Lamproom/coupler/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/coupler?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.1)-ebcb8b" alt="Early, version 0.1">
-  <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
+  <img src="https://img.shields.io/badge/Arch%20%2B%20Niri%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Niri first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
 
@@ -84,8 +83,13 @@ away. Coupler replaces all of that with one daemon.
   Click any paired Bluetooth device (or press `i`) for link role
   (`CENTRAL`/`PERIPHERAL`), transport, RSSI, advertised BlueZ capabilities,
   Trust toggle, Re-pair, hold-to-forget, and per-device connect history.
-  Active audio routing and codecs stay in Points. Quiet links open
+  Audio routing stays in Points. Quiet links open
   `blueman-manager` or `bluetoothctl` for edge cases.
+- **USB drives you can pull out safely.** A stick mounts when you plug it in
+  (held while the screen is locked), and eject says which program holds a
+  file open, shows the bytes still being written, and says "Safe to remove"
+  only when it is. Encrypted drives unlock with a passphrase or a secret
+  from Broker.
 - **Wear, from the same history.** When a battery drains a fifth faster
   and charges a fifth slower than it did months ago, the drawer says so and
   `[battery] wear_command` can file a task about it.
@@ -106,12 +110,12 @@ credential-broker or passphrase unlock, honest `syncfs` flush progress, and
 one), drift notices when a light changed outside Coupler, sliders to tune
 key, fill and temperature live (with Save as preset), and each light's
 level. **Pair** looks for nearby Bluetooth devices while open, pairs,
-trusts and connects in one step, and shows passkey confirmation in red.
+trusts and connects in one step, and shows a passkey to confirm in amber.
 **Log** is the last 14 days of connects and disconnects.
 
 <kbd>j</kbd>/<kbd>k</kbd> or the arrows move, <kbd>Enter</kbd> connects or
 disconnects the selected device, applies the selected preset or pairs a
-device, <kbd>l</kbd> toggles the lights, <kbd>Tab</kbd> or <kbd>1</kbd>-<kbd>4</kbd>
+device, <kbd>l</kbd> toggles the lights, <kbd>Tab</kbd> or <kbd>1</kbd>-<kbd>5</kbd>
 switch tabs and <kbd>Esc</kbd> closes the drawer.
 
 ## Commands
@@ -166,11 +170,11 @@ $ coupler devices --json
 | `connected` | Paired and connected; for the headset, switched on and linked to its base; for a light, answering. |
 | `battery_percent` | 0 to 100, or `null` when the device has no battery or is not connected. |
 | `charging` | `true` or `false`, or `null` when the device does not say. |
+| `removed` | `true` on a device's last line, once you forget it or it is gone for good; left out otherwise. Since 0.7. |
 | `hours_left` | Hours until empty at the device's own drain, fit from its history (one decimal), or `null`: not connected, charging, or not enough history yet (10% dropped over a day of discharge). Since 0.4. |
 
 `coupler devices --json` prints one array and exits. `coupler watch --json`
 prints one object per line: every device once, then the device again each
-| `removed` | `true` on a device's last line, once you forget it or it is gone for good; left out otherwise. Since 0.7. |
 time it connects, disconnects, is renamed or its battery or charging
 changes, and runs until you stop it. A device seen for the first time gets
 a line too. When the daemon goes away it prints `{"daemon":"away"}`, with no
@@ -196,9 +200,10 @@ paru -Sy --pkgbuilds && paru -S lamproom-coupler-bin
 systemctl --user enable --now coupler.service
 ```
 
-Coupler is at 0.1. It runs on Linux with Wayland; the drawer needs a
-compositor with layer shell (Hyprland, sway, niri). It reads BlueZ and
-UPower on the system bus, so both should be running. Elsewhere, grab a tarball from the
+Coupler runs on Linux with Wayland; the drawer needs a
+compositor with layer shell (niri, Hyprland, sway). It reads BlueZ and
+UPower on the system bus, so both should be running, and UDisks2 for the
+drives. Elsewhere, grab a tarball from the
 [releases](https://github.com/Lamproom/coupler/releases) (each one also
 carries the man page, shell completions, the systemd unit and example
 configs) or build from source:
@@ -226,6 +231,11 @@ The headset reader needs read and write access to the base station's
 that for every USB HID device, so there is nothing to set up; check with
 `getfacl /dev/hidraw*`.
 
+The two repair buttons for a TP-Link UB500 dongle need a polkit rule, which
+the package puts in `/usr/share/doc/lamproom-coupler-bin/polkit/` rather
+than turning on: it lets `wheel` start those two services without a password.
+Copy it to `/etc/polkit-1/rules.d/` if you want them.
+
 ### Coming from blueman and waybar scripts
 
 Swap your battery and key light modules for Coupler's (below) and remove
@@ -245,19 +255,24 @@ BlueZ, UPower and the lights as it found them, and its history stays in
 "modules-right": ["custom/coupler", "..."],
 
 "custom/coupler": {
-  "exec": "~/.local/bin/coupler bar",
+  "exec": "coupler bar",
   "return-type": "json",
   "restart-interval": 5,
   "max-length": 28,
-  "on-click": "~/.local/bin/coupler toggle",
-  "on-click-right": "~/.local/bin/coupler light toggle",
+  "on-click": "coupler toggle",
+  "on-click-right": "coupler light toggle",
   "tooltip": true
 }
 ```
 
 The devices lamp prints the device's glyph and battery, and a new line only
 when something changes. Its class is `quiet`, `frost`, `amber` or `red`,
-plus `charging` and `bluetooth-off`.
+plus `charging`, `bluetooth-off`, and `bluetooth-missing` when BlueZ or its
+adapter is not there. (If you built from source, write the full path,
+`~/.local/bin/coupler`: a bar's `PATH` often lacks it.)
+
+`coupler bar --drives` is a second lamp for removable drives, hidden while
+none is plugged in; the example file has it.
 
 The lights need no icon of their own: they are in the drawer and on a
 right-click of the lamp. If you want one anyway, add a second module that
@@ -314,7 +329,7 @@ Where things live: the history in `~/.local/state/coupler/history.db`, the
 logs beside it, and the socket in `$XDG_RUNTIME_DIR/coupler/`.
 
 [docs/design.md](docs/design.md) is the full spec: the sources, how devices
-merge, the socket protocol, the store and what 0.2 and 0.3 add.
+merge, the socket protocol, the store and the drives.
 
 ## License
 

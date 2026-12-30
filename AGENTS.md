@@ -23,7 +23,9 @@ for whatever you change.
   `flush.rs` for `syncfs` write progress), the headset reader (`hid.rs`),
   the lights thread (`lights.rs`), the CLI and the waybar module (one binary, `coupler`).
 - `coupler-board`: the Linux GTK4 layer-shell drawer (`drawer.rs`,
-  `drives_view.rs`, `unlock_dialog.rs`, `wrap_box.rs`). The
+  `drives_view.rs`, `unlock_dialog.rs`). Cards, badges and wrapping rows
+  come from `bar_anchor::kit`; keep only Coupler's own classes in
+  `style.css`. The
   drawer window, its placement next to the bar and the click outside are
   `bar_anchor::drawer`'s.
 
@@ -36,22 +38,22 @@ Run cargo under `lowprio` on this desktop, one build at a time:
 `tools/e2e.sh` (the real daemon and CLI against a fake BlueZ, UPower and
 two fake key lights from `tools/fake-desk.py`, on a private bus standing in
 for the system bus; it needs `dbus-run-session` and python's `dbus` and
-`gi`). CI runs all of them plus `cargo deny check` (`deny.toml`). Releases
-go through bar-anchor's shared release workflow: a `build: X.Y.Z` commit
-(the workspace version and the lock) with notes in
-`docs/releases/X.Y.Z.md`, written for users, then the tag `vX.Y.Z`.
+`gi`). There is no CI: the pre-push hook runs all of them plus
+`cargo deny check` (`deny.toml`). A release is a `build: X.Y.Z` commit (the
+workspace version and the lock) with notes in `docs/releases/X.Y.Z.md`,
+written for users, then `lamproom-release` (bar-anchor's
+`tools/release.sh`), which tests, builds, tags, publishes and installs it.
 `.githooks/pre-push` is a verbatim copy of bar-anchor's `tools/pre-push`:
 change it there and copy it back. Turn it on once per clone with
 `git config core.hooksPath .githooks`.
 
 To look at the drawer without a daemon:
-`coupler-board --shot out.png snapshot.json [devices|lights|pair|log]` draws it
+`coupler-board --shot out.png snapshot.json [devices|drives|lights|pair|log]` draws it
 into a plain window and saves a PNG (`tools/sample.py` writes a snapshot);
 `tools/shot.sh` does the same under GTK's broadway backend, with no
 window on the desktop at all.
-The window has the app id `io.github.nathanielinman.Coupler`: on Nate's
-desktop put it on workspace 10 with a Hyprland window rule first, and turn
-the rule off afterward.
+Prefer `tools/shot.sh` on Nate's desktop; a real window goes on workspace 10
+(`wsrun 10 -- ...`).
 
 ## Isolation
 
@@ -105,13 +107,8 @@ hidraw are Linux; there is no port planned.
 ## The installed copy
 
 This desk runs the released package, `lamproom-coupler-bin` from
-[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
-release is published:
-
-```sh
-gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
-paru -Sy --pkgbuilds && paru -S lamproom-coupler-bin
-```
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`.
+`lamproom-release` updates the package and installs it here.
 
 Never copy a build into `~/.local/bin`: a shell would find that one and the
 bar the other. Test a build from `target/`, isolated as above.

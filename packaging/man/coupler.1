@@ -1,6 +1,6 @@
-.TH COUPLER 1 "December 2026" "coupler 0.1.0" "User Commands"
+.TH COUPLER 1 "December 2026" "coupler 0.7.0" "User Commands"
 .SH NAME
-coupler \- batteries, Bluetooth and key lights for waybar
+coupler \- batteries, Bluetooth, USB drives and key lights for your bar
 .SH SYNOPSIS
 .B coupler
 .I command
@@ -8,8 +8,8 @@ coupler \- batteries, Bluetooth and key lights for waybar
 .SH DESCRIPTION
 Coupler is a daemon that follows the devices on a desk: Bluetooth devices
 through BlueZ, batteries through UPower, an Arctis Nova Pro headset through
-its base station, and Elgato Key Lights over the network. It prints a lamp
-for waybar and opens a drawer from it.
+its base station, removable drives through UDisks2, and Elgato Key Lights
+over the network. It prints a lamp for waybar (or Gantry) and opens a drawer from it.
 .SH COMMANDS
 .TP
 .BR devices " [" \-\-kind " \fIKIND\fR] [" \-\-json ]
@@ -21,6 +21,9 @@ other, or several separated by commas. With \-\-json, an array of
 .TP
 .BR watch " [" \-\-kind " device|volume] [" \-\-json ]
 Every device (or removable volume), then a line per change, until interrupted.
+With \-\-json a line without an id, {"daemon":"away"}, says the daemon went
+away: everything before it is out of date until the devices are printed again.
+Never starts a daemon.
 .TP
 .BR volumes " [" \-\-json ]
 Every removable drive, SD card, and LUKS volume.
@@ -50,7 +53,7 @@ Connects and disconnects from the history, newest first. \fISPAN\fR is a
 number and a unit: 45s, 30m, 2h, 1d or 2w.
 .TP
 .BR status " [" \-\-json ]
-The lamp's level, the lowest battery, how many need a charge and the lights.
+The lamp's level, the lowest battery, how many need a charge, the lights and the drives.
 .TP
 .BR toggle " [" \-\-center "] [" \-\-tab " \fITAB\fR]"
 Opens the drawer at the clicked lamp (optionally on a tab), or closes it.
