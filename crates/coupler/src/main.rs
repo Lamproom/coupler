@@ -17,6 +17,7 @@ mod lock_guard;
 mod mm700;
 mod notify;
 mod pair;
+mod phones;
 mod scenes;
 mod system;
 mod tuning;

@@ -69,6 +69,9 @@ enabled = false
 [camera]
 enabled = false
 
+[phones]
+enabled = false
+
 [lights]
 default = "camera"
 
@@ -334,6 +337,10 @@ ok
 check "a config change is picked up"
 sed -i 's/^key = 36/key = 40/' "$COUPLER_CONFIG_DIR/config.toml"
 until_ok sh -c "'$bin' light | grep -q 'key 40'" || fail "$("$bin" light)"
+ok
+
+check "phones disabled reports enabled=false"
+"$bin" phones --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["enabled"] is False, d' || fail "phones json"
 ok
 
 check "restart replaces the daemon"

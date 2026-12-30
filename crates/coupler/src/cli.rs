@@ -20,8 +20,21 @@ Usage:
                                     every device: battery, charging, connected
                                     (ls is the same); KIND is mouse, headset,
                                     keyboard, controller, lights or other
-  coupler watch [--kind volume] [--json]
-                                    every device (or volume), then a line per change
+  coupler watch [--kind volume|phone] [--json]
+                                    every device, volume, or phone, then a line
+                                    per change
+  coupler phones [--refresh] [--json]
+                                    Android phone reachability, battery, screen,
+                                    and adb port-5037 status
+  coupler phone mirror [PHONE]      mirror a reachable phone with scrcpy
+  coupler phone claim PHONE --holder NAME [--pid PID] [--ttl SPAN] [--json]
+                                    hold an exclusive lease on a phone
+  coupler phone release PHONE [--holder NAME] [--force]
+                                    release a phone lease
+  coupler phone run PHONE [--holder NAME] [--ttl SPAN] -- CMD [ARGS...]
+                                    run a command with a lease, ANDROID_SERIAL,
+                                    and ADB set
+  coupler phone restart-adb         restart port 5037 using the SDK adb binary
   coupler volumes [--json]          removable drives, SD cards, and LUKS volumes
                                     (drives is the same)
   coupler drive mount ID [--ro]     mount a removable volume
@@ -134,6 +147,8 @@ pub fn run(args: &[String]) -> Result<i32> {
             Ok(0)
         }
         Some("devices" | "ls" | "list") => devices(rest),
+        Some("phones") => phones_cmd(rest),
+        Some("phone") => phone_cmd(rest),
         Some("volumes" | "drives") => volumes(rest),
         Some("drive") => drive(rest),
         Some("_unlock-from-env") => unlock_from_env_cmd(rest),
@@ -242,7 +257,12 @@ fn watch(args: &[String]) -> Result<i32> {
     let sub_kind = match option(args, "--kind")? {
         None | Some("device" | "devices") => SubKind::Watch,
         Some("volume" | "volumes" | "drive" | "drives") => SubKind::WatchVolumes,
-        Some(other) => return Err(anyhow!("--kind takes device or volume, not `{other}`")),
+        Some("phone" | "phones") => SubKind::WatchPhones,
+        Some(other) => {
+            return Err(anyhow!(
+                "--kind takes device, volume or phone, not `{other}`"
+            ));
+        }
     };
     let mut out = std::io::stdout().lock();
     let mut waiting = false;
@@ -271,6 +291,24 @@ fn watch(args: &[String]) -> Result<i32> {
                                 v.label,
                                 v.state.as_str(),
                                 mp
+                            )?;
+                        }
+                    } else if sub_kind == SubKind::WatchPhones {
+                        if let Ok(p) = serde_json::from_str::<coupler_core::phones::Phone>(&line) {
+                            let now = coupler_core::time::local(now_ms());
+                            let batt = p
+                                .battery_percent
+                                .map(|b| format!(" {b}%"))
+                                .unwrap_or_default();
+                            let state = if p.removed {
+                                "removed"
+                            } else {
+                                p.state.as_str()
+                            };
+                            writeln!(
+                                out,
+                                "{:02}:{:02}:{:02} {} {state}{batt}",
+                                now.hour, now.minute, now.second, p.name
                             )?;
                         }
                     } else if let Ok(p) = serde_json::from_str::<coupler_core::model::Public>(&line)
@@ -894,6 +932,34 @@ fn status(json: bool) -> Result<i32> {
         }
         println!("{:<12}{what}", if i == 0 { "drives" } else { "" });
     }
+    if let Some(m) = &s.phones.adb_mismatch {
+        println!(
+            "{:<12}adb mismatch: running {}, expected {}",
+            "phones", m.running, m.expected
+        );
+    }
+    for (i, p) in s.phones.phones.iter().enumerate() {
+        let mut bits = vec![p.state.as_str().to_string()];
+        let tr = p.transport.label();
+        if !tr.is_empty() {
+            bits.push(tr.into());
+        }
+        if let Some(b) = p.battery_percent {
+            bits.push(format!("{b}%"));
+        }
+        if let Some(sc) = p.screen {
+            bits.push(sc.label().into());
+        }
+        if let Some(l) = &p.locked_by {
+            bits.push(format!("held by {}", l.holder));
+        }
+        let label = if i == 0 && s.phones.adb_mismatch.is_none() {
+            "phones"
+        } else {
+            ""
+        };
+        println!("{:<12}{} ({})", label, p.name, bits.join(", "));
+    }
     Ok(0)
 }
 
@@ -1059,6 +1125,50 @@ fn doctor(json: bool) -> Result<i32> {
                         "no V4L2 camera with controls found".into(),
                     ));
                 }
+            }
+            if cfg.phones.enabled {
+                if let Some(m) = &s.phones.adb_mismatch {
+                    checks.push((
+                        "phones-adb",
+                        "warn",
+                        format!(
+                            "port 5037 owned by {}, expected {} (run `coupler phone restart-adb`)",
+                            m.running, m.expected
+                        ),
+                    ));
+                } else if let Some(adb) = &s.phones.adb_path {
+                    checks.push(("phones-adb", "ok", adb.clone()));
+                } else {
+                    checks.push(("phones-adb", "warn", "adb not found".into()));
+                }
+                let ready = s.phones.phones.iter().filter(|p| p.reachable).count();
+                let total = s.phones.phones.len();
+                let detail = match (&s.phones.error, total) {
+                    (Some(err), _) => err.clone(),
+                    (None, 0) => "no Android phones seen or configured".into(),
+                    (None, _) => format!("{ready}/{total} reachable"),
+                };
+                let lvl = if s.phones.error.is_some() {
+                    "warn"
+                } else if ready > 0 {
+                    "ok"
+                } else {
+                    "info"
+                };
+                checks.push(("phones", lvl, detail));
+                checks.push((
+                    "scrcpy",
+                    if s.phones.scrcpy_available {
+                        "ok"
+                    } else {
+                        "info"
+                    },
+                    if s.phones.scrcpy_available {
+                        "available".into()
+                    } else {
+                        "not installed (optional for Mirror)".into()
+                    },
+                ));
             }
         }
         Err(_) if !coupler_core::transport::daemon_alive() => {
@@ -1603,6 +1713,335 @@ fn bar(args: &[String]) -> Result<i32> {
     }
 }
 
+fn phones_cmd(args: &[String]) -> Result<i32> {
+    let s = if flag(args, "--refresh") {
+        send_ensured(&Request::PhoneRefresh)?
+            .snapshot
+            .map(|s| *s)
+            .unwrap_or_default()
+    } else {
+        snapshot()?
+    };
+    let mut out = std::io::stdout().lock();
+    if flag(args, "--json") {
+        writeln!(out, "{}", serde_json::to_string_pretty(&s.phones)?)?;
+        return Ok(0);
+    }
+    if let Some(m) = &s.phones.adb_mismatch {
+        writeln!(
+            out,
+            "warning: port 5037 owned by {}, expected {} (run `coupler phone restart-adb`)",
+            m.running, m.expected
+        )?;
+    }
+    if let Some(err) = &s.phones.error {
+        writeln!(out, "error: {err}")?;
+    }
+    if s.phones.phones.is_empty() {
+        writeln!(out, "No Android phones.")?;
+        return Ok(0);
+    }
+    for p in &s.phones.phones {
+        let batt = match (p.battery_percent, p.charging) {
+            (Some(b), Some(true)) => format!("{b}%+"),
+            (Some(b), _) => format!("{b}%"),
+            (None, _) => "-".into(),
+        };
+        let screen = p.screen.map(|sc| sc.label()).unwrap_or("-");
+        let mut extra = Vec::new();
+        if let Some(l) = &p.locked_by {
+            extra.push(format!("held:{}", l.holder));
+        }
+        if let Some(a) = &p.action_needed {
+            extra.push(a.clone());
+        }
+        let suffix = if extra.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", extra.join(" | "))
+        };
+        writeln!(
+            out,
+            "{:<18} {:<12} {:<8} {:<5} {:<9} {}{}",
+            p.name,
+            p.state.as_str(),
+            p.transport.label(),
+            batt,
+            screen,
+            p.serial,
+            suffix
+        )?;
+    }
+    Ok(0)
+}
+
+fn phone_cmd(args: &[String]) -> Result<i32> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(anyhow!(
+            "usage: coupler phone <mirror|claim|release|run|restart-adb> ..."
+        ));
+    };
+    let rest = &args[1..];
+    match sub {
+        "mirror" => {
+            let pos = words(rest, &[]);
+            let target = pos.first().map(|s| s.to_string());
+            let r = send_ensured(&Request::PhoneMirror {
+                target,
+                session: Session::current(),
+            })?;
+            println!("{}", r.message.unwrap_or_else(|| "mirroring".into()));
+            Ok(0)
+        }
+        "restart-adb" => {
+            let r = send_ensured(&Request::PhoneRestartAdb)?;
+            println!("{}", r.message.unwrap_or_else(|| "adb restarted".into()));
+            Ok(0)
+        }
+        "claim" => {
+            let pos = words(rest, &["--holder", "--pid", "--ttl"]);
+            let Some(target) = pos.first().copied() else {
+                return Err(anyhow!(
+                    "usage: coupler phone claim PHONE --holder NAME [--pid PID] [--ttl SPAN] [--json]"
+                ));
+            };
+            let Some(holder) = option(rest, "--holder")?.map(String::from) else {
+                return Err(anyhow!(
+                    "usage: coupler phone claim PHONE --holder NAME [--pid PID] [--ttl SPAN] [--json]"
+                ));
+            };
+            let pid = match option(rest, "--pid")? {
+                Some(v) => Some(
+                    v.parse::<u32>()
+                        .map_err(|_| anyhow!("--pid takes a process id, not `{v}`"))?,
+                ),
+                None => None,
+            };
+            let ttl_secs = match option(rest, "--ttl")? {
+                Some(v) => {
+                    let ms = coupler_core::time::parse_span(v)
+                        .ok_or_else(|| anyhow!("`{v}` is not a span such as 30s, 5m or 1h"))?;
+                    Some((ms / 1000).max(1))
+                }
+                None => None,
+            };
+            let r = send_ensured(&Request::PhoneClaim {
+                target: target.into(),
+                holder,
+                pid,
+                ttl_secs,
+            })?;
+            if flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&r.phone.unwrap_or_default())?
+                );
+            } else {
+                println!("{}", r.message.unwrap_or_else(|| "claimed".into()));
+            }
+            Ok(0)
+        }
+        "release" => {
+            let pos = words(rest, &["--holder"]);
+            let Some(target) = pos.first().copied() else {
+                return Err(anyhow!(
+                    "usage: coupler phone release PHONE [--holder NAME] [--force]"
+                ));
+            };
+            let holder = option(rest, "--holder")?.map(String::from);
+            let force = flag(rest, "--force");
+            let r = send_ensured(&Request::PhoneRelease {
+                target: target.into(),
+                holder,
+                token: None,
+                force,
+            })?;
+            println!("{}", r.message.unwrap_or_else(|| "released".into()));
+            Ok(0)
+        }
+        "run" => phone_run(rest),
+        other => Err(anyhow!(
+            "unknown phone command `{other}` (expected mirror, claim, release, run or restart-adb)"
+        )),
+    }
+}
+
+struct LeaseGuard {
+    target: String,
+    holder: String,
+    token: Option<u64>,
+    active: bool,
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = coupler_core::protocol::request(&Request::PhoneRelease {
+                target: self.target.clone(),
+                holder: Some(self.holder.clone()),
+                token: self.token,
+                force: false,
+            });
+        }
+    }
+}
+
+static RUN_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn on_run_signal(sig: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
+    // Kernel-generated SIGINT from the tty already reached the child's
+    // foreground process group; avoid sending a second SIGINT.
+    if sig == libc::SIGINT && !info.is_null() && unsafe { (*info).si_code } == libc::SI_KERNEL {
+        return;
+    }
+    RUN_SIGNAL.store(sig, std::sync::atomic::Ordering::SeqCst);
+}
+
+struct SignalRestore {
+    prev_int: libc::sigaction,
+    prev_term: libc::sigaction,
+}
+
+impl SignalRestore {
+    fn install() -> Self {
+        RUN_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_run_signal as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = libc::SA_SIGINFO;
+            let mut prev_int: libc::sigaction = std::mem::zeroed();
+            let mut prev_term: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGINT, &sa, &mut prev_int);
+            libc::sigaction(libc::SIGTERM, &sa, &mut prev_term);
+            Self {
+                prev_int,
+                prev_term,
+            }
+        }
+    }
+}
+
+impl Drop for SignalRestore {
+    fn drop(&mut self) {
+        unsafe {
+            libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
+        }
+    }
+}
+
+fn prepend_path(dir: &std::path::Path) -> std::ffi::OsString {
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Some(cur) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&cur));
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| dir.as_os_str().to_os_string())
+}
+
+fn phone_run(args: &[String]) -> Result<i32> {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let Some(sep) = args.iter().position(|a| a == "--") else {
+        return Err(anyhow!(
+            "usage: coupler phone run PHONE [--holder NAME] [--ttl SPAN] -- CMD [ARGS...]"
+        ));
+    };
+    let head = &args[..sep];
+    let cmd_args = &args[sep + 1..];
+    let Some((prog, prog_args)) = cmd_args.split_first() else {
+        return Err(anyhow!("missing command after `--`"));
+    };
+    let pos = words(head, &["--holder", "--ttl"]);
+    let Some(target) = pos.first().copied() else {
+        return Err(anyhow!(
+            "usage: coupler phone run PHONE [--holder NAME] [--ttl SPAN] -- CMD [ARGS...]"
+        ));
+    };
+    let holder = option(head, "--holder")?
+        .map(String::from)
+        .unwrap_or_else(|| format!("run:{}", std::process::id()));
+    let ttl_secs = match option(head, "--ttl")? {
+        Some(v) => {
+            let ms = coupler_core::time::parse_span(v)
+                .ok_or_else(|| anyhow!("`{v}` is not a span such as 30s, 5m or 1h"))?;
+            Some((ms / 1000).max(1))
+        }
+        None => None,
+    };
+    let snap = snapshot()?;
+    let adb_env = snap.phones.server_exe.or(snap.phones.adb_path);
+    let r = send_ensured(&Request::PhoneClaim {
+        target: target.into(),
+        holder: holder.clone(),
+        pid: Some(std::process::id()),
+        ttl_secs,
+    })?;
+    let lease_created = r.lease_created;
+    let phone = r
+        .phone
+        .ok_or_else(|| anyhow!("daemon did not return phone"))?;
+    let token = phone.locked_by.as_ref().map(|l| l.token);
+    let guard = LeaseGuard {
+        target: phone.id.clone(),
+        holder,
+        token,
+        active: lease_created,
+    };
+    if !phone.reachable {
+        let hint = phone
+            .action_needed
+            .as_deref()
+            .unwrap_or("phone is not ready");
+        return Err(anyhow!(
+            "{} is {} ({hint})",
+            phone.name,
+            phone.state.as_str()
+        ));
+    }
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(prog_args).env("ANDROID_SERIAL", &phone.serial);
+    if let Some(adb) = adb_env {
+        let adb_path = std::path::Path::new(&adb);
+        if let Some(parent) = adb_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            cmd.env("PATH", prepend_path(parent));
+        }
+        cmd.env("ADB", adb);
+    }
+    let parent_pid = unsafe { libc::getpid() };
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::_exit(128 + libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+    let _sig_restore = SignalRestore::install();
+    let mut child = cmd.spawn()?;
+    let status = loop {
+        let sig = RUN_SIGNAL.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if sig != 0 {
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, sig);
+            }
+        }
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    drop(guard);
+    Ok(status
+        .code()
+        .or_else(|| status.signal().map(|s| 128 + s))
+        .unwrap_or(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1685,6 +2124,12 @@ mod tests {
             "volumes",
             "drives",
             "drive",
+            "phones",
+            "phone",
+            "mirror",
+            "claim",
+            "release",
+            "restart-adb",
             "watch",
             "light",
             "headset",
@@ -1713,6 +2158,9 @@ mod tests {
             "--center",
             "--tab",
             "--view",
+            "--refresh",
+            "--holder",
+            "--ttl",
             "--lights",
             "--drives",
         ] {

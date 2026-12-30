@@ -75,6 +75,10 @@ pub struct State {
     volume_watches: Vec<Sub>,
     /// The last PublicVolume emitted for each volume id.
     last_volume_watches: HashMap<String, coupler_core::drives::PublicVolume>,
+    /// Subscribers for `coupler watch --json --kind phone`.
+    phone_watches: Vec<Sub>,
+    /// The last Phone emitted for each phone id.
+    last_phone_watches: HashMap<String, coupler_core::phones::Phone>,
     /// A show the drawer has not received yet because it is still starting.
     pending: Option<Event>,
     board_started: Option<Instant>,
@@ -101,6 +105,8 @@ pub struct State {
     scene_results: Vec<coupler_core::model::SceneStepResult>,
     /// Last active follow triggers broadcast.
     active_triggers: Vec<String>,
+    /// Last Android phone state broadcast when no device changed.
+    phones: coupler_core::phones::PhonesState,
     /// An [`update_soon`] is waiting to be sent.
     soon: bool,
     /// Whether the drawer is currently open (gates Telegraph pairing prompts).
@@ -111,6 +117,10 @@ impl State {
     pub fn board_visible(&self) -> bool {
         self.board_visible
     }
+
+    pub fn session(&self) -> Option<Session> {
+        self.session.clone()
+    }
 }
 
 pub struct Daemon {
@@ -120,6 +130,7 @@ pub struct Daemon {
     tuning: mpsc::Sender<crate::tuning::Cmd>,
     mat: mpsc::Sender<crate::mm700::Cmd>,
     camera: mpsc::Sender<crate::camera::Cmd>,
+    phones: mpsc::Sender<crate::phones::Cmd>,
     pub follow: FollowSignal,
     /// Starts `coupler-board`; off in tests (`COUPLER_NO_BOARD=1`).
     board: bool,
@@ -318,6 +329,46 @@ fn emit_volume_watches(st: &mut State) {
     }
 }
 
+/// Emits changed `Phone` entries to `phone_watches` subscribers.
+fn emit_phone_watches(st: &mut State) {
+    if st.phone_watches.is_empty() {
+        st.last_phone_watches.clear();
+        return;
+    }
+    let current = st.yard.phones().phones.clone();
+    let live_ids: std::collections::HashSet<&str> = current.iter().map(|p| p.id.as_str()).collect();
+    let removed: Vec<String> = st
+        .last_phone_watches
+        .keys()
+        .filter(|id| !live_ids.contains(id.as_str()))
+        .cloned()
+        .collect();
+    for id in removed {
+        if let Some(mut gone) = st.last_phone_watches.remove(&id) {
+            gone.state = coupler_core::phones::PhoneState::Missing;
+            gone.reachable = false;
+            gone.locked_by = None;
+            gone.removed = true;
+            let line = serde_json::to_string(&gone).unwrap_or_default();
+            if broadcast(&mut st.phone_watches, &line) == 0 {
+                st.last_phone_watches.clear();
+                return;
+            }
+        }
+    }
+    for p in current {
+        if st.last_phone_watches.get(&p.id) == Some(&p) {
+            continue;
+        }
+        let line = serde_json::to_string(&p).unwrap_or_default();
+        if broadcast(&mut st.phone_watches, &line) == 0 {
+            st.last_phone_watches.clear();
+            return;
+        }
+        st.last_phone_watches.insert(p.id.clone(), p);
+    }
+}
+
 fn event_line(e: &Event) -> String {
     serde_json::to_string(e).unwrap_or_default()
 }
@@ -373,11 +424,13 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
         let active_scene = st.yard.active_scene().map(String::from);
         let scene_results = st.yard.scene_results().to_vec();
         let active_triggers = st.yard.active_triggers().to_vec();
+        let phones = st.yard.phones().clone();
         let pairing_changed = pairing != st.pairing;
         let adapter_changed = adapter != st.adapter;
         let volumes_changed = volumes != st.volumes;
         let lock_changed = session_locked != st.session_locked;
         let prompt_changed = unlock_prompt != st.unlock_prompt;
+        let phones_changed = phones != st.phones;
         let rig_changed = mat != st.mat
             || camera != st.camera
             || active_scene != st.active_scene
@@ -388,6 +441,7 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
             || volumes_changed
             || lock_changed
             || prompt_changed
+            || phones_changed
             || rig_changed
         {
             st.pairing = pairing;
@@ -400,8 +454,12 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
             st.active_scene = active_scene;
             st.scene_results = scene_results;
             st.active_triggers = active_triggers;
+            st.phones = phones;
             if volumes_changed {
                 emit_volume_watches(&mut st);
+            }
+            if phones_changed {
+                emit_phone_watches(&mut st);
             }
             refresh(&mut st);
         }
@@ -417,8 +475,10 @@ pub fn update(d: &Shared, f: impl FnOnce(&mut Yard)) {
     st.active_scene = st.yard.active_scene().map(String::from);
     st.scene_results = st.yard.scene_results().to_vec();
     st.active_triggers = st.yard.active_triggers().to_vec();
+    st.phones = st.yard.phones().clone();
     emit_watches(&mut st, &changes);
     emit_volume_watches(&mut st);
+    emit_phone_watches(&mut st);
     refresh(&mut st);
     let _ = d.store.send(StoreOp::Changes(changes, now));
 }
@@ -611,6 +671,25 @@ fn subscribe(d: &Shared, kind: SubKind, lamp: Option<Lamp>, w: Stream) -> Option
                 return None;
             }
         }
+        SubKind::WatchPhones => {
+            let mut ok = true;
+            let seed = st.phone_watches.is_empty();
+            let mut seeded = Vec::new();
+            for p in &st.yard.phones().phones {
+                ok &= sub.send(&serde_json::to_string(p).unwrap_or_default());
+                if seed {
+                    seeded.push((p.id.clone(), p.clone()));
+                }
+            }
+            if ok {
+                if seed {
+                    st.last_phone_watches = seeded.into_iter().collect();
+                }
+                st.phone_watches.push(sub);
+            } else {
+                return None;
+            }
+        }
     }
     Some(id)
 }
@@ -635,6 +714,10 @@ fn unsubscribe(d: &Shared, id: u64) {
         st.volume_watches.retain(|s| s.id != id);
         if st.volume_watches.is_empty() {
             st.last_volume_watches.clear();
+        }
+        st.phone_watches.retain(|s| s.id != id);
+        if st.phone_watches.is_empty() {
+            st.last_phone_watches.clear();
         }
         stop_scan
     };
@@ -878,6 +961,7 @@ fn handle(d: Shared, stream: Stream) {
                 if open {
                     crate::drives::refresh_usage(&d);
                     let _ = d.tuning.send(crate::tuning::Cmd::Look);
+                    let _ = d.phones.send(crate::phones::Cmd::Refresh(None));
                 }
                 Reply::ok()
             }
@@ -1002,6 +1086,98 @@ fn handle(d: Shared, stream: Stream) {
                 },
                 Err(e) => Reply::err(e),
             },
+            Request::PhoneRefresh => {
+                let (tx, rx) = mpsc::channel();
+                let _ = d.phones.send(crate::phones::Cmd::Refresh(Some(tx)));
+                match rx.recv_timeout(Duration::from_secs(15)) {
+                    Ok(Ok(())) => Reply {
+                        snapshot: Some(Box::new(d.lock().yard.snapshot())),
+                        ..Reply::ok()
+                    },
+                    Ok(Err(e)) => Reply::err(e),
+                    Err(_) => Reply::err("phone refresh timed out"),
+                }
+            }
+            Request::PhoneMirror { target, session } => {
+                match crate::phones::mirror(&d, target.as_deref(), session) {
+                    Ok(msg) => Reply {
+                        message: Some(msg),
+                        ..Reply::ok()
+                    },
+                    Err(e) => Reply::err(e),
+                }
+            }
+            Request::PhoneRestartAdb => {
+                let (tx, rx) = mpsc::channel();
+                let _ = d.phones.send(crate::phones::Cmd::RestartAdb(tx));
+                match rx.recv_timeout(Duration::from_secs(15)) {
+                    Ok(Ok(msg)) => Reply {
+                        message: Some(msg),
+                        ..Reply::ok()
+                    },
+                    Ok(Err(e)) => Reply::err(e),
+                    Err(_) => Reply::err("adb restart timed out"),
+                }
+            }
+            Request::PhoneClaim {
+                target,
+                holder,
+                pid,
+                ttl_secs,
+            } => {
+                let pid_start = pid.and_then(crate::phones::pid_start_ticks);
+                let mut st = d.lock();
+                match st.yard.claim_phone(
+                    &target,
+                    &holder,
+                    pid,
+                    pid_start,
+                    ttl_secs,
+                    now_ms(),
+                    crate::phones::pid_is_alive,
+                ) {
+                    Ok((phone, created)) => {
+                        st.phones = st.yard.phones().clone();
+                        emit_phone_watches(&mut st);
+                        refresh(&mut st);
+                        Reply {
+                            message: Some(format!(
+                                "{} {}",
+                                if created { "claimed" } else { "using" },
+                                phone.name
+                            )),
+                            phone: Some(phone),
+                            lease_created: created,
+                            ..Reply::ok()
+                        }
+                    }
+                    Err(e) => Reply::err(e),
+                }
+            }
+            Request::PhoneRelease {
+                target,
+                holder,
+                token,
+                force,
+            } => {
+                let mut st = d.lock();
+                match st
+                    .yard
+                    .release_phone(&target, holder.as_deref(), token, force)
+                {
+                    Ok(phone) => {
+                        st.phones = st.yard.phones().clone();
+                        emit_phone_watches(&mut st);
+                        refresh(&mut st);
+                        Reply {
+                            message: Some(format!("released {}", phone.name)),
+                            phone: Some(phone),
+                            ..Reply::ok()
+                        }
+                    }
+                    Err(e) => Reply::err(e),
+                }
+            }
             Request::Connect { id } => connect(&d, &id, true),
             Request::Disconnect { id } => connect(&d, &id, false),
         };
@@ -1369,6 +1545,9 @@ fn watch_config(d: Shared) {
                 let _ = d
                     .camera
                     .send(crate::camera::Cmd::Config(Box::new(cfg.clone())));
+                let _ = d
+                    .phones
+                    .send(crate::phones::Cmd::Config(Box::new(cfg.clone())));
                 update(&d, |y| y.set_config(cfg));
                 crate::drives::reload_config(&d);
                 d.follow.notify();
@@ -1446,6 +1625,7 @@ pub fn run() -> Result<i32> {
     let (tuning_tx, tuning_rx) = mpsc::channel();
     let (mat_tx, mat_rx) = mpsc::channel();
     let (camera_tx, camera_rx) = mpsc::channel();
+    let (phones_tx, phones_rx) = mpsc::channel();
     let board = std::env::var_os("COUPLER_NO_BOARD").is_none_or(|v| v.is_empty() || v == "0");
     let mut yard = Yard::new(cfg);
     match store.tuning(&headset::device_id()) {
@@ -1463,6 +1643,8 @@ pub fn run() -> Result<i32> {
             last_watches: HashMap::new(),
             volume_watches: vec![],
             last_volume_watches: HashMap::new(),
+            phone_watches: vec![],
+            last_phone_watches: HashMap::new(),
             pending: None,
             board_started: None,
             session: Session::current(),
@@ -1477,6 +1659,7 @@ pub fn run() -> Result<i32> {
             active_scene: None,
             scene_results: vec![],
             active_triggers: vec![],
+            phones: Default::default(),
             soon: false,
             board_visible: false,
         }),
@@ -1485,6 +1668,7 @@ pub fn run() -> Result<i32> {
         tuning: tuning_tx,
         mat: mat_tx,
         camera: camera_tx,
+        phones: phones_tx,
         follow: FollowSignal::new(),
         board,
     });
@@ -1517,6 +1701,10 @@ pub fn run() -> Result<i32> {
     {
         let d = d.clone();
         std::thread::spawn(move || crate::camera::run(d, camera_rx));
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || crate::phones::run(d, phones_rx));
     }
     if std::env::var_os("COUPLER_NO_SYSTEM").is_none_or(|v| v.is_empty() || v == "0") {
         let d1 = d.clone();
@@ -1568,6 +1756,7 @@ mod tests {
         let (tuning_tx, _tuning_rx) = mpsc::channel();
         let (mat_tx, _mat_rx) = mpsc::channel();
         let (camera_tx, _camera_rx) = mpsc::channel();
+        let (phones_tx, _phones_rx) = mpsc::channel();
         Arc::new(Daemon {
             state: Mutex::new(tests::test_state()),
             store: store_tx,
@@ -1575,6 +1764,7 @@ mod tests {
             tuning: tuning_tx,
             mat: mat_tx,
             camera: camera_tx,
+            phones: phones_tx,
             follow: FollowSignal::new(),
             board: false,
         })
@@ -1590,6 +1780,8 @@ mod tests {
             last_watches: HashMap::new(),
             volume_watches: vec![],
             last_volume_watches: HashMap::new(),
+            phone_watches: vec![],
+            last_phone_watches: HashMap::new(),
             pending: None,
             board_started: None,
             session: None,
@@ -1604,6 +1796,7 @@ mod tests {
             active_scene: None,
             scene_results: vec![],
             active_triggers: vec![],
+            phones: Default::default(),
             soon: false,
             board_visible: false,
         }
