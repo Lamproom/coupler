@@ -218,6 +218,37 @@ pub enum Request {
     },
     /// Cancels an active LUKS unlock prompt overlay.
     DriveCancelUnlock,
+    /// Opens the Tier 5 Desk Rig Studio window.
+    Open {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Session>,
+    },
+    /// Controls the Corsair MM700 RGB doorway mousepad.
+    Mat {
+        action: crate::mm700::MatAction,
+    },
+    /// Controls the V4L2 camera (Cam Link 4K).
+    Camera {
+        action: crate::camera::CameraAction,
+    },
+    /// Applies a declarative desk scene across Coupler and Points.
+    Scene {
+        name: String,
+    },
+    /// Saves or updates a declarative desk scene in config.toml / rig.toml.
+    SaveScene {
+        scene: crate::config::Scene,
+    },
+    /// Deletes a declarative desk scene from config.toml / rig.toml.
+    DeleteScene {
+        name: String,
+    },
+    /// Saves or updates a V4L2 camera preset in config.toml / rig.toml.
+    SaveCameraPreset {
+        preset: crate::config::CameraPreset,
+    },
     /// Stops the daemon, for `coupler restart`.
     Quit,
 }
@@ -322,6 +353,11 @@ pub enum Event {
         tab: Option<String>,
     },
     Hide,
+    /// Opens the Tier 5 Desk Rig Studio window.
+    Open {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<String>,
+    },
     /// The daemon is going away for good: the drawer exits too.
     Quit,
 }
@@ -353,7 +389,13 @@ impl Request {
             Request::DriveEject { .. } => Duration::from_secs(30),
             Request::DriveUnlock { .. } => Duration::from_secs(125),
             Request::DriveMount { .. } | Request::DriveLock { .. } => Duration::from_secs(30),
-            Request::CancelPair
+            Request::Scene { .. } => Duration::from_secs(20),
+            Request::Mat { .. }
+            | Request::Camera { .. }
+            | Request::SaveScene { .. }
+            | Request::DeleteScene { .. }
+            | Request::SaveCameraPreset { .. }
+            | Request::CancelPair
             | Request::SubmitPin { .. }
             | Request::SetTrusted { .. }
             | Request::Forget { .. }
@@ -547,8 +589,26 @@ mod tests {
             r#"{"event":"hide"}"#
         );
         assert_eq!(
+            serde_json::to_string(&Event::Open {
+                view: Some("scenes".into())
+            })
+            .unwrap(),
+            r#"{"event":"open","view":"scenes"}"#
+        );
+        assert_eq!(
             serde_json::to_string(&Reply::ok()).unwrap(),
             r#"{"ok":true}"#
         );
+        let s = serde_json::to_string(&Request::Mat {
+            action: crate::mm700::MatAction::Auto,
+        })
+        .unwrap();
+        assert_eq!(s, r#"{"cmd":"mat","action":"auto"}"#);
+        let s = serde_json::to_string(&Request::Scene {
+            name: "call".into(),
+        })
+        .unwrap();
+        assert_eq!(s, r#"{"cmd":"scene","name":"call"}"#);
+        assert!(Request::Scene { name: "x".into() }.reply_within() >= Duration::from_secs(20));
     }
 }

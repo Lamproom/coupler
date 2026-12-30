@@ -21,7 +21,8 @@ use crate::forecast::Drain;
 use crate::headset::{Reading, Tuning};
 use crate::model::{
     AdapterHealth, AdapterState, Confirm, Device, Drift, Kind, Level, LightState, Lights, LinkRole,
-    LinkTransport, Nearby, PairError, PairStage, Pairing, PinPrompt, PresetInfo, Snapshot, Via,
+    LinkTransport, Nearby, PairError, PairStage, Pairing, PinPrompt, PresetInfo, SceneInfo,
+    SceneStepResult, Snapshot, Via,
 };
 use crate::sources::{BtDevice, Props, UpDevice};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -100,6 +101,16 @@ pub struct Yard {
     session_locked: bool,
     /// Active LUKS unlock prompt for the drawer overlay.
     unlock_prompt: Option<crate::drives::UnlockPrompt>,
+    /// Corsair MM700 RGB doorway mousepad state.
+    mat: crate::mm700::MatState,
+    /// Elgato Cam Link 4K / V4L2 camera state.
+    camera: crate::camera::CameraState,
+    /// Name of the last activated desk scene.
+    active_scene: Option<String>,
+    /// Per-step outcomes of the last scene run.
+    scene_results: Vec<SceneStepResult>,
+    /// Currently active follow triggers (`logbook.*`, `layover.*`, `broker.asking`).
+    active_triggers: Vec<String>,
 }
 
 impl Yard {
@@ -407,6 +418,59 @@ impl Yard {
 
     pub fn unlock_prompt(&self) -> Option<&crate::drives::UnlockPrompt> {
         self.unlock_prompt.as_ref()
+    }
+
+    // ---- doorway mat, camera, scenes, triggers
+
+    pub fn set_mat(&mut self, mat: crate::mm700::MatState) -> bool {
+        if self.mat == mat {
+            return false;
+        }
+        self.mat = mat;
+        true
+    }
+
+    pub fn mat(&self) -> &crate::mm700::MatState {
+        &self.mat
+    }
+
+    pub fn set_camera(&mut self, mut camera: crate::camera::CameraState) -> bool {
+        camera.presets = self.cfg.camera_preset.iter().map(|p| p.info()).collect();
+        camera.active_preset = crate::camera::matching_preset(&camera.presets, &camera.controls);
+        if self.camera == camera {
+            return false;
+        }
+        self.camera = camera;
+        true
+    }
+
+    pub fn camera(&self) -> &crate::camera::CameraState {
+        &self.camera
+    }
+
+    pub fn set_active_scene(&mut self, name: Option<String>, results: Vec<SceneStepResult>) {
+        self.active_scene = name;
+        self.scene_results = results;
+    }
+
+    pub fn active_scene(&self) -> Option<&str> {
+        self.active_scene.as_deref()
+    }
+
+    pub fn scene_results(&self) -> &[SceneStepResult] {
+        &self.scene_results
+    }
+
+    pub fn set_active_triggers(&mut self, triggers: Vec<String>) -> bool {
+        if self.active_triggers == triggers {
+            return false;
+        }
+        self.active_triggers = triggers;
+        true
+    }
+
+    pub fn active_triggers(&self) -> &[String] {
+        &self.active_triggers
     }
 
     // ---- pairing
@@ -916,6 +980,20 @@ impl Yard {
         }) {
             level = level.max(Level::Amber);
         }
+        let camera_presets: Vec<_> = self.cfg.camera_preset.iter().map(|p| p.info()).collect();
+        let mut camera = self.camera.clone();
+        camera.active_preset = crate::camera::matching_preset(&camera_presets, &camera.controls);
+        camera.presets = camera_presets;
+        let scenes = self
+            .cfg
+            .scene
+            .iter()
+            .map(|s| SceneInfo {
+                name: s.name.clone(),
+                description: s.description.clone(),
+                summary: s.summary(),
+            })
+            .collect();
         Snapshot {
             pairing,
             calls,
@@ -929,6 +1007,12 @@ impl Yard {
             volumes: self.volumes.clone(),
             session_locked: self.session_locked,
             unlock_prompt: self.unlock_prompt.clone(),
+            mat: self.mat.clone(),
+            camera,
+            scenes,
+            active_scene: self.active_scene.clone(),
+            scene_results: self.scene_results.clone(),
+            active_triggers: self.active_triggers.clone(),
         }
     }
 }

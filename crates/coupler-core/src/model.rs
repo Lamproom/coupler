@@ -433,6 +433,23 @@ pub struct Drift {
     pub state: LightState,
 }
 
+/// Summary of a configured desk scene for the drawer and Studio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SceneInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub summary: String,
+}
+
+/// Outcome of one step inside the most recent scene activation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SceneStepResult {
+    pub step: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
 /// Everything the bar, the drawer and the CLI read from the daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Snapshot {
@@ -466,6 +483,24 @@ pub struct Snapshot {
     /// Active LUKS unlock prompt for the drawer overlay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlock_prompt: Option<crate::drives::UnlockPrompt>,
+    /// Corsair MM700 RGB doorway mousepad state.
+    #[serde(default)]
+    pub mat: crate::mm700::MatState,
+    /// Elgato Cam Link 4K / V4L2 camera state and presets.
+    #[serde(default)]
+    pub camera: crate::camera::CameraState,
+    /// Configured declarative desk scenes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<SceneInfo>,
+    /// Name of the last activated scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_scene: Option<String>,
+    /// Per-step outcomes from the last scene run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scene_results: Vec<SceneStepResult>,
+    /// Active follow triggers (`logbook.*`, `layover.*`, `broker.asking`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_triggers: Vec<String>,
 }
 
 /// Progress stage of an in-flight pairing operation.

@@ -6,6 +6,7 @@
 pub mod alert;
 pub mod bar;
 pub mod calls;
+pub mod camera;
 pub mod config;
 pub mod config_edit;
 pub mod drives;
@@ -13,6 +14,7 @@ pub mod elgato;
 pub mod follow;
 pub mod forecast;
 pub mod headset;
+pub mod mm700;
 pub mod model;
 pub mod paths;
 pub mod protocol;

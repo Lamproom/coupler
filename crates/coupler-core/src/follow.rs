@@ -5,16 +5,19 @@
 //!
 //! Triggers are names: `logbook.on-air` (recording, or another app has the
 //! mic: a call), `logbook.recording`, `logbook.meeting`, `logbook.screen`,
-//! `logbook.mic`, `logbook.dictating`, and `layover.away` (the saver or the
-//! dark), `layover.saver`, `layover.dark`. This file reads them from the
-//! two lamps' JSON lines and decides what to do; the daemon carries it out.
+//! `logbook.mic`, `logbook.dictating`, `layover.away` (the saver or the
+//! dark), `layover.saver`, `layover.dark`, and `broker.asking` (a waiting
+//! Signal Box grant / YubiKey touch). This file reads them from the two
+//! lamps' JSON lines and Signal Box's asks folder, then decides what to do;
+//! the daemon carries it out.
 
 use crate::config::Config;
 use crate::protocol::LightAction;
 use std::collections::BTreeSet;
+use std::path::Path;
 
 /// Every trigger name Coupler knows.
-pub const TRIGGERS: [&str; 9] = [
+pub const TRIGGERS: [&str; 10] = [
     "logbook.on-air",
     "logbook.recording",
     "logbook.meeting",
@@ -24,11 +27,114 @@ pub const TRIGGERS: [&str; 9] = [
     "layover.away",
     "layover.saver",
     "layover.dark",
+    "broker.asking",
 ];
 
-/// Which source a trigger comes from: `logbook` or `layover`.
+/// Which source a trigger comes from: `logbook`, `layover`, or `broker`.
 pub fn source(trigger: &str) -> &str {
     trigger.split('.').next().unwrap_or_default()
+}
+
+/// Checks Signal Box's `$XDG_RUNTIME_DIR/broker/asks` directory for live ask files.
+/// Stale files whose deadline passed by >30s or whose owner process exited are ignored.
+pub fn active_broker_asks(
+    dir: &Path,
+    now_ms: u64,
+    pid_alive: impl Fn(u32) -> bool,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 1024 * 1024 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        if pid == 0 {
+            continue;
+        }
+        let approver = v.get("approver").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let owner = if approver != 0 { approver } else { pid };
+        if !pid_alive(owner) {
+            continue;
+        }
+        if let Some(dl_str) = v.get("deadline").and_then(|x| x.as_str())
+            && let Some(dl_ms) = parse_rfc3339_ms(dl_str)
+            && now_ms > dl_ms.saturating_add(30_000)
+        {
+            continue;
+        }
+        out.insert("broker.asking".to_string());
+        break;
+    }
+    out
+}
+
+/// Minimal RFC3339 timestamp parser returning Unix milliseconds.
+fn parse_rfc3339_ms(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') {
+        return None;
+    }
+    let num = |i: usize, j: usize| s.get(i..j)?.parse::<i64>().ok();
+    let y = num(0, 4)?;
+    let mo = num(5, 7)?;
+    let d = num(8, 10)?;
+    let h = num(11, 13)?;
+    let mi = num(14, 16)?;
+    let sec = num(17, 19)?;
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let end = after_dot
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after_dot.len());
+        rest = &after_dot[end..];
+    }
+    let offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if let Some(sign) = rest.as_bytes().first().copied()
+        && (sign == b'+' || sign == b'-')
+        && rest.len() >= 6
+        && rest.as_bytes()[3] == b':'
+    {
+        let oh: i64 = rest[1..3].parse().ok()?;
+        let om: i64 = rest[4..6].parse().ok()?;
+        let total = oh * 3600 + om * 60;
+        if sign == b'+' { total } else { -total }
+    } else {
+        return None;
+    };
+    let days = days_from_civil(y, mo, d);
+    let secs = days * 86_400 + h * 3600 + mi * 60 + sec - offset_secs;
+    u64::try_from(secs.checked_mul(1000)?).ok()
+}
+
+/// Howard Hinnant's civil-to-days conversion (days since 1970-01-01).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 fn classes(line: &str) -> Option<(Vec<String>, String)> {
@@ -208,8 +314,28 @@ mod tests {
                 .is_empty()
         );
         for t in TRIGGERS {
-            assert!(matches!(source(t), "logbook" | "layover"));
+            assert!(matches!(source(t), "logbook" | "layover" | "broker"));
         }
+    }
+
+    #[test]
+    fn reads_broker_asks_dir() {
+        let dir = std::env::temp_dir().join(format!("coupler-broker-ask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Live ask with future deadline.
+        std::fs::write(
+            dir.join("123.json"),
+            r#"{"pid":123,"names":["KEY"],"deadline":"2026-12-30T21:00:00Z"}"#,
+        )
+        .unwrap();
+        let now = parse_rfc3339_ms("2026-12-30T20:59:00Z").unwrap();
+        assert!(active_broker_asks(&dir, now, |p| p == 123).contains("broker.asking"));
+        assert!(active_broker_asks(&dir, now, |_| false).is_empty());
+        // Expired by > 30s.
+        let later = parse_rfc3339_ms("2026-12-30T21:01:00Z").unwrap();
+        assert!(active_broker_asks(&dir, later, |p| p == 123).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

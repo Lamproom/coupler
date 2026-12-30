@@ -70,6 +70,11 @@ pub fn config_file() -> PathBuf {
     config_dir().join("config.toml")
 }
 
+/// Optional sibling file holding declarative desk scenes and camera presets.
+pub fn rig_file() -> PathBuf {
+    config_dir().join("rig.toml")
+}
+
 /// The user's stylesheet for the drawer, loaded over the
 /// suite's look and `~/.config/bar-anchor/style.css`.
 pub fn style_file() -> PathBuf {
