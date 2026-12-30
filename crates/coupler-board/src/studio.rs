@@ -1129,6 +1129,107 @@ impl StudioWindow {
             }
             grid.append(&card);
         }
+        if !s.phones.phones.is_empty() || s.phones.adb_mismatch.is_some() {
+            grid.append(&kit::section_kicker("ANDROID PHONES"));
+            if let Some(m) = &s.phones.adb_mismatch {
+                let card = kit::card(Some(Status::Caution), Emphasis::Tint);
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let msg = kit::label(
+                    &format!("adb port 5037 runs {}, expected {}", m.running, m.expected),
+                    &["bright", "studio-meta"],
+                );
+                msg.set_hexpand(true);
+                msg.set_wrap(true);
+                row.append(&msg);
+                let btn = gtk::Button::with_label("Restart SDK adb");
+                btn.add_css_class("flat-chip");
+                let send = self.send.clone();
+                btn.connect_clicked(move |_| {
+                    send(Request::PhoneRestartAdb, None);
+                });
+                row.append(&btn);
+                card.append(&row);
+                grid.append(&card);
+            }
+            for p in &s.phones.phones {
+                use coupler_core::phones::PhoneState;
+                let (tone, emph) = match p.state {
+                    PhoneState::Unauthorized | PhoneState::Offline => {
+                        (Some(Status::Caution), Emphasis::Outline)
+                    }
+                    _ => (None, Emphasis::Quiet),
+                };
+                let card = kit::card(tone, emph);
+                let head = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                head.append(&kit::label("\u{f011c}", &["studio-glyph"]));
+                let title = kit::label(&p.name, &["bright", "studio-card-title"]);
+                title.set_hexpand(true);
+                head.append(&title);
+                if let Some(pct) = p.battery_percent {
+                    let batt_status = if p.charging == Some(true) {
+                        Status::Frost
+                    } else if pct <= s.thresholds.red {
+                        Status::Stop
+                    } else if pct <= s.thresholds.amber {
+                        Status::Caution
+                    } else {
+                        Status::Go
+                    };
+                    head.append(&kit::badge(&format!("{pct}%"), Some(batt_status)));
+                }
+                head.append(&kit::badge(
+                    if p.state == PhoneState::Missing && p.wireless_hint {
+                        "unreachable"
+                    } else {
+                        p.state.as_str()
+                    },
+                    match p.state {
+                        PhoneState::Ready => Some(Status::Go),
+                        PhoneState::Unauthorized | PhoneState::Offline => Some(Status::Caution),
+                        _ => None,
+                    },
+                ));
+                if let Some(lease) = &p.locked_by {
+                    head.append(&kit::badge(&format!("held: {}", lease.holder), None));
+                }
+                if p.reachable && s.phones.scrcpy_available {
+                    let btn = gtk::Button::with_label("Mirror");
+                    btn.add_css_class("flat-chip");
+                    let send = self.send.clone();
+                    let id = p.id.clone();
+                    btn.connect_clicked(move |_| {
+                        send(
+                            Request::PhoneMirror {
+                                target: Some(id.clone()),
+                                session: coupler_core::protocol::Session::current(),
+                            },
+                            None,
+                        );
+                    });
+                    head.append(&btn);
+                }
+                card.append(&head);
+                let mut meta = vec![p.serial.clone()];
+                let tr = p.transport.label();
+                if !tr.is_empty() {
+                    meta.push(tr.into());
+                }
+                if let Some(ver) = &p.android_version {
+                    meta.push(format!("Android {ver}"));
+                }
+                if let Some(sc) = p.screen {
+                    meta.push(sc.label().into());
+                }
+                card.append(&kit::label(&meta.join(" \u{b7} "), &["dim", "studio-meta"]));
+                if let Some(hint) = &p.action_needed {
+                    let hl = kit::label(hint, &["dim", "studio-meta"]);
+                    hl.set_wrap(true);
+                    hl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                    card.append(&hl);
+                }
+                grid.append(&card);
+            }
+        }
         self.body.append(&grid);
     }
 

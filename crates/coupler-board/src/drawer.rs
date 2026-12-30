@@ -479,6 +479,11 @@ impl Board {
                 let mut rebuild = true;
                 match id.as_deref() {
                     None => self.lights_busy.set(false),
+                    Some("phone_mirror") => {
+                        if said.is_ok() {
+                            self.hide();
+                        }
+                    }
                     Some("save") => {
                         self.lights_busy.set(false);
                         if let Ok(ref m) = said {
@@ -1512,7 +1517,8 @@ impl Board {
             .iter()
             .filter(|d| d.kind != Kind::Lights)
             .collect();
-        if devices.is_empty() {
+        let has_phones = !s.phones.phones.is_empty() || s.phones.adb_mismatch.is_some();
+        if devices.is_empty() && !has_phones {
             let text = match s.bluetooth {
                 None => "Bluetooth is not running, and no batteries are in sight.",
                 Some(false) => "Bluetooth is off. Pair or connect devices once it is on.",
@@ -1550,6 +1556,179 @@ impl Board {
                 self.push_tile(d.id.clone(), &t);
             }
         }
+        if has_phones {
+            self.section("PHONES");
+            if let Some(m) = &s.phones.adb_mismatch {
+                self.adb_mismatch_tile(m);
+            }
+            for p in &s.phones.phones {
+                let t = self.phone_tile(p, &s.phones, &s.thresholds);
+                self.push_tile(p.id.clone(), &t);
+            }
+        }
+    }
+
+    fn adb_mismatch_tile(self: &Rc<Self>, m: &coupler_core::phones::AdbMismatch) {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        root.add_css_class("tile");
+        root.add_css_class("device");
+        root.add_css_class("caution");
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        let title = label("adb server mismatch", &["name"]);
+        text.append(&title);
+        let run_name = std::path::Path::new(&m.running)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| m.running.clone());
+        let sub = label(
+            &format!(
+                "port 5037 runs {run_name} ({}), not {}",
+                m.running, m.expected
+            ),
+            &["sub"],
+        );
+        sub.set_wrap(true);
+        sub.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        text.append(&sub);
+        root.append(&text);
+        let btn = gtk::Button::with_label("Restart SDK adb");
+        btn.add_css_class("flat-chip");
+        btn.set_valign(gtk::Align::Center);
+        btn.set_focus_on_click(false);
+        describe(
+            &btn,
+            "Restart port 5037 with the preferred Android SDK adb binary",
+        );
+        let w = Rc::downgrade(self);
+        btn.connect_clicked(move |_| {
+            if let Some(board) = w.upgrade() {
+                board.send(Request::PhoneRestartAdb, None);
+            }
+        });
+        root.append(&btn);
+        self.list.append(&root);
+    }
+
+    fn phone_tile(
+        self: &Rc<Self>,
+        p: &coupler_core::phones::Phone,
+        phones: &coupler_core::phones::PhonesState,
+        t: &coupler_core::model::Thresholds,
+    ) -> gtk::Box {
+        use coupler_core::phones::PhoneState;
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        root.add_css_class("tile");
+        root.add_css_class("device");
+        match p.state {
+            PhoneState::Missing => root.add_css_class("away"),
+            PhoneState::Unauthorized | PhoneState::Offline => root.add_css_class("caution"),
+            PhoneState::Ready | PhoneState::Other => {}
+        }
+        let level = match (p.state, p.battery_percent, p.charging) {
+            (PhoneState::Ready, Some(_), Some(true)) => Level::Frost,
+            (PhoneState::Ready, Some(b), _) if b <= t.red => Level::Red,
+            (PhoneState::Ready, Some(b), _) if b <= t.amber => Level::Amber,
+            (PhoneState::Unauthorized | PhoneState::Offline, _, _) => Level::Amber,
+            _ => Level::Quiet,
+        };
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let glyph = label("\u{f011c}", &["glyph"]);
+        glyph.set_valign(gtk::Align::Center);
+        top.append(&glyph);
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        let name = label(&p.name, &["name"]);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.append(&name);
+
+        let mut sub = vec![if p.state == PhoneState::Missing && p.wireless_hint {
+            "unreachable".to_string()
+        } else {
+            p.state.as_str().to_string()
+        }];
+        let tr = p.transport.label();
+        if !tr.is_empty() {
+            sub.push(tr.to_string());
+        }
+        if let Some(ver) = &p.android_version {
+            sub.push(format!("Android {ver}"));
+        }
+        if let Some(sc) = p.screen {
+            sub.push(sc.label().to_string());
+        }
+        if p.charging == Some(true) {
+            sub.push("charging".into());
+        }
+        if let Some(hint) = &p.action_needed {
+            sub.push(hint.clone());
+        }
+        let sub_label = label(&sub.join(" \u{b7} "), &["sub"]);
+        sub_label.set_wrap(true);
+        sub_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        text.append(&sub_label);
+
+        if let Some(lease) = &p.locked_by {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let badge = label(&format!("held: {}", lease.holder), &["badge"]);
+            badge.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            row.append(&badge);
+            text.append(&row);
+        }
+        top.append(&text);
+
+        if let Some(pct) = p.battery_percent {
+            let lbl = percent_label(pct, level);
+            lbl.set_valign(gtk::Align::Center);
+            top.append(&lbl);
+        }
+        if p.locked_by.is_some() {
+            let unlock = gtk::Button::with_label("Unlock");
+            unlock.add_css_class("flat-chip");
+            unlock.set_valign(gtk::Align::Center);
+            unlock.set_focus_on_click(false);
+            describe(&unlock, &format!("Force-release lease on {}", p.name));
+            let (w, id) = (Rc::downgrade(self), p.id.clone());
+            unlock.connect_clicked(move |_| {
+                if let Some(board) = w.upgrade() {
+                    board.send(
+                        Request::PhoneRelease {
+                            target: id.clone(),
+                            holder: None,
+                            token: None,
+                            force: true,
+                        },
+                        None,
+                    );
+                }
+            });
+            top.append(&unlock);
+        }
+        if p.reachable && phones.scrcpy_available {
+            let mirror = gtk::Button::with_label("Mirror");
+            mirror.add_css_class("flat-chip");
+            mirror.set_valign(gtk::Align::Center);
+            mirror.set_focus_on_click(false);
+            describe(&mirror, &format!("Open scrcpy mirror for {}", p.name));
+            let (w, id) = (Rc::downgrade(self), p.id.clone());
+            mirror.connect_clicked(move |_| {
+                if let Some(board) = w.upgrade() {
+                    board.send(
+                        Request::PhoneMirror {
+                            target: Some(id.clone()),
+                            session: coupler_core::protocol::Session::current(),
+                        },
+                        Some("phone_mirror".into()),
+                    );
+                }
+            });
+            top.append(&mirror);
+        }
+        root.append(&top);
+        if let Some(pct) = p.battery_percent {
+            root.append(&battery_meter(pct, level));
+        }
+        root
     }
 
     fn device_tile(self: &Rc<Self>, d: &Device, s: &Snapshot, now: u64) -> gtk::Box {
@@ -4014,6 +4193,66 @@ mod tests {
             "error-only Drives snapshot must render a visible card"
         );
         assert_eq!(b.tiles.borrow()[0].id, "drv:uuid:err-1");
+
+        // Devices tab shows Android phones (ready, missing wireless, lease, adb mismatch)
+        // cleanly even when there are no Bluetooth devices.
+        let phone_snap = Snapshot {
+            bluetooth: Some(true),
+            phones: coupler_core::phones::PhonesState {
+                enabled: true,
+                scrcpy_available: true,
+                adb_path: Some("/home/nate/Android/Sdk/platform-tools/adb".into()),
+                adb_mismatch: Some(coupler_core::phones::AdbMismatch {
+                    running: "/usr/bin/adb".into(),
+                    expected: "/home/nate/Android/Sdk/platform-tools/adb".into(),
+                }),
+                phones: vec![
+                    coupler_core::phones::Phone {
+                        id: "phone:pixel".into(),
+                        name: "Pixel 10 Pro XL".into(),
+                        serial: "adb-62250DLCQ000SE-AMMWV0._adb-tls-connect._tcp".into(),
+                        android_version: Some("17".into()),
+                        state: coupler_core::phones::PhoneState::Ready,
+                        reachable: true,
+                        transport: coupler_core::phones::PhoneTransport::Wireless,
+                        battery_percent: Some(85),
+                        charging: Some(false),
+                        screen: Some(coupler_core::phones::ScreenState::AwakeUnlocked),
+                        locked_by: Some(coupler_core::phones::PhoneLease {
+                            holder: "agent-a".into(),
+                            pid: Some(4242),
+                            pid_start_ticks: None,
+                            token: 1,
+                            since_ms: 1000,
+                            expires_ms: None,
+                            phone_name: "Pixel 10 Pro XL".into(),
+                            phone_serial: "adb-62250DLCQ000SE-AMMWV0._adb-tls-connect._tcp".into(),
+                            hardware_serial: Some("62250DLCQ000SE".into()),
+                        }),
+                        ..Default::default()
+                    },
+                    coupler_core::phones::Phone {
+                        id: "phone:moto".into(),
+                        name: "Moto G 2026".into(),
+                        serial: "ZT422DG9VN".into(),
+                        state: coupler_core::phones::PhoneState::Missing,
+                        reachable: false,
+                        wireless_hint: true,
+                        action_needed: Some(
+                            "unreachable over Wi-Fi (check phone VPN or Wireless debugging)".into(),
+                        ),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        b.load(phone_snap);
+        b.set_view_inner(View::Devices, false);
+        assert_eq!(b.tiles.borrow().len(), 2);
+        assert_eq!(b.tiles.borrow()[0].id, "phone:pixel");
+        assert_eq!(b.tiles.borrow()[1].id, "phone:moto");
         b.drawer.window().destroy();
     }
 
