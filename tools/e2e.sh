@@ -25,7 +25,9 @@ if [ -z "${COUPLER_E2E_INNER:-}" ]; then
   </policy>
 </busconfig>
 CONF
-    COUPLER_E2E_INNER="$root" exec dbus-run-session --config-file="$root/bus.conf" -- "$0" "$@"
+    # Not exec: the trap above has to outlive the run to remove its directory.
+    COUPLER_E2E_INNER="$root" dbus-run-session --config-file="$root/bus.conf" -- "$0" "$@"
+    exit
 fi
 
 root=$COUPLER_E2E_INNER
