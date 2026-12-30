@@ -35,6 +35,7 @@ sys.dont_write_bytecode = True  # leave no __pycache__ in dot-files
 if "herokit" not in sys.modules:  # dot-files' build.py has it loaded already
     sys.path[:0] = [p for p in [os.environ.get("HEROKIT") or os.path.expanduser("~/Sites/herokit"), os.path.join(os.environ.get("DOT_FILES", os.path.expanduser("~/Sites/dot-files")), "docs/bar")] if os.path.isdir(p)]
 import herokit as kit  # noqa: E402
+from herokit.ui import Widget, decorate  # noqa: E402
 
 APP = Path(__file__).resolve().parents[2]
 
@@ -65,10 +66,12 @@ class Dev:
     connected: bool = True
     busy: bool = False
     left: str = ""  # "18 days left": the forecast, and a charge-by day
+    sidetone: int | None = None  # 0 to 128, with the EQ preset below it
+    eq: str = ""
 
 
 HEADSET_ON = Dev("hid", "Arctis Nova Pro", HEADSET, "connected just now", "base station", 22, "amber",
-                 left="3 hours left")
+                 left="3 hours left", sidetone=64, eq="Focus")
 MX = Dev("mx", "MX Master 3S", MOUSE, "connected 3h", "Bluetooth", 85, bluetooth=True, left="18 days left")
 SOUNDBAR = Dev("bar", "Razer Leviathan", SPEAKER, "not connected", "Bluetooth", bluetooth=True, connected=False)
 CONNECTING = replace(SOUNDBAR, busy=True)
@@ -110,6 +113,40 @@ TONE = {"red": ("stop", "nearly empty"), "amber": ("caution", "charge soon"), "f
 RANK = ["quiet", "frost", "amber", "red"]
 
 
+class Slider(Widget):
+    """bar-anchor's kit::slider: the trough, the filled part and the knob, as
+    look.css draws them."""
+    node = "scale"
+
+    def __init__(self, value: float, **kw):
+        super().__init__("k-slider", hexpand=True, valign="center", **kw)
+        self.value = value
+
+    def content_h(self, ctx, path, w):
+        return ctx.look.style(*path, "slider").min_height
+
+    def draw_content(self, ctx, path, x, y, w, h):
+        trough = ctx.look.style(*path, "trough")
+        th = trough.min_height
+        ty = y + (h - th) / 2
+        decorate(ctx, trough, x, ty, w, th)
+        decorate(ctx, ctx.look.style(*path, "trough", "highlight"), x, ty, w * self.value, th)
+        knob = ctx.look.style(*path, "trough", "slider")
+        ctx.out.append(f'<circle cx="{x + w * self.value:.1f}" cy="{y + h / 2:.1f}" r="{knob.min_width / 2:g}" '
+                       f'{knob.background.paint()}/>')
+
+
+def headset_controls(d: Dev) -> list:
+    """drawer.rs headset_controls()."""
+    step = "off" if d.sidetone == 0 else "low" if d.sidetone <= 42 else "medium" if d.sidetone <= 85 else "high"
+    seg = kit.HBox([kit.Button(kit.Label(p), "active" if p == d.eq else "")
+                    for p in ("Flat", "Bass Boost", "Focus", "Smiley")], 2, "k-seg", valign="center")
+    return [kit.HBox([kit.Label("Sidetone", "sub", valign="center"), Slider(d.sidetone / 128),
+                      kit.Label(f"{d.sidetone}{DOT}{step}", "sub", valign="center")], 8),
+            # The drawer's labels are both 8 characters wide.
+            kit.HBox([kit.Label("EQ      ", "sub", valign="center"), seg], 8)]
+
+
 def device_tile(d: Dev):
     """drawer.rs device_tile()."""
     cls = ["tile", "device"] + {"red": ["stop"], "amber": ["caution"]}.get(d.level, [])
@@ -130,6 +167,8 @@ def device_tile(d: Dev):
     rows = [kit.HBox(top, 10)]
     if d.percent is not None:
         rows.append(kit.Meter(d.percent / 100, status=METER[d.level]))
+    if d.sidetone is not None:
+        rows += headset_controls(d)
     return kit.Box("v", rows, 6, cls, spot=f"dev:{d.id}")
 
 
@@ -243,7 +282,7 @@ ALT = (
     "the battery that runs out first. A click on the lamp opens the Coupler drawer out of it: 2 devices, 1 needs "
     "a charge, the lights off, and an amber Charge soon chip. Under Connected the MX Master 3S mouse at 85 percent "
     "over Bluetooth with Disconnect, and the Arctis Nova Pro headset at 22 percent with an amber meter and border, "
-    "connected just now through its base station; under Not connected the Razer Leviathan soundbar with Connect. A "
+    "connected just now through its base station, its sidetone at medium and its EQ on Focus; under Not connected the Razer Leviathan soundbar with Connect. A "
     "click on Connect says Connecting, and the soundbar moves up among the connected devices. A click on the "
     "Lights tab shows the switch off, two answering, the camera and evening presets and both lights off; a "
     "click on the camera preset turns both lights on at 36 and 11 percent, lighting a warm Kelvin dot beside the gauge and marking the preset on. A "

@@ -1,7 +1,8 @@
 //! The drawer: every device on the desk, from the bar's lamp.
 //!
 //! Four views: Devices (batteries and Bluetooth, connected first, with
-//! Connect and Disconnect for paired Bluetooth devices), Lights (on, off,
+//! Connect and Disconnect for paired Bluetooth devices, and the headset's
+//! sidetone and EQ), Lights (on, off,
 //! the presets, drift, sliders and each light), Pair (nearby Bluetooth
 //! devices and passkey confirmation) and Log (connects and disconnects
 //! from the history, read off the GTK thread). The keys are bar-anchor's
@@ -11,13 +12,16 @@
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{Close, Drawer, Opening, Options, Presence, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
+use bar_anchor::kit;
 use bar_anchor::link::Link;
 use bar_anchor::widgets::{self, Footer, Header, Notice, Status, Tabs, Tone, label};
 use coupler_core::config::{Config, Preset, kelvin};
+use coupler_core::headset::{self, Tuning};
 use coupler_core::model::{
     AdapterState, Device, Kind, Level, LinkRole, LinkTransport, Nearby, Snapshot, Via,
 };
-use coupler_core::protocol::{Event, LightAction, Request};
+use coupler_core::paths::on_path;
+use coupler_core::protocol::{Event, HeadsetAction, LightAction, Request};
 use coupler_core::store::Event as LogEvent;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -194,7 +198,15 @@ pub struct Board {
     tune: RefCell<Option<Preset>>,
     /// Bumped on every slider move; a send waits until it stops.
     tune_gen: Cell<u64>,
-    /// Until then the Lights tab is not rebuilt, so a drag is not cut off.
+    /// The sidetone and EQ preset picked here that the daemon has not
+    /// confirmed yet.
+    headset: Cell<Tuning>,
+    /// Bumped on every sidetone move; a send waits until it stops.
+    sidetone_gen: Cell<u64>,
+    /// Bumped on every EQ pick: only the newest one's answer counts.
+    eq_gen: Cell<u64>,
+    /// Until then a snapshot does not rebuild the list, so a drag is not cut
+    /// off. A rebuild asked for (`rendered` cleared) goes ahead.
     tuning_until: Cell<Option<std::time::Instant>>,
     /// Active Device Details view id (shown inline on the Devices tab).
     detail: RefCell<Option<String>>,
@@ -305,6 +317,9 @@ impl Board {
             shooting: Cell::new(!layer),
             tune: RefCell::new(None),
             tune_gen: Cell::new(0),
+            headset: Cell::new(Tuning::default()),
+            sidetone_gen: Cell::new(0),
+            eq_gen: Cell::new(0),
             tuning_until: Cell::new(None),
             detail: RefCell::new(None),
             detail_log: RefCell::new(vec![]),
@@ -335,6 +350,7 @@ impl Board {
         self.drawer.on_close(move |_| {
             if let Some(b) = w.upgrade() {
                 b.cancel_hold();
+                b.tuning_until.set(None);
                 b.lazy_armed.borrow_mut().clear();
                 if !b.shooting.get() && b.view.get() == View::Pair {
                     b.send(Request::Discover { on: false }, Some("discover".into()));
@@ -424,6 +440,7 @@ impl Board {
                 *self.cfg.borrow_mut() = cfg;
             }
             Msg::Done { id, said } => {
+                let mut rebuild = true;
                 match id.as_deref() {
                     None => self.lights_busy.set(false),
                     Some("save") => {
@@ -438,7 +455,33 @@ impl Board {
                             );
                         }
                     }
-                    Some("diag") => {}
+                    // Sent on opening or changing tabs: what they found comes
+                    // as a snapshot, and a rebuild here could end a drag.
+                    Some("diag" | "discover") => rebuild = false,
+                    // The sliders show it already, and the snapshot with it
+                    // may come after this.
+                    Some("tune") => rebuild = false,
+                    Some(id) if id.starts_with("eq:") => {
+                        let newest = id == format!("eq:{}", self.eq_gen.get());
+                        if newest {
+                            self.headset.set(Tuning {
+                                eq: None,
+                                ..self.headset.get()
+                            });
+                        }
+                        // Refused: back to what it was.
+                        rebuild = newest && said.is_err();
+                    }
+                    Some(id) if id.starts_with("sidetone:") => {
+                        let newest = id == format!("sidetone:{}", self.sidetone_gen.get());
+                        if newest {
+                            self.headset.set(Tuning {
+                                sidetone: None,
+                                ..self.headset.get()
+                            });
+                        }
+                        rebuild = newest && said.is_err();
+                    }
                     Some(id) if id.starts_with("forget:") => {
                         self.busy.borrow_mut().remove(id);
                         if let Ok(ref m) = said {
@@ -471,8 +514,10 @@ impl Board {
                         self.notice.flash(&e, Tone::Error, Tone::Error.lasts());
                     }
                 }
-                self.rendered.borrow_mut().clear();
-                self.render();
+                if rebuild {
+                    self.rendered.borrow_mut().clear();
+                    self.render();
+                }
             }
             Msg::Log(events) => {
                 *self.log.borrow_mut() = events;
@@ -954,11 +999,9 @@ impl Board {
             self.detail_log.borrow().len()
         );
         // Mid-drag on a slider: rebuild once it settles.
-        if let Some(until) = self.tuning_until.get()
-            && self.view.get() == View::Lights
-        {
+        if let Some(until) = self.tuning_until.get() {
             let now = std::time::Instant::now();
-            if until > now {
+            if until > now && !self.rendered.borrow().is_empty() {
                 let w = Rc::downgrade(self);
                 glib::timeout_add_local_once(until - now, move || {
                     if let Some(b) = w.upgrade() {
@@ -1553,7 +1596,106 @@ impl Board {
         if let Some(p) = d.battery_percent {
             root.append(&battery_meter(p, level));
         }
+        if let Some(t) = d.tuning.filter(|_| d.connected) {
+            self.headset_controls(&root, t);
+        }
         root
+    }
+
+    /// The headset's sidetone slider and EQ presets. It cannot say what it
+    /// is set to: they show what Coupler last set.
+    fn headset_controls(self: &Rc<Self>, tile: &gtk::Box, t: Tuning) {
+        let picked = self.headset.get();
+        let row = |name: &str| {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let l = label(name, &["sub"]);
+            l.set_width_chars(8);
+            l.set_xalign(0.0);
+            row.append(&l);
+            tile.append(&row);
+            row
+        };
+
+        let side = row("Sidetone");
+        let level = picked.sidetone.or(t.sidetone);
+        let words = |v: u8| format!("{v} \u{b7} {}", headset::sidetone_step(v));
+        let scale = kit::slider(0.0, headset::SIDETONE_MAX as f64, level.unwrap_or(0) as f64);
+        scale.set_hexpand(true);
+        scale.set_valign(gtk::Align::Center);
+        describe(&scale, "How much of your own voice you hear");
+        // The wheel scrolls the list past the slider, not the sidetone.
+        for c in scale.observe_controllers().snapshot() {
+            if let Ok(c) = c.downcast::<gtk::EventControllerScroll>() {
+                scale.remove_controller(&c);
+            }
+        }
+        let value = label(
+            &level.map_or("not set".into(), words),
+            &["sub", "headset-value"],
+        );
+        value.set_width_chars(12);
+        value.set_xalign(1.0);
+        let (w, shown) = (Rc::downgrade(self), value.clone());
+        scale.connect_value_changed(move |sc| {
+            let v = sc.value().round() as u8;
+            shown.set_text(&words(v));
+            if let Some(b) = w.upgrade() {
+                b.sidetone_moved(v);
+            }
+        });
+        side.append(&scale);
+        side.append(&value);
+
+        let eq = row("EQ");
+        let items: Vec<(Option<u8>, &str)> = headset::EQ_PRESETS
+            .iter()
+            .zip(0u8..)
+            .map(|((_, name), slot)| (Some(slot), *name))
+            .collect();
+        let w = Rc::downgrade(self);
+        let seg = kit::segmented(&items, picked.eq.or(t.eq), move |slot| {
+            if let (Some(b), Some(slot)) = (w.upgrade(), slot) {
+                b.headset.set(Tuning {
+                    eq: Some(slot),
+                    ..b.headset.get()
+                });
+                let seq = b.eq_gen.get() + 1;
+                b.eq_gen.set(seq);
+                b.send(
+                    Request::Headset {
+                        action: HeadsetAction::Eq(slot),
+                    },
+                    Some(format!("eq:{seq}")),
+                );
+            }
+        });
+        eq.append(&seg);
+    }
+
+    /// The sidetone slider moved: send where it stops.
+    fn sidetone_moved(self: &Rc<Self>, v: u8) {
+        self.headset.set(Tuning {
+            sidetone: Some(v),
+            ..self.headset.get()
+        });
+        self.tuning_until.set(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(3),
+        ));
+        let seq = self.sidetone_gen.get() + 1;
+        self.sidetone_gen.set(seq);
+        let w = Rc::downgrade(self);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+            if let Some(b) = w.upgrade()
+                && b.sidetone_gen.get() == seq
+            {
+                b.send(
+                    Request::Headset {
+                        action: HeadsetAction::Sidetone(v),
+                    },
+                    Some(format!("sidetone:{seq}")),
+                );
+            }
+        });
     }
 
     fn connect_device(self: &Rc<Self>, id: &str, on: bool) {
@@ -3409,23 +3551,6 @@ fn in_terminal(term: &str, program: &str) -> Vec<String> {
     out
 }
 
-fn on_path(bin: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    if bin.contains('/') {
-        return std::path::Path::new(bin).is_file();
-    }
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|dir| {
-        let cand = dir.join(bin);
-        cand.is_file()
-            && std::fs::metadata(&cand)
-                .map(|m| m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-    })
-}
-
 fn format_passkey(raw: &str) -> String {
     if raw.len() == 6 && raw.chars().all(|c| c.is_ascii_digit()) {
         format!("{} {}", &raw[..3], &raw[3..])
@@ -3655,6 +3780,14 @@ mod tests {
         };
         b.load(empty_snap);
         assert!(b.detail.borrow().is_none());
+
+        // A slider just moved holds the list still, but not another view.
+        b.load(snap.clone());
+        b.sidetone_moved(90);
+        b.set_view_inner(View::Lights, false);
+        assert!(b.tiles.borrow().is_empty());
+        b.set_view_inner(View::Devices, false);
+        assert_eq!(b.tiles.borrow().len(), 1);
 
         // S5: selection tracks tile id across reorder, and clears when confirm appears.
         let now = coupler_core::now_ms();

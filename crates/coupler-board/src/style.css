@@ -27,6 +27,9 @@
 .device .percent.stop { color: @ba_stop; }
 .device .percent.frost { color: @ba_frost; }
 .device levelbar.meter, .drv-card levelbar.meter { min-height: 4px; }
+.device .headset-value { font-feature-settings: "tnum"; }
+/* GTK's own -1px margin leaves an empty highlight a negative width. */
+.device scale.k-slider highlight { margin: 0; }
 .away { opacity: 0.62; }
 
 .switch.lit .bulb { color: @ba_caution; }
