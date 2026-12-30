@@ -22,6 +22,18 @@ pub enum Cmd {
     Refresh,
 }
 
+fn clean_v4l_name(raw: &str) -> String {
+    let s = raw.trim();
+    let dedup = if let Some((a, b)) = s.split_once(": ")
+        && a == b
+    {
+        a
+    } else {
+        s
+    };
+    coupler_core::sources::clean(dedup)
+}
+
 fn find_device(cfg: &CameraConfig) -> Option<(PathBuf, String)> {
     if let Some(dev) = cfg.device.as_deref().filter(|s| !s.trim().is_empty()) {
         let path = PathBuf::from(dev.trim());
@@ -29,7 +41,7 @@ fn find_device(cfg: &CameraConfig) -> Option<(PathBuf, String)> {
             let name = path
                 .file_name()
                 .and_then(|n| std::fs::read_to_string(Path::new(SYS_V4L).join(n).join("name")).ok())
-                .map(|s| s.trim().to_string())
+                .map(|s| clean_v4l_name(&s))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Cam Link 4K".into());
             return Some((path, name));
@@ -47,10 +59,8 @@ fn find_device(cfg: &CameraConfig) -> Option<(PathBuf, String)> {
             continue;
         }
         let dev = Path::new("/dev").join(&fname);
-        let name = std::fs::read_to_string(e.path().join("name"))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let name =
+            clean_v4l_name(&std::fs::read_to_string(e.path().join("name")).unwrap_or_default());
         let uevent = std::fs::read_to_string(e.path().join("device/uevent")).unwrap_or_default();
         let is_cam_link = uevent.to_ascii_lowercase().contains("fd9/66")
             || uevent.to_ascii_lowercase().contains("0fd9:0066")

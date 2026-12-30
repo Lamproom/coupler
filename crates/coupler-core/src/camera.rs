@@ -137,15 +137,14 @@ pub fn parse_controls(output: &str) -> Vec<CameraControl> {
         if trimmed.is_empty() {
             continue;
         }
-        // Menu option line: e.g. "\t\t1: Manual Mode"
-        if line.starts_with('\t') || line.starts_with("    ") {
-            if let Some(last) = out.last_mut()
-                && let CameraControlKind::Menu { items, .. } = &mut last.kind
-                && let Some((num, name)) = trimmed.split_once(':')
-                && let Ok(idx) = num.trim().parse::<i32>()
-            {
-                items.push((idx, crate::sources::clean(name.trim())));
-            }
+        // Menu option line: e.g. "\t\t\t\t1: Manual Mode" (only when the previous
+        // control is a menu and the token before ':' is a plain integer).
+        if let Some(last) = out.last_mut()
+            && let CameraControlKind::Menu { items, .. } = &mut last.kind
+            && let Some((num, name)) = trimmed.split_once(':')
+            && let Ok(idx) = num.trim().parse::<i32>()
+        {
+            items.push((idx, crate::sources::clean(name.trim())));
             continue;
         }
         // Control line: "<id> 0x00980900 (int) : min=-128 max=127 step=1 default=0 value=0"
@@ -247,14 +246,18 @@ pub fn matching_preset(presets: &[CameraPresetInfo], controls: &[CameraControl])
 mod tests {
     use super::*;
 
-    /// Real `v4l2-ctl -d /dev/video0 --list-ctrls-menus` shape on Cam Link 4K.
+    /// Real `v4l2-ctl -d /dev/video0 --list-ctrls-menus` shape on Cam Link 4K,
+    /// including the 21-space right-aligned indentation and `flags=has-min-max`.
     #[test]
     fn parses_cam_link_4k_controls() {
-        let out = "\nUser Controls\n\n\
-                     brightness 0x00980900 (int)    : min=-128 max=127 step=1 default=0 value=-4\n\
-                       contrast 0x00980901 (int)    : min=0 max=255 step=1 default=128 value=132\n\
-                     saturation 0x00980902 (int)    : min=0 max=255 step=1 default=128 value=120\n\
-                            hue 0x00980903 (int)    : min=-128 max=127 step=1 default=0 value=0\n";
+        let out = r#"
+User Controls
+
+                     brightness 0x00980900 (int)    : min=-128 max=127 step=1 default=0 value=-4 flags=has-min-max
+                       contrast 0x00980901 (int)    : min=0 max=255 step=1 default=128 value=132 flags=has-min-max
+                     saturation 0x00980902 (int)    : min=0 max=255 step=1 default=128 value=120 flags=has-min-max
+                            hue 0x00980903 (int)    : min=-128 max=127 step=1 default=0 value=0 flags=has-min-max
+"#;
         let ctrls = parse_controls(out);
         assert_eq!(ctrls.len(), 4);
         assert_eq!(ctrls[0].id, "brightness");
@@ -286,12 +289,13 @@ mod tests {
 
     #[test]
     fn parses_webcam_bool_and_menu_controls() {
-        let out = "\
-white_balance_automatic 0x0098090c (bool)   : default=1 value=0\n\
-                  auto_exposure 0x009a0901 (menu)   : min=0 max=3 default=3 value=1\n\
-\t\t\t\t1: Manual Mode\n\
-\t\t\t\t3: Aperture Priority Mode\n\
-         exposure_time_absolute 0x009a0902 (int)    : min=3 max=2047 step=1 default=250 value=166\n";
+        let out = r#"
+        white_balance_automatic 0x0098090c (bool)   : default=1 value=0
+                  auto_exposure 0x009a0901 (menu)   : min=0 max=3 default=3 value=1
+				1: Manual Mode
+				3: Aperture Priority Mode
+         exposure_time_absolute 0x009a0902 (int)    : min=3 max=2047 step=1 default=250 value=166
+"#;
         let ctrls = parse_controls(out);
         assert_eq!(ctrls.len(), 3);
         assert_eq!(ctrls[0].kind, CameraControlKind::Bool { default: true });
