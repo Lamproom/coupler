@@ -107,7 +107,7 @@ pub(crate) fn describe(w: &impl IsA<gtk::Widget>, tip: &str) {
         .update_property(&[gtk::accessible::Property::Label(tip)]);
 }
 
-fn set_class(w: &impl IsA<gtk::Widget>, class: &str, on: bool) {
+pub(crate) fn set_class(w: &impl IsA<gtk::Widget>, class: &str, on: bool) {
     if on {
         w.add_css_class(class);
     } else {
@@ -234,6 +234,8 @@ pub struct Board {
     flush_labels: RefCell<std::collections::HashMap<String, gtk::Label>>,
     /// Active centered LUKS unlock overlay dialog.
     unlock_dlg: RefCell<Option<Rc<crate::unlock_dialog::UnlockDialog>>>,
+    /// Tier 5 Desk Rig Studio window.
+    pub studio: Rc<crate::studio::StudioWindow>,
 }
 
 impl Board {
@@ -243,6 +245,13 @@ impl Board {
         let header = Header::new("COUPLER");
         header.lamp.set_text(coupler_core::bar::BLUETOOTH);
         header.set_tone(Status::Idle, "quiet");
+        let open_btn = gtk::Button::with_label("Open");
+        open_btn.add_css_class("flat-chip");
+        open_btn.add_css_class("open-mode-btn");
+        open_btn.set_focus_on_click(false);
+        open_btn.set_valign(gtk::Align::Center);
+        describe(&open_btn, "Open Desk Rig Studio (O)");
+        header.root.append(&open_btn);
         let notice = Notice::new();
         notice
             .widget()
@@ -292,6 +301,25 @@ impl Board {
         );
         bar_anchor::look::set_font(cfg.theme.font.as_deref());
 
+        let studio_tx = tx.clone();
+        let studio_cfg = cfg.clone();
+        let studio = crate::studio::StudioWindow::new(
+            app,
+            Rc::new(move |req, id| {
+                let tx = studio_tx.clone();
+                std::thread::spawn(move || {
+                    let said = match coupler_core::protocol::request(&req) {
+                        Ok(r) => match r.error {
+                            Some(e) => Err(e),
+                            None => Ok(r.message.unwrap_or_default()),
+                        },
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send_blocking(Msg::Done { id, said });
+                });
+            }),
+            studio_cfg,
+        );
         let b = Rc::new(Board {
             drawer,
             app: app.clone(),
@@ -334,6 +362,13 @@ impl Board {
             lazy_armed: RefCell::new(HashSet::new()),
             flush_labels: RefCell::new(std::collections::HashMap::new()),
             unlock_dlg: RefCell::new(None),
+            studio,
+        });
+        let w = Rc::downgrade(&b);
+        open_btn.connect_clicked(move |_| {
+            if let Some(board) = w.upgrade() {
+                board.open_studio(None);
+            }
         });
         b.connect();
         b
@@ -437,6 +472,7 @@ impl Board {
                 bar_anchor::look::set_font(cfg.theme.font.as_deref());
                 self.drawer
                     .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
+                self.studio.set_config(cfg.clone());
                 *self.cfg.borrow_mut() = cfg;
             }
             Msg::Done { id, said } => {
@@ -502,7 +538,7 @@ impl Board {
                         }
                     }
                 }
-                if let Err(e) = said
+                if let Err(ref e) = said
                     && id.as_deref() != Some("diag")
                 {
                     if matches!(id.as_deref(), Some("pair") | Some("repair"))
@@ -511,8 +547,18 @@ impl Board {
                         self.notice
                             .flash("Pairing cancelled", Tone::Info, Tone::Info.lasts());
                     } else {
-                        self.notice.flash(&e, Tone::Error, Tone::Error.lasts());
+                        self.notice.flash(e, Tone::Error, Tone::Error.lasts());
                     }
+                    self.studio.flash(e, Tone::Error);
+                } else if let Ok(ref m) = said
+                    && !m.is_empty()
+                    && (m.starts_with("scene ")
+                        || m.starts_with("saved ")
+                        || m.starts_with("deleted ")
+                        || m.starts_with("mat ")
+                        || m.starts_with("camera "))
+                {
+                    self.studio.flash(m, Tone::Info);
                 }
                 if rebuild {
                     self.rendered.borrow_mut().clear();
@@ -565,6 +611,9 @@ impl Board {
                 }
             }
             Event::Hide => self.hide(),
+            Event::Open { view } => {
+                self.open_studio(view.as_deref().and_then(crate::studio::StudioView::parse));
+            }
             Event::Quit => self.drawer.exit(0),
         }
     }
@@ -574,6 +623,7 @@ impl Board {
             self.notice.set_offline(None);
         }
         let prompt = s.unlock_prompt.clone();
+        self.studio.load(s.clone());
         *self.snap.borrow_mut() = Some(s);
         if !self.shooting.get() {
             self.sync_unlock_dialog(prompt);
@@ -625,7 +675,8 @@ impl Board {
 
     /// Whether the drawer is idle enough to exit while closed.
     pub fn can_idle_exit(&self) -> bool {
-        !self.lights_busy.get()
+        !self.studio.is_open()
+            && !self.lights_busy.get()
             && self.busy.borrow().is_empty()
             && self.hold.borrow().is_none()
             && self.unlock_dlg.borrow().is_none()
@@ -648,6 +699,11 @@ impl Board {
             entry.grab_focus();
             entry.set_position(-1);
         }
+    }
+
+    pub fn open_studio(self: &Rc<Self>, view: Option<crate::studio::StudioView>) {
+        self.hide();
+        self.studio.open(view);
     }
 
     pub fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
@@ -3060,6 +3116,47 @@ impl Board {
 
         self.build_tune(s);
 
+        if s.mat.present || s.mat.permission_error.is_some() || !s.scenes.is_empty() {
+            self.section("RIG & MAT");
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            card.add_css_class("tile");
+            if s.mat.present || s.mat.permission_error.is_some() {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let name = label("MM700 doorway mat", &["name"]);
+                name.set_hexpand(true);
+                row.append(&name);
+                let badge_text = if s.mat.permission_error.is_some() {
+                    "udev needed"
+                } else {
+                    s.mat.reason.as_str()
+                };
+                row.append(&label(badge_text, &["badge"]));
+                card.append(&row);
+            }
+            if !s.scenes.is_empty() {
+                let wrap = kit::WrapBox::new(6, 4);
+                for sc in &s.scenes {
+                    let b = gtk::Button::with_label(&sc.name);
+                    b.add_css_class("flat-chip");
+                    set_class(
+                        &b,
+                        "active",
+                        s.active_scene.as_deref() == Some(sc.name.as_str()),
+                    );
+                    let w = Rc::downgrade(self);
+                    let name = sc.name.clone();
+                    b.connect_clicked(move |_| {
+                        if let Some(board) = w.upgrade() {
+                            board.send(Request::Scene { name: name.clone() }, Some("scene".into()));
+                        }
+                    });
+                    wrap.append(&b);
+                }
+                card.append(&wrap);
+            }
+            self.list.append(&card);
+        }
+
         self.section("LIGHTS");
         for d in s.devices.iter().filter(|d| d.kind == Kind::Lights) {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -3348,6 +3445,7 @@ impl Board {
             gdk::Key::Up | gdk::Key::k => self.step(-1),
             gdk::Key::Return | gdk::Key::KP_Enter if press.fresh => self.activate(),
             gdk::Key::l if press.fresh => self.light_action(LightAction::Toggle),
+            gdk::Key::O if press.fresh && press.shift() => self.open_studio(None),
             gdk::Key::p if press.fresh && self.view.get() == View::Devices => {
                 self.set_view(View::Pair);
             }

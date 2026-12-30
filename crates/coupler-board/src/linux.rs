@@ -67,7 +67,36 @@ pub fn main() -> glib::ExitCode {
                 .unwrap_or_default();
             board.set_log(log);
             let view_arg = a.get(2).map(String::as_str);
-            if view_arg == Some("unlock") {
+            if let Some(sv) = view_arg.filter(|s| s.starts_with("studio")) {
+                board.load(snap);
+                if let Some(hist_obj) = raw
+                    .as_ref()
+                    .and_then(|v| v.get("battery_history"))
+                    .and_then(|h| h.as_object())
+                {
+                    let mut map = std::collections::HashMap::new();
+                    for (id, arr) in hist_obj {
+                        if let Some(items) = arr.as_array() {
+                            let pts: Vec<crate::studio::BatteryPoint> = items
+                                .iter()
+                                .filter_map(|p| {
+                                    Some(crate::studio::BatteryPoint {
+                                        at: p.get("at")?.as_u64()?,
+                                        percent: p.get("percent")?.as_u64()? as u8,
+                                    })
+                                })
+                                .collect();
+                            if !pts.is_empty() {
+                                map.insert(id.clone(), pts);
+                            }
+                        }
+                    }
+                    board.studio.set_battery_history(map);
+                }
+                let view =
+                    crate::studio::StudioView::parse(sv).unwrap_or(crate::studio::StudioView::Rig);
+                board.studio.shoot(view, out.into(), app.clone());
+            } else if view_arg == Some("unlock") {
                 board.load(snap);
                 board.set_view(View::Drives);
                 if let Some(prompt) = board.unlock_prompt_snapshot() {
@@ -99,6 +128,13 @@ pub fn main() -> glib::ExitCode {
         board.drawer.enable_idle_exit(app, IDLE_EXIT, move || {
             weak_board.upgrade().is_none_or(|b| b.can_idle_exit())
         });
+        let win_view = args.iter().position(|a| a == "--window").map(|i| {
+            args.get(i + 1)
+                .and_then(|v| crate::studio::StudioView::parse(v))
+        });
+        if let Some(view) = win_view {
+            board.open_studio(view);
+        }
         boot::on_terminate({
             let (drawer, app) = (board.drawer.clone(), app.clone());
             move || drawer.quit(&app)

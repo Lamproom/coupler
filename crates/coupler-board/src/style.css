@@ -333,3 +333,79 @@ button.escape-link:hover { color: @ba_bright; }
 .tune-scale slider:hover {
   background: @ba_caution;
 }
+
+/* ---- Tier 5 Desk Rig Studio ---- */
+button.open-mode-btn { padding: 1px 7px; font-size: 0.88em; }
+window.coupler.studio-window { background: @ba_menu; color: @ba_fg; }
+.studio-topbar {
+  padding: 10px 16px;
+  border-bottom: 1px solid alpha(@ba_border, 0.72);
+}
+.studio-brand {
+  color: @ba_bright;
+  font-weight: bold;
+  letter-spacing: 1.6px;
+  font-size: 0.96em;
+}
+.studio-tabs {
+  background: @ba_well;
+  border: 1px solid @ba_border;
+  border-radius: 9px;
+  padding: 3px;
+}
+button.studio-tab {
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  box-shadow: none;
+  color: @ba_dim;
+  min-height: 0;
+  padding: 4px 12px;
+  font-size: 0.88em;
+  font-weight: bold;
+}
+button.studio-tab:hover { color: @ba_bright; background: alpha(@ba_fg, 0.06); }
+button.studio-tab.active { background: @ba_tile_hover; color: @ba_bright; }
+.studio-body { padding: 14px 16px; }
+.studio-footer {
+  padding: 8px 16px;
+  border-top: 1px solid alpha(@ba_border, 0.72);
+}
+.studio-notice {
+  padding: 6px 16px;
+  font-size: 0.86em;
+  color: @ba_accent;
+  background: alpha(@ba_accent, 0.08);
+  border-bottom: 1px solid alpha(@ba_border, 0.55);
+}
+.studio-notice.error {
+  color: @ba_stop;
+  background: alpha(@ba_stop, 0.08);
+}
+.studio-glyph { color: @ba_dim; font-size: 1.23em; min-width: 22px; }
+.studio-card-title { font-weight: bold; font-size: 0.96em; }
+.studio-meta { font-size: 0.84em; font-feature-settings: "tnum"; }
+.studio-entry {
+  background: @ba_well;
+  border: 1px solid alpha(@ba_border, 0.85);
+  border-radius: 6px;
+  padding: 4px 8px;
+  min-height: 0;
+  color: @ba_bright;
+  font-size: 0.86em;
+}
+.studio-entry:focus-within { border-color: @ba_accent; }
+scale.k-slider highlight { margin: 0; }
+button.flat-chip {
+  background: @ba_well;
+  background-image: none;
+  border: 1px solid @ba_border;
+  border-radius: 999px;
+  box-shadow: none;
+  color: @ba_fg;
+  min-height: 0;
+  padding: 2px 10px;
+  font-size: 0.84em;
+}
+button.flat-chip:hover { color: @ba_bright; background: @ba_tile_hover; }
+button.flat-chip.active { border-color: @ba_accent; color: @ba_accent; }
