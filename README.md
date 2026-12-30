@@ -91,6 +91,15 @@ away. Coupler replaces all of that with one daemon.
   file open, shows the bytes still being written, and says "Safe to remove"
   only when it is. Encrypted drives unlock with a passphrase or a secret
   from Broker.
+- **Doorway status mat and camera presets.** Coupler drives a Corsair MM700
+  RGB mousepad over hidraw as an automatic doorway indicator (soft crimson
+  on air, calm frost blue open/focus, warm amber recording or YubiKey touch
+  waiting, crimson with amber logo when both hold, off when Layover is away)
+  and adjusts Elgato Cam Link 4K / V4L2 controls and presets.
+- **Declarative desk scenes.** Define `[[scene]]` entries in `config.toml`
+  or a sibling `rig.toml` to coordinate key lights, MM700 RGB, headset
+  sidetone/EQ, Cam Link 4K, and Points (output/input, Scarlett 48V, Direct
+  Monitor, Air, Yeti X mute, and workspace-10 `agents_mute`) in one command.
 - **Wear, from the same history.** When a battery drains a fifth faster
   and charges a fifth slower than it did months ago, the drawer says so and
   `[battery] wear_command` can file a task about it.
@@ -115,6 +124,12 @@ level. **Pair** looks for nearby Bluetooth devices while open, pairs,
 trusts and connects in one step, and shows a passkey to confirm in amber.
 **Log** is the last 14 days of connects and disconnects.
 
+Click **Open** in the drawer header (or press <kbd>Shift</kbd>+<kbd>O</kbd>,
+or run `coupler open`) for **Desk Rig Studio**: four views covering attached
+rig hardware and live doorway signals, declarative scene triggers and editor,
+device inventory with battery drain history charts, and the 3-zone MM700 RGB
+preview alongside Cam Link 4K V4L2 controls.
+
 <kbd>j</kbd>/<kbd>k</kbd> or the arrows move, <kbd>Enter</kbd> connects or
 disconnects the selected device, applies the selected preset or pairs a
 device, <kbd>l</kbd> toggles the lights, <kbd>Tab</kbd> or <kbd>1</kbd>-<kbd>5</kbd>
@@ -136,6 +151,12 @@ coupler drive handles ID [--json]        list processes holding a mount open
 coupler light [on|off|toggle|PRESET]     the key lights (no argument: their state)
 coupler headset [sidetone [LEVEL]|eq [PRESET]]
                                          the headset's sidetone and EQ preset
+coupler mat [auto|off|crimson|frost|amber|#RRGGBB|brightness N] [--json]
+                                         the Corsair MM700 RGB doorway mat
+coupler camera [PRESET|reset|set CONTROL VALUE] [--json]
+                                         V4L2 camera presets and controls
+coupler scene [NAME|ls] [--json]         list or run declarative desk scenes
+coupler open [--view VIEW]               open Desk Rig Studio (rig, scenes, devices, camera)
 coupler connect DEVICE                   connect a paired Bluetooth device
 coupler disconnect DEVICE                by id or any part of its name
 coupler forget DEVICE                    remove a paired Bluetooth device

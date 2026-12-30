@@ -37,6 +37,8 @@ file and the Elgato request helper, so every rule below has a test there.
 | BlueZ (`org.bluez`, system bus) | `GetManagedObjects` at start, then `InterfacesAdded`, `InterfacesRemoved` and `PropertiesChanged` under `/org/bluez` | Nothing while nothing changes |
 | UPower (`org.freedesktop.UPower`) | `EnumerateDevices` and `GetAll`, then `DeviceAdded`, `DeviceRemoved` and `PropertiesChanged` | Nothing while nothing changes |
 | Arctis Nova Pro base station | hidraw, `/dev/hidraw*` with HID id `0003:00001038:000012E0` (or `12E5`), interface `input4` | One status request every `[headset] poll_seconds` (2) |
+| Corsair MM700 RGB mat | hidraw, `/dev/hidraw*` with HID id `0003:00001B1C:00001B9B` (or `1BC9`), interface `input1` | Writes on change plus 30 s keepalive; waits on `/dev` inotify when absent |
+| Elgato Cam Link 4K (V4L2) | `v4l2-ctl` on `/dev/video*` (skips metadata nodes with 0 controls) | Read on start, change, and `/dev` hotplug |
 | Elgato Key Lights | HTTP, `GET` and `PUT /elgato/lights` on port 9123 | One request per light every `[lights] poll_seconds` (60), and right after any change Coupler makes |
 
 Signals are matched by the sender's unique name, and `NameOwnerChanged`
@@ -168,20 +170,52 @@ and **Put back**, which applies the preset again. Writing the config
 symlinked config has the file it points at rewritten, and a result that
 would not load is refused.
 
-### Following Logbook and Layover
+### Following Logbook, Layover, and Signal Box
 
 A preset's `when` names triggers that put it on while they hold, and
 `[lights] off_when` triggers that turn the lights off (`follow.rs`).
 Coupler reads `logbook bar`'s subscription
-(`$XDG_RUNTIME_DIR/logbook/logbook.sock`) and Layover's `watch`
-(`$XDG_RUNTIME_DIR/layover/daemon.sock`), only while the config names a
-trigger of theirs, reconnecting every 5 seconds while one is gone (a
-source that goes away holds nothing). From Logbook's classes:
+(`$XDG_RUNTIME_DIR/logbook/logbook.sock`), Layover's `watch`
+(`$XDG_RUNTIME_DIR/layover/daemon.sock`), and Signal Box's asks folder
+(`$XDG_RUNTIME_DIR/broker/asks`, watched via inotify without polling) while
+either the lights config names a trigger of theirs or `[mat]` has `enabled =
+true` and `follow = true`. From Logbook's classes:
 `logbook.recording`, `logbook.meeting`, `logbook.screen`,
 `logbook.dictating`, `logbook.mic` (another app has the mic, a call) and
 `logbook.on-air` (recording or a call). From Layover's state:
-`layover.saver`, `layover.dark` and `layover.away` (either). An unknown
-trigger is a config error.
+`layover.saver`, `layover.dark` and `layover.away` (either). From Signal Box:
+`broker.asking` when an unexpired ask file belongs to a live process. An
+unknown trigger is a config error.
+
+### Corsair MM700 RGB doorway mat
+
+`mm700.rs` speaks the Corsair V2 wired protocol (`0x08` header, 65-byte
+hidraw packets with leading `0x00` report id, planar RGB order for Left,
+Right, and Logo zones). Permission errors (`EACCES`) report
+`permission_error` and back off without spinning; install
+`packaging/udev/62-coupler-mm700.rules`.
+
+When `[mat] follow = true`, trigger priority is: `[mat] off_when` (off,
+`away`), live call/mic (crimson, with amber logo when `broker.asking` also
+holds), attention (`broker.asking`, recording, screen share, or dictating ->
+amber), manual/scene override, then idle frost blue (`open`). A keepalive
+frame refreshes every 30 seconds so the pad never reverts to its hardware
+rainbow.
+
+### Camera presets and desk scenes
+
+`camera.rs` discovers V4L2 devices via `/sys/class/video4linux` and
+`v4l2-ctl --list-ctrls-menus` (preferring Cam Link 4K `0fd9:0066` and
+skipping metadata nodes with zero controls). Presets (`[[camera_preset]]`)
+and direct edits apply via `v4l2-ctl --set-ctrl` off the lock and re-read
+the hardware to confirm.
+
+`scenes.rs` runs declarative `[[scene]]` entries from `config.toml` or an
+optional sibling `rig.toml` across Coupler (`lights`, `mat`, `camera`,
+`headset_sidetone`, `headset_eq`) and Points' socket (`output`, `input`,
+`yeti_mute`, `scarlett_phantom`, `scarlett_direct_monitor`, `scarlett_air`,
+and idempotent `agents_mute` on workspace 10). Each step records `ok` and
+`detail` on the snapshot.
 
 `off_when` wins over a preset's `when`. Coupler remembers the lights as
 they were when the first trigger came (on and which preset, or off) and
@@ -277,6 +311,13 @@ when there is something to say, `message`:
 | `refresh_diagnostics` | | `ok` after refreshing HCI links and sysfs adapter health |
 | `board_visible` | `open` | `ok` (gates Telegraph alerts for hidden passkey/PIN prompts) |
 | `save_preset` | `preset`: `name` and any of `key`, `fill`, `back`, `brightness`, `mireds` | `ok` once config.toml is written |
+| `open` | `view`, `session` | `ok` (opens Desk Rig Studio) |
+| `mat` | `action`: `auto`, `off`, `{"color":{"r":..,"g":..,"b":..}}`, `{"brightness":0..100}` | `ok` and a `message` |
+| `camera` | `action`: `{"preset":"NAME"}`, `{"set":{"control":"..","value":N}}`, `reset` | `ok` and a `message` |
+| `scene` | `name` | `ok` and step summary (20 s timeout) |
+| `save_scene` | `scene` | `ok` once `rig.toml` or `config.toml` is written |
+| `delete_scene` | `name` | `ok` once removed |
+| `save_camera_preset` | `preset` | `ok` once `rig.toml` or `config.toml` is written |
 | `quit` | | `ok`, then the daemon exits |
 
 A `bar` subscriber gets its waybar line at once and again only when it
