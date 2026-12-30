@@ -16,19 +16,21 @@ pub enum Cmd {
     Config(Box<Config>),
 }
 
-/// Runs `f` on every light at once and collects the answers in order.
-fn each<T: Send>(lights: &[LightConfig], f: impl Fn(&LightConfig) -> T + Sync) -> Vec<T> {
+/// Runs `f` on every light at once and collects the answers in order: `None`
+/// for a light whose answer made it panic, so one odd light never ends the
+/// lights thread.
+fn each<T: Send>(lights: &[LightConfig], f: impl Fn(&LightConfig) -> T + Sync) -> Vec<Option<T>> {
     std::thread::scope(|s| {
         let handles: Vec<_> = lights.iter().map(|l| s.spawn(|| f(l))).collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("a light thread panicked"))
-            .collect()
+        handles.into_iter().map(|h| h.join().ok()).collect()
     })
 }
 
 fn poll(d: &Shared, cfg: &Config) {
-    let states: Vec<Option<LightState>> = each(&cfg.light, |l| elgato::get(l).ok());
+    let states: Vec<Option<LightState>> = each(&cfg.light, |l| elgato::get(l).ok())
+        .into_iter()
+        .map(Option::flatten)
+        .collect();
     update(d, |y| {
         for (l, s) in cfg.light.iter().zip(states) {
             y.light(&l.name, s);
@@ -106,6 +108,11 @@ pub fn plan(
 }
 
 fn apply(d: &Shared, cfg: &Config, action: &LightAction) -> Result<String, String> {
+    // A toggle turns on what the lights are now, not what they were at the
+    // last poll: the Elgato app may have switched them since.
+    if matches!(action, LightAction::Toggle) {
+        poll(d, cfg);
+    }
     let now = d.lock().yard.light_states();
     let (sets, what) = plan(cfg, action, &now)?;
     let pairs: Vec<(LightConfig, Set)> = cfg.light.iter().cloned().zip(sets).collect();
@@ -132,10 +139,14 @@ fn apply(d: &Shared, cfg: &Config, action: &LightAction) -> Result<String, Strin
         }
         for (l, r) in lights.iter().zip(&results) {
             match r {
-                Ok(s) => y.light(&l.name, Some(*s)),
-                Err(e) => {
+                Some(Ok(s)) => y.light(&l.name, Some(*s)),
+                Some(Err(e)) => {
                     y.light(&l.name, None);
                     failed.push(format!("{e:#}"));
+                }
+                None => {
+                    y.light(&l.name, None);
+                    failed.push(format!("{} gave an answer Coupler cannot read", l.name));
                 }
             }
         }
