@@ -37,6 +37,8 @@ pub struct Config {
     pub camera: CameraConfig,
     pub camera_preset: Vec<CameraPreset>,
     pub scene: Vec<Scene>,
+    pub phones: PhonesConfig,
+    pub phone: Vec<PhoneConfig>,
 }
 
 /// Optional sibling `rig.toml` holding desk scenes, camera presets, or mat/camera settings.
@@ -47,6 +49,50 @@ pub struct RigFile {
     pub camera: Option<CameraConfig>,
     pub camera_preset: Vec<CameraPreset>,
     pub scene: Vec<Scene>,
+    pub phones: Option<PhonesConfig>,
+    pub phone: Vec<PhoneConfig>,
+}
+
+/// Android phone reachability, `adb` guard, and `scrcpy` launcher settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PhonesConfig {
+    pub enabled: bool,
+    pub poll_seconds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrcpy: Option<String>,
+    pub scrcpy_args: Vec<String>,
+    /// Start the preferred `adb` server when port 5037 is idle. Unset (`None`)
+    /// starts it when `[[phone]]` is non-empty and stays passive otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_server: Option<bool>,
+}
+
+impl Default for PhonesConfig {
+    fn default() -> Self {
+        PhonesConfig {
+            enabled: true,
+            poll_seconds: 15,
+            adb: None,
+            scrcpy: None,
+            scrcpy_args: vec!["--stay-awake".into()],
+            start_server: None,
+        }
+    }
+}
+
+/// One known Android phone tracked even when unplugged or off Wi-Fi.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct PhoneConfig {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    pub wireless: bool,
 }
 
 impl RigFile {
@@ -741,6 +787,34 @@ impl Config {
                 }
             }
         }
+        if self.phones.poll_seconds == 0 {
+            return Err("[phones] poll_seconds must be at least 1".into());
+        }
+        let mut phone_names = std::collections::HashSet::new();
+        let mut phone_serials = std::collections::HashSet::new();
+        for p in &self.phone {
+            let name = p.name.trim();
+            if name.is_empty() {
+                return Err("a [[phone]] has no name".into());
+            }
+            if !phone_names.insert(name.to_ascii_lowercase()) {
+                return Err(format!("two phones are called {name}"));
+            }
+            let serial = p.serial.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let addr = p
+                .address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if serial.is_none() && addr.is_none() {
+                return Err(format!("phone {name} needs a serial or address"));
+            }
+            if let Some(s) = serial
+                && !phone_serials.insert(s.to_ascii_lowercase())
+            {
+                return Err(format!("two phones share serial {s}"));
+            }
+        }
         Ok(())
     }
 
@@ -765,6 +839,20 @@ impl Config {
                 *existing = s;
             } else {
                 self.scene.push(s);
+            }
+        }
+        if let Some(phones) = rig.phones {
+            self.phones = phones;
+        }
+        for p in rig.phone {
+            if let Some(existing) = self
+                .phone
+                .iter_mut()
+                .find(|x| x.name.eq_ignore_ascii_case(&p.name))
+            {
+                *existing = p;
+            } else {
+                self.phone.push(p);
             }
         }
         self.validate()
@@ -953,6 +1041,39 @@ mod tests {
             Config::parse("[mat]\nbrightness = 120")
                 .unwrap_err()
                 .contains("0 to 100")
+        );
+    }
+
+    #[test]
+    fn phones_config_and_rig_merge() {
+        let mut c = Config::parse(
+            "[phones]\npoll_seconds = 10\n\
+             [[phone]]\nname = \"Pixel\"\nserial = \"62250DLCQ000SE\"\nwireless = true\n",
+        )
+        .unwrap();
+        assert_eq!(c.phones.poll_seconds, 10);
+        assert_eq!(c.phone.len(), 1);
+        c.merge_rig_str(
+            "[[phone]]\nname = \"pixel\"\nserial = \"62250DLCQ000SE\"\naddress = \"192.168.1.237\"\nwireless = true\n\
+             [[phone]]\nname = \"Moto G\"\nserial = \"ZT422DG9VN\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.phone.len(), 2);
+        assert_eq!(c.phone[0].address.as_deref(), Some("192.168.1.237"));
+        assert!(Config::parse("[phones]\npoll_seconds = 0").is_err());
+        assert!(Config::parse("[[phone]]\nname = \"\"").is_err());
+        assert!(Config::parse("[[phone]]\nname = \"Orphan\"").is_err());
+        assert!(
+            Config::parse(
+                "[[phone]]\nname = \"A\"\nserial = \"S1\"\n[[phone]]\nname = \"a\"\nserial = \"S2\""
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "[[phone]]\nname = \"A\"\nserial = \"S1\"\n[[phone]]\nname = \"B\"\nserial = \"s1\""
+            )
+            .is_err()
         );
     }
 }

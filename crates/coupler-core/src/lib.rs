@@ -17,6 +17,7 @@ pub mod headset;
 pub mod mm700;
 pub mod model;
 pub mod paths;
+pub mod phones;
 pub mod protocol;
 pub mod sources;
 pub mod store;

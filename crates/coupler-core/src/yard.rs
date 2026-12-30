@@ -111,6 +111,15 @@ pub struct Yard {
     scene_results: Vec<SceneStepResult>,
     /// Currently active follow triggers (`logbook.*`, `layover.*`, `broker.asking`).
     active_triggers: Vec<String>,
+    /// Android phone reachability, adb server status, and active leases.
+    phones: crate::phones::PhonesState,
+    /// Exclusive multi-agent leases keyed by `Phone::id`.
+    phone_leases: BTreeMap<String, crate::phones::PhoneLease>,
+    /// Previous `Phone::id` values for migrated active leases so callers
+    /// holding an older id (such as `LeaseGuard`) can still release them.
+    phone_lease_aliases: BTreeMap<String, Vec<String>>,
+    /// Monotonic counter for unique phone lease tokens.
+    next_lease_token: u64,
 }
 
 impl Yard {
@@ -471,6 +480,431 @@ impl Yard {
 
     pub fn active_triggers(&self) -> &[String] {
         &self.active_triggers
+    }
+
+    // ---- Android phones & leases
+
+    pub fn phones(&self) -> &crate::phones::PhonesState {
+        &self.phones
+    }
+
+    pub fn phone_leases(&self) -> &BTreeMap<String, crate::phones::PhoneLease> {
+        &self.phone_leases
+    }
+
+    fn sync_phone_leases(&mut self) {
+        for p in &mut self.phones.phones {
+            p.locked_by = self.phone_leases.get(&p.id).cloned();
+        }
+    }
+
+    fn phone_has_serial(p: &crate::phones::Phone, s: &str) -> bool {
+        !s.is_empty()
+            && (p.serial.eq_ignore_ascii_case(s)
+                || p.endpoint
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(s))
+                || p.folded_serials.iter().any(|f| f.eq_ignore_ascii_case(s)))
+    }
+
+    fn lease_conflicts_with_phone(
+        lease: &crate::phones::PhoneLease,
+        phone: &crate::phones::Phone,
+    ) -> bool {
+        match (&lease.hardware_serial, &phone.hardware_serial) {
+            (Some(lh), Some(ph)) => lh.eq_ignore_ascii_case(ph),
+            (None, _) | (_, None) => Self::phone_has_serial(phone, &lease.phone_serial),
+        }
+    }
+
+    /// Stores a refreshed [`PhonesState`], migrating leases when a phone's id
+    /// changes safely (using the lease's own `hardware_serial`, or its
+    /// `phone_serial` before identity is known) and re-applying active leases
+    /// so background probes never wipe a lease claimed mid-poll.
+    pub fn set_phones(&mut self, mut state: crate::phones::PhonesState) -> bool {
+        let migrations: Vec<(String, String)> = self
+            .phone_leases
+            .iter()
+            .filter(|(old_id, _)| {
+                !state
+                    .phones
+                    .iter()
+                    .any(|p| p.id == **old_id && p.state != crate::phones::PhoneState::Missing)
+            })
+            .filter_map(|(old_id, lease)| {
+                let mut candidates = state.phones.iter().filter(|new| {
+                    if new.id == *old_id || new.state == crate::phones::PhoneState::Missing {
+                        return false;
+                    }
+                    match (&lease.hardware_serial, &new.hardware_serial) {
+                        (Some(lh), Some(nh)) => lh.eq_ignore_ascii_case(nh),
+                        (None, _) => Self::phone_has_serial(new, &lease.phone_serial),
+                        (Some(_), None) => false,
+                    }
+                });
+                let only = candidates.next()?;
+                if candidates.next().is_some() || self.phone_leases.contains_key(&only.id) {
+                    return None;
+                }
+                Some((old_id.clone(), only.id.clone()))
+            })
+            .collect();
+        for (old_id, new_id) in migrations {
+            if self.phone_leases.contains_key(&new_id) {
+                continue;
+            }
+            if let Some(lease) = self.phone_leases.remove(&old_id) {
+                let mut aliases = self.phone_lease_aliases.remove(&old_id).unwrap_or_default();
+                aliases.push(old_id);
+                let mut deduped: Vec<String> = Vec::new();
+                for a in aliases {
+                    if !a.eq_ignore_ascii_case(&new_id)
+                        && !deduped.iter().any(|d| d.eq_ignore_ascii_case(&a))
+                    {
+                        deduped.push(a);
+                    }
+                }
+                if !deduped.is_empty() {
+                    let entry = self.phone_lease_aliases.entry(new_id.clone()).or_default();
+                    for a in deduped {
+                        if !entry.iter().any(|d| d.eq_ignore_ascii_case(&a)) {
+                            entry.push(a);
+                        }
+                    }
+                    entry.retain(|d| !d.eq_ignore_ascii_case(&new_id));
+                }
+                self.phone_leases.insert(new_id, lease);
+            }
+        }
+        for p in &mut state.phones {
+            if let Some(lease) = self.phone_leases.get_mut(&p.id) {
+                if p.state != crate::phones::PhoneState::Missing {
+                    lease.phone_name = p.name.clone();
+                    if !p.serial.is_empty() {
+                        lease.phone_serial = p.serial.clone();
+                    }
+                    if lease.hardware_serial.is_none() && p.hardware_serial.is_some() {
+                        lease.hardware_serial = p.hardware_serial.clone();
+                    }
+                }
+                p.locked_by = Some(lease.clone());
+            } else {
+                p.locked_by = None;
+            }
+        }
+        if self.phones == state {
+            return false;
+        }
+        self.phones = state;
+        true
+    }
+
+    /// Drops leases whose TTL expired or whose holder PID exited (or was reused).
+    pub fn reap_phone_leases(
+        &mut self,
+        now: u64,
+        mut pid_alive: impl FnMut(u32, Option<u64>) -> bool,
+    ) -> bool {
+        let before = self.phone_leases.len();
+        self.phone_leases.retain(|_, lease| {
+            let expired = lease.expires_ms.is_some_and(|e| e <= now);
+            let dead = lease
+                .pid
+                .is_some_and(|p| !pid_alive(p, lease.pid_start_ticks));
+            !expired && !dead
+        });
+        self.phone_lease_aliases
+            .retain(|k, _| self.phone_leases.contains_key(k));
+        if self.phone_leases.len() == before {
+            return false;
+        }
+        self.sync_phone_leases();
+        true
+    }
+
+    /// Acquires (or renews/borrows for the same holder) an exclusive lease.
+    /// Returns `(phone, created)` where `created` is `true` only when a new
+    /// lease was inserted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_phone(
+        &mut self,
+        target: &str,
+        holder: &str,
+        pid: Option<u32>,
+        pid_start_ticks: Option<u64>,
+        ttl_secs: Option<u64>,
+        now: u64,
+        pid_alive: impl FnMut(u32, Option<u64>) -> bool,
+    ) -> Result<(crate::phones::Phone, bool), String> {
+        let clean_holder = crate::sources::clean(holder.trim());
+        if clean_holder.is_empty() {
+            return Err("holder name cannot be empty".into());
+        }
+        self.reap_phone_leases(now, pid_alive);
+        let mut picked = crate::phones::pick_phone(&self.phones.phones, target)?.clone();
+        if picked.state == crate::phones::PhoneState::Missing
+            && !self.phone_leases.contains_key(&picked.id)
+            && let Some((aliased_id, _)) = self
+                .phone_lease_aliases
+                .iter()
+                .find(|(_, al)| al.iter().any(|a| a.eq_ignore_ascii_case(&picked.id)))
+        {
+            if let Some(p) = self.phones.phones.iter().find(|p| p.id == *aliased_id) {
+                picked = p.clone();
+            } else if let Some(other) = self.phone_leases.get(aliased_id) {
+                let age_secs = now.saturating_sub(other.since_ms) / 1000;
+                let pid_str = other.pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+                return Err(format!(
+                    "phone `{}` is already held as `{aliased_id}` by `{}`{pid_str} for {age_secs}s",
+                    picked.id, other.holder
+                ));
+            }
+        }
+        let (id, phone_name, phone_serial) = (
+            picked.id.clone(),
+            picked.name.clone(),
+            picked.serial.clone(),
+        );
+        let incoming_expires = ttl_secs.map(|s| now.saturating_add(s.saturating_mul(1000)));
+        let created = if let Some(cur) = self.phone_leases.get_mut(&id) {
+            if cur.holder == clean_holder && cur.pid == pid {
+                cur.expires_ms = incoming_expires;
+                cur.pid_start_ticks = pid_start_ticks.or(cur.pid_start_ticks);
+                if cur.hardware_serial.is_none() {
+                    cur.hardware_serial = picked.hardware_serial.clone();
+                }
+                false
+            } else if cur.holder == clean_holder && cur.pid.is_none() && pid.is_some() {
+                // Allow `phone run --holder X` to run under a manual `phone claim --holder X`
+                // without overwriting its PID, token, or existing TTL.
+                cur.expires_ms = match (cur.expires_ms, incoming_expires) {
+                    (existing, None) => existing,
+                    (None, Some(_)) => None,
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                };
+                false
+            } else {
+                let age_secs = now.saturating_sub(cur.since_ms) / 1000;
+                let pid_str = cur.pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+                return Err(format!(
+                    "phone `{id}` is held by `{}`{pid_str} for {age_secs}s",
+                    cur.holder
+                ));
+            }
+        } else {
+            if let Some((other_id, other)) = self.phone_leases.iter().find(|(other_id, other)| {
+                *other_id != &id && Self::lease_conflicts_with_phone(other, &picked)
+            }) {
+                let age_secs = now.saturating_sub(other.since_ms) / 1000;
+                let pid_str = other.pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+                return Err(format!(
+                    "phone `{id}` is already held as `{other_id}` by `{}`{pid_str} for {age_secs}s",
+                    other.holder
+                ));
+            }
+            self.next_lease_token = self.next_lease_token.max(now).saturating_add(1);
+            let lease = crate::phones::PhoneLease {
+                holder: clean_holder,
+                pid,
+                pid_start_ticks,
+                token: self.next_lease_token,
+                since_ms: now,
+                expires_ms: incoming_expires,
+                phone_name,
+                phone_serial,
+                hardware_serial: picked.hardware_serial.clone(),
+            };
+            self.phone_leases.insert(id.clone(), lease);
+            true
+        };
+        self.sync_phone_leases();
+        let phone = self
+            .phones
+            .phones
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .ok_or_else(|| format!("phone `{id}` disappeared"))?;
+        Ok((phone, created))
+    }
+
+    fn resolve_release_id(&self, target: &str, token: Option<u64>) -> Result<String, String> {
+        if let Some(want_tok) = token
+            && let Some((id, _)) = self.phone_leases.iter().find(|(_, l)| l.token == want_tok)
+        {
+            return Ok(id.clone());
+        }
+        let q = target.trim().to_ascii_lowercase();
+        if !q.is_empty() {
+            // 1. Exact active lease key.
+            if let Some((id, _)) = self
+                .phone_leases
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(&q))
+            {
+                return Ok(id.clone());
+            }
+            // 2. Exact connected phone match (prevents a stale lease address from
+            // shadowing a phone that currently owns that address).
+            let connected: Vec<&str> = self
+                .phones
+                .phones
+                .iter()
+                .filter(|p| {
+                    p.state != crate::phones::PhoneState::Missing
+                        && (p.id.eq_ignore_ascii_case(&q)
+                            || (!p.serial.is_empty() && p.serial.eq_ignore_ascii_case(&q))
+                            || p.hardware_serial
+                                .as_deref()
+                                .is_some_and(|hs| hs.eq_ignore_ascii_case(&q))
+                            || p.endpoint
+                                .as_deref()
+                                .is_some_and(|ep| ep.eq_ignore_ascii_case(&q)))
+                })
+                .map(|p| p.id.as_str())
+                .collect();
+            match connected.as_slice() {
+                [one] => return Ok((*one).to_string()),
+                [] => {}
+                many => {
+                    return Err(format!(
+                        "`{target}` matches several phones: {}",
+                        many.join(", ")
+                    ));
+                }
+            }
+            // 3. Exact match on lease aliases, stored serial, or stored name.
+            let lease_hits: Vec<&String> = self
+                .phone_leases
+                .iter()
+                .filter(|(id, lease)| {
+                    self.phone_lease_aliases
+                        .get(*id)
+                        .is_some_and(|al| al.iter().any(|a| a.eq_ignore_ascii_case(&q)))
+                        || (!lease.phone_serial.is_empty()
+                            && lease.phone_serial.eq_ignore_ascii_case(&q))
+                        || lease.phone_name.eq_ignore_ascii_case(&q)
+                })
+                .map(|(id, _)| id)
+                .collect();
+            match lease_hits.as_slice() {
+                [one] => return Ok((*one).clone()),
+                [] => {}
+                many => {
+                    let ids: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+                    return Err(format!(
+                        "`{target}` matches several leases: {}",
+                        ids.join(", ")
+                    ));
+                }
+            }
+        }
+        // 4. General phone lookup (following lease aliases for unleased rows),
+        // then substring lease lookup.
+        match crate::phones::pick_phone(&self.phones.phones, target) {
+            Ok(p)
+                if p.state == crate::phones::PhoneState::Missing
+                    && !self.phone_leases.contains_key(&p.id) =>
+            {
+                Ok(self
+                    .phone_lease_aliases
+                    .iter()
+                    .find(|(_, al)| al.iter().any(|a| a.eq_ignore_ascii_case(&p.id)))
+                    .map_or_else(|| p.id.clone(), |(id, _)| id.clone()))
+            }
+            Ok(p) => Ok(p.id.clone()),
+            Err(_) => self.resolve_lease_id(target),
+        }
+    }
+
+    fn resolve_lease_id(&self, target: &str) -> Result<String, String> {
+        let q = target.trim().to_ascii_lowercase();
+        if let Some((id, _)) = self.phone_leases.iter().find(|(id, lease)| {
+            id.eq_ignore_ascii_case(&q) || lease.phone_serial.eq_ignore_ascii_case(&q)
+        }) {
+            return Ok(id.clone());
+        }
+        let matches: Vec<&String> = self
+            .phone_leases
+            .iter()
+            .filter(|(id, lease)| {
+                self.phone_lease_aliases
+                    .get(*id)
+                    .is_some_and(|al| al.iter().any(|a| a.eq_ignore_ascii_case(&q)))
+                    || lease.phone_name.eq_ignore_ascii_case(&q)
+                    || id.to_ascii_lowercase().contains(&q)
+                    || lease.phone_name.to_ascii_lowercase().contains(&q)
+                    || lease.phone_serial.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        match matches.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(format!("no phone or lease matches `{target}`")),
+            many => {
+                let ids: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+                Err(format!(
+                    "`{target}` matches several leases: {}",
+                    ids.join(", ")
+                ))
+            }
+        }
+    }
+
+    /// Releases an exclusive lease. When a lease is active and `!force`,
+    /// requires a matching `holder` and (if supplied) matching lease `token`.
+    /// Also resolves leases for unplugged phones no longer in the list.
+    pub fn release_phone(
+        &mut self,
+        target: &str,
+        holder: Option<&str>,
+        token: Option<u64>,
+        force: bool,
+    ) -> Result<crate::phones::Phone, String> {
+        let id = self.resolve_release_id(target, token)?;
+        let Some(cur) = self.phone_leases.get(&id) else {
+            return Err(format!("phone `{id}` is not held"));
+        };
+        if !force {
+            match holder.map(|h| crate::sources::clean(h.trim())) {
+                Some(ref want) if !want.is_empty() && cur.holder == *want => {}
+                Some(ref want) if !want.is_empty() => {
+                    return Err(format!(
+                        "phone `{id}` is held by `{}`, not `{want}` (pass --force to override)",
+                        cur.holder
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "phone `{id}` is held by `{}` (pass --holder {} or --force)",
+                        cur.holder, cur.holder
+                    ));
+                }
+            }
+            if let Some(want_tok) = token
+                && cur.token != want_tok
+            {
+                return Err(format!(
+                    "phone `{id}` lease changed (token mismatch); leaving newer lease in place"
+                ));
+            }
+        }
+        let removed_lease = self.phone_leases.remove(&id);
+        self.phone_lease_aliases.remove(&id);
+        self.sync_phone_leases();
+        if let Some(p) = self.phones.phones.iter().find(|p| p.id == id).cloned() {
+            return Ok(p);
+        }
+        let lease = removed_lease.ok_or_else(|| format!("phone `{id}` disappeared"))?;
+        Ok(crate::phones::Phone {
+            id,
+            name: lease.phone_name,
+            serial: lease.phone_serial,
+            state: crate::phones::PhoneState::Missing,
+            reachable: false,
+            removed: true,
+            ..Default::default()
+        })
     }
 
     // ---- pairing
@@ -1013,6 +1447,7 @@ impl Yard {
             active_scene: self.active_scene.clone(),
             scene_results: self.scene_results.clone(),
             active_triggers: self.active_triggers.clone(),
+            phones: self.phones.clone(),
         }
     }
 }
@@ -1754,5 +2189,750 @@ mod tests {
         cfg.light.truncate(1);
         y.set_config(cfg);
         assert_eq!(y.light_states(), vec![("left".to_string(), st)]);
+    }
+
+    #[test]
+    fn phone_leases_claim_renew_reap_and_release() {
+        use crate::phones::{Phone, PhoneState, PhoneTransport, PhonesState};
+        let mut y = yard();
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![Phone {
+                id: "phone:62250dlcq000se".into(),
+                name: "Pixel 10 Pro XL".into(),
+                serial: "62250DLCQ000SE".into(),
+                state: PhoneState::Ready,
+                reachable: true,
+                transport: PhoneTransport::Wireless,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (p, created) = y
+            .claim_phone(
+                "pixel",
+                "agent-a",
+                Some(100),
+                Some(500),
+                Some(60),
+                1_000,
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(created);
+        let tok_a = p.locked_by.as_ref().unwrap().token;
+        assert_eq!(p.locked_by.as_ref().unwrap().holder, "agent-a");
+
+        // Same holder + pid renews cleanly without minting a new lease.
+        let (p2, created2) = y
+            .claim_phone(
+                "pixel",
+                "agent-a",
+                Some(100),
+                Some(500),
+                Some(120),
+                2_000,
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(!created2);
+        assert_eq!(p2.locked_by.as_ref().unwrap().expires_ms, Some(122_000));
+        assert_eq!(p2.locked_by.as_ref().unwrap().token, tok_a);
+
+        // Other holder is rejected while alive.
+        let err = y
+            .claim_phone(
+                "pixel",
+                "agent-b",
+                Some(200),
+                Some(600),
+                None,
+                3_000,
+                |_, _| true,
+            )
+            .unwrap_err();
+        assert!(err.contains("agent-a"), "{err}");
+
+        // Release without holder or force fails (S4).
+        assert!(y.release_phone("pixel", None, None, false).is_err());
+        // Wrong holder cannot release without force.
+        assert!(
+            y.release_phone("pixel", Some("agent-b"), None, false)
+                .is_err()
+        );
+
+        // Background probe preserves the active lease.
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![Phone {
+                id: "phone:62250dlcq000se".into(),
+                name: "Pixel 10 Pro XL".into(),
+                serial: "62250DLCQ000SE".into(),
+                state: PhoneState::Ready,
+                reachable: true,
+                transport: PhoneTransport::Wireless,
+                battery_percent: Some(84),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            y.phones().phones[0].locked_by.as_ref().unwrap().holder,
+            "agent-a"
+        );
+
+        // PID reuse (mismatched start ticks) lets a new holder claim (S16).
+        let (p3, created3) = y
+            .claim_phone(
+                "pixel",
+                "agent-b",
+                Some(200),
+                Some(700),
+                Some(10),
+                4_000,
+                |pid, start| !(pid == 100 && start == Some(500)),
+            )
+            .unwrap();
+        assert!(created3);
+        let tok_b = p3.locked_by.as_ref().unwrap().token;
+        assert_ne!(tok_a, tok_b);
+        assert_eq!(p3.locked_by.as_ref().unwrap().holder, "agent-b");
+
+        // Stale token cannot release a newer lease even with matching holder (S12).
+        assert!(y.reap_phone_leases(15_000, |_, _| true));
+        assert!(y.phones().phones[0].locked_by.is_none());
+        let (p4, _) = y
+            .claim_phone(
+                "pixel",
+                "agent-b",
+                Some(201),
+                Some(800),
+                None,
+                16_000,
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(
+            y.release_phone("pixel", Some("agent-b"), Some(tok_b), false)
+                .is_err()
+        );
+        let tok_b2 = p4.locked_by.as_ref().unwrap().token;
+        y.release_phone("pixel", Some("agent-b"), Some(tok_b2), false)
+            .unwrap();
+
+        // Manual claim (pid=None) allows `phone run` with same holder without overwriting PID (S1).
+        let (manual, m_created) = y
+            .claim_phone("pixel", "job-a", None, None, Some(600), 20_000, |_, _| true)
+            .unwrap();
+        assert!(m_created);
+        let manual_tok = manual.locked_by.as_ref().unwrap().token;
+        let (borrowed, b_created) = y
+            .claim_phone(
+                "pixel",
+                "job-a",
+                Some(300),
+                Some(900),
+                Some(60),
+                21_000,
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(!b_created);
+        assert_eq!(borrowed.locked_by.as_ref().unwrap().pid, None);
+        assert_eq!(borrowed.locked_by.as_ref().unwrap().token, manual_tok);
+
+        // Concurrent `run` with a different live PID under same holder is rejected.
+        y.release_phone("pixel", Some("job-a"), None, false)
+            .unwrap();
+        y.claim_phone(
+            "pixel",
+            "job-a",
+            Some(300),
+            Some(900),
+            None,
+            22_000,
+            |_, _| true,
+        )
+        .unwrap();
+        assert!(
+            y.claim_phone(
+                "pixel",
+                "job-a",
+                Some(301),
+                Some(901),
+                None,
+                23_000,
+                |_, _| true
+            )
+            .is_err()
+        );
+
+        // Unconfigured phone unplugged can still be force-released by name/serial (S5).
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![],
+            ..Default::default()
+        });
+        let orphaned = y.release_phone("pixel", None, None, true).unwrap();
+        assert!(orphaned.removed);
+        assert!(y.phone_leases().is_empty());
+
+        // Borrowing a manual TTL lease with `phone run` (no --ttl) preserves its TTL (N1).
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![Phone {
+                id: "phone:p8".into(),
+                name: "Pixel 8".into(),
+                serial: "P8SER".into(),
+                state: PhoneState::Ready,
+                reachable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (ttl_claim, _) = y
+            .claim_phone("Pixel 8", "job-a", None, None, Some(600), 30_000, |_, _| {
+                true
+            })
+            .unwrap();
+        assert_eq!(
+            ttl_claim.locked_by.as_ref().unwrap().expires_ms,
+            Some(630_000)
+        );
+        let (ttl_borrow, b2_created) = y
+            .claim_phone(
+                "Pixel 8",
+                "job-a",
+                Some(400),
+                Some(1_000),
+                None,
+                31_000,
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(!b2_created);
+        assert_eq!(
+            ttl_borrow.locked_by.as_ref().unwrap().expires_ms,
+            Some(630_000)
+        );
+        assert_eq!(ttl_borrow.locked_by.as_ref().unwrap().pid, None);
+
+        // Exact lease match beats substring match on a connected phone (N2).
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![Phone {
+                id: "phone:p8pro".into(),
+                name: "Pixel 8 Pro".into(),
+                serial: "P8PROSER".into(),
+                state: PhoneState::Ready,
+                reachable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let err_unheld = y
+            .release_phone("Pixel 8 Pro", Some("job-a"), None, false)
+            .unwrap_err();
+        assert!(err_unheld.contains("not held"), "{err_unheld}");
+        assert_eq!(y.phone_leases().len(), 1);
+        let rel = y
+            .release_phone("Pixel 8", Some("job-a"), None, false)
+            .unwrap();
+        assert!(rel.removed);
+        assert_eq!(rel.id, "phone:p8");
+        assert!(y.phone_leases().is_empty());
+
+        // Borrowed manual TTL lease expires on schedule.
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![Phone {
+                id: "phone:p8".into(),
+                name: "Pixel 8".into(),
+                serial: "P8SER".into(),
+                state: PhoneState::Ready,
+                reachable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        y.claim_phone("Pixel 8", "job-a", None, None, Some(10), 40_000, |_, _| {
+            true
+        })
+        .unwrap();
+        y.claim_phone(
+            "Pixel 8",
+            "job-a",
+            Some(401),
+            Some(1_001),
+            None,
+            41_000,
+            |_, _| true,
+        )
+        .unwrap();
+        assert!(y.reap_phone_leases(50_000, |_, _| true));
+        assert!(y.phone_leases().is_empty());
+
+        // R1: lease migrates when an unprobed ip:port phone learns its hardware serial,
+        // blocks a second claim on the new id, and still releases by the old id/token.
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![Phone {
+                id: "phone:192.168.1.5:5555".into(),
+                name: "192.168.1.5:5555".into(),
+                serial: "192.168.1.5:5555".into(),
+                hardware_serial: None,
+                state: PhoneState::Ready,
+                reachable: true,
+                transport: PhoneTransport::Wireless,
+                endpoint: Some("192.168.1.5:5555".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (claimed, _) = y
+            .claim_phone(
+                "192.168.1.5:5555",
+                "agent-a",
+                Some(500),
+                Some(2_000),
+                None,
+                60_000,
+                |_, _| true,
+            )
+            .unwrap();
+        let tok_mig = claimed.locked_by.as_ref().unwrap().token;
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![Phone {
+                id: "phone:aaa".into(),
+                name: "Phone A".into(),
+                serial: "192.168.1.5:5555".into(),
+                hardware_serial: Some("AAA".into()),
+                state: PhoneState::Ready,
+                reachable: true,
+                transport: PhoneTransport::Wireless,
+                endpoint: Some("192.168.1.5:5555".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            y.phones().phones[0].locked_by.as_ref().unwrap().holder,
+            "agent-a"
+        );
+        let err_b = y
+            .claim_phone(
+                "phone:aaa",
+                "agent-b",
+                Some(501),
+                Some(2_001),
+                None,
+                61_000,
+                |_, _| true,
+            )
+            .unwrap_err();
+        assert!(err_b.contains("agent-a"), "{err_b}");
+        // Release using old id with token (LeaseGuard path) works.
+        y.release_phone(
+            "phone:192.168.1.5:5555",
+            Some("agent-a"),
+            Some(tok_mig),
+            false,
+        )
+        .unwrap();
+        assert!(y.phone_leases().is_empty());
+
+        // Release using old id without token also works via phone_lease_aliases.
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![Phone {
+                id: "phone:192.168.1.5:5555".into(),
+                name: "192.168.1.5:5555".into(),
+                serial: "192.168.1.5:5555".into(),
+                hardware_serial: None,
+                state: PhoneState::Ready,
+                reachable: true,
+                transport: PhoneTransport::Wireless,
+                endpoint: Some("192.168.1.5:5555".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        y.claim_phone(
+            "192.168.1.5:5555",
+            "agent-a",
+            None,
+            None,
+            Some(60),
+            62_000,
+            |_, _| true,
+        )
+        .unwrap();
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![Phone {
+                id: "phone:aaa".into(),
+                name: "Phone A".into(),
+                serial: "192.168.1.5:5555".into(),
+                hardware_serial: Some("AAA".into()),
+                state: PhoneState::Ready,
+                reachable: true,
+                transport: PhoneTransport::Wireless,
+                endpoint: Some("192.168.1.5:5555".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        y.release_phone("phone:192.168.1.5:5555", Some("agent-a"), None, false)
+            .unwrap();
+        assert!(y.phone_leases().is_empty());
+
+        // DHCP reuse (different known hardware serial on same IP) never migrates a lease.
+        y.claim_phone(
+            "phone:aaa",
+            "agent-a",
+            None,
+            None,
+            Some(60),
+            63_000,
+            |_, _| true,
+        )
+        .unwrap();
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![Phone {
+                id: "phone:bbb".into(),
+                name: "Phone B".into(),
+                serial: "192.168.1.5:5555".into(),
+                hardware_serial: Some("BBB".into()),
+                state: PhoneState::Ready,
+                reachable: true,
+                transport: PhoneTransport::Wireless,
+                endpoint: Some("192.168.1.5:5555".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(y.phones().phones[0].locked_by.is_none());
+        assert!(y.phone_leases().contains_key("phone:aaa"));
+        y.release_phone("phone:aaa", None, None, true).unwrap();
+
+        // If the new id already has a lease, migration keeps the new id's lease intact.
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![
+                Phone {
+                    id: "phone:192.168.1.6:5555".into(),
+                    name: "192.168.1.6:5555".into(),
+                    serial: "192.168.1.6:5555".into(),
+                    hardware_serial: None,
+                    state: PhoneState::Ready,
+                    reachable: true,
+                    endpoint: Some("192.168.1.6:5555".into()),
+                    ..Default::default()
+                },
+                Phone {
+                    id: "phone:ccc".into(),
+                    name: "Phone C".into(),
+                    serial: "CCC".into(),
+                    hardware_serial: Some("CCC".into()),
+                    state: PhoneState::Ready,
+                    reachable: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        y.claim_phone(
+            "phone:192.168.1.6:5555",
+            "agent-old",
+            None,
+            None,
+            None,
+            64_000,
+            |_, _| true,
+        )
+        .unwrap();
+        y.claim_phone(
+            "phone:ccc",
+            "agent-new",
+            None,
+            None,
+            None,
+            65_000,
+            |_, _| true,
+        )
+        .unwrap();
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![Phone {
+                id: "phone:ccc".into(),
+                name: "Phone C".into(),
+                serial: "CCC".into(),
+                hardware_serial: Some("CCC".into()),
+                state: PhoneState::Ready,
+                reachable: true,
+                endpoint: Some("192.168.1.6:5555".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            y.phone_leases().get("phone:ccc").unwrap().holder,
+            "agent-new"
+        );
+        y.release_phone("phone:ccc", None, None, true).unwrap();
+        y.release_phone("phone:192.168.1.6:5555", None, None, true)
+            .unwrap();
+
+        // R5: connected phone at a reused address wins over a stale lease serial.
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![Phone {
+                id: "phone:aaa".into(),
+                name: "Phone A".into(),
+                serial: "192.168.1.5:5555".into(),
+                hardware_serial: Some("AAA".into()),
+                state: PhoneState::Ready,
+                reachable: true,
+                transport: PhoneTransport::Wireless,
+                endpoint: Some("192.168.1.5:5555".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        y.claim_phone("phone:aaa", "a", None, None, None, 66_000, |_, _| true)
+            .unwrap();
+        y.set_phones(PhonesState {
+            enabled: true,
+            phones: vec![
+                Phone {
+                    id: "phone:aaa".into(),
+                    name: "Phone A".into(),
+                    serial: "AAA".into(),
+                    hardware_serial: Some("AAA".into()),
+                    state: PhoneState::Ready,
+                    reachable: true,
+                    transport: PhoneTransport::Usb,
+                    ..Default::default()
+                },
+                Phone {
+                    id: "phone:bbb".into(),
+                    name: "Phone B".into(),
+                    serial: "192.168.1.5:5555".into(),
+                    hardware_serial: Some("BBB".into()),
+                    state: PhoneState::Ready,
+                    reachable: true,
+                    transport: PhoneTransport::Wireless,
+                    endpoint: Some("192.168.1.5:5555".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        // If B is unleased, releasing the reused address reports "not held" and keeps A.
+        let err_r5 = y
+            .release_phone("192.168.1.5:5555", Some("a"), None, false)
+            .unwrap_err();
+        assert!(err_r5.contains("not held"), "{err_r5}");
+        assert!(y.phone_leases().contains_key("phone:aaa"));
+        // If B is leased, releasing the reused address releases B cleanly.
+        y.claim_phone("phone:bbb", "b", None, None, None, 67_000, |_, _| true)
+            .unwrap();
+        let rel_b = y
+            .release_phone("192.168.1.5:5555", Some("b"), None, false)
+            .unwrap();
+        assert_eq!(rel_b.id, "phone:bbb");
+        assert!(y.phone_leases().contains_key("phone:aaa"));
+        y.release_phone("phone:aaa", Some("a"), None, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn lease_follows_phone_across_address_only_gaps_blips_and_folds() {
+        use crate::config::PhoneConfig;
+        use crate::phones::{
+            DeviceProbe, MdnsService, PhoneState, PhonesState, RawAdbDevice, merge_phones,
+        };
+
+        struct Harness {
+            y: Yard,
+            cfg: Vec<PhoneConfig>,
+            known: BTreeMap<String, String>,
+            t: u64,
+        }
+        impl Harness {
+            fn new(cfg: Vec<PhoneConfig>) -> Self {
+                Self {
+                    y: Yard::new(Config::default()),
+                    cfg,
+                    known: BTreeMap::new(),
+                    t: 1_000,
+                }
+            }
+            fn poll(&mut self, rows: &[(&str, PhoneState, Option<&str>)], mdns: &[(&str, &str)]) {
+                self.t += 15_000;
+                let raw: Vec<_> = rows
+                    .iter()
+                    .map(|r| RawAdbDevice {
+                        serial: r.0.into(),
+                        state: r.1,
+                        model: Some("Pixel 10".into()),
+                        ..Default::default()
+                    })
+                    .collect();
+                let probes = rows
+                    .iter()
+                    .filter_map(|r| {
+                        r.2.map(|s| {
+                            (
+                                r.0.to_string(),
+                                DeviceProbe {
+                                    serialno: Some(s.into()),
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                    })
+                    .collect();
+                let mdns: Vec<_> = mdns
+                    .iter()
+                    .map(|m| MdnsService {
+                        instance: m.0.into(),
+                        reg_type: "_adb-tls-connect._tcp".into(),
+                        endpoint: m.1.into(),
+                    })
+                    .collect();
+                let prev = self.y.phones().phones.clone();
+                let leases = self.y.phone_leases().clone();
+                let phones = merge_phones(
+                    &self.cfg,
+                    &raw,
+                    &mdns,
+                    &probes,
+                    &leases,
+                    &prev,
+                    &mut self.known,
+                    self.t,
+                );
+                self.y.set_phones(PhonesState {
+                    enabled: true,
+                    phones,
+                    ..Default::default()
+                });
+            }
+            fn failed_listing(&mut self) {
+                let prev = self.y.phones().phones.clone();
+                let leases = self.y.phone_leases().clone();
+                let phones = merge_phones(
+                    &self.cfg,
+                    &[],
+                    &[],
+                    &BTreeMap::new(),
+                    &leases,
+                    &prev,
+                    &mut BTreeMap::new(),
+                    self.t,
+                );
+                self.y.set_phones(PhonesState {
+                    enabled: true,
+                    phones,
+                    ..Default::default()
+                });
+            }
+            fn claim(
+                &mut self,
+                q: &str,
+                who: &str,
+            ) -> Result<(crate::phones::Phone, bool), String> {
+                self.y
+                    .claim_phone(q, who, None, None, None, self.t, |_, _| true)
+            }
+        }
+
+        let addr_cfg = || {
+            vec![PhoneConfig {
+                name: "Pixel".into(),
+                address: Some("10.0.0.5".into()),
+                ..Default::default()
+            }]
+        };
+
+        // T1a: address-only [[phone]] moving from Wi-Fi to USB keeps its lease
+        // even when addressed by its configured name (U1).
+        let mut h = Harness::new(addr_cfg());
+        h.poll(&[("10.0.0.5:5555", PhoneState::Ready, Some("HW1"))], &[]);
+        h.claim("pixel", "a").unwrap();
+        h.poll(&[("HW1", PhoneState::Ready, Some("HW1"))], &[]);
+        assert!(h.claim("HW1", "b").is_err());
+        assert!(h.claim("Pixel", "b").is_err());
+        let (renewed, renewed_created) = h.claim("Pixel", "a").unwrap();
+        assert!(!renewed_created);
+        assert_eq!(renewed.id, "phone:hw1");
+        assert_eq!(h.y.phone_leases().len(), 1);
+        // Back to Wi-Fi moves lease back to phone:pixel.
+        h.poll(&[("10.0.0.5:5555", PhoneState::Ready, Some("HW1"))], &[]);
+        assert!(h.y.phone_leases().contains_key("phone:pixel"));
+        assert_eq!(h.y.phone_leases().len(), 1);
+        // Back to USB then unplugged completely: Pixel still blocks b and lets a release.
+        h.poll(&[("HW1", PhoneState::Ready, Some("HW1"))], &[]);
+        h.poll(&[], &[]);
+        assert!(h.claim("Pixel", "b").is_err());
+        h.y.release_phone("Pixel", Some("a"), None, false).unwrap();
+        assert!(h.y.phone_leases().is_empty());
+
+        // T1b: address-only [[phone]] bouncing USB -> Wi-Fi -> USB keeps its lease
+        // without leaving self-aliases.
+        let mut h = Harness::new(addr_cfg());
+        h.poll(&[("HW1", PhoneState::Ready, Some("HW1"))], &[]);
+        h.claim("HW1", "a").unwrap();
+        h.poll(&[("10.0.0.5:5555", PhoneState::Ready, Some("HW1"))], &[]);
+        h.poll(&[("HW1", PhoneState::Ready, Some("HW1"))], &[]);
+        assert!(h.claim("HW1", "b").is_err());
+        assert!(
+            h.y.phone_lease_aliases
+                .get("phone:hw1")
+                .is_none_or(|al| !al.iter().any(|a| a.eq_ignore_ascii_case("phone:hw1")))
+        );
+
+        // T2: failed listing before an unprobed ip:port phone learns its serial.
+        let mut h = Harness::new(vec![]);
+        h.poll(&[("10.0.0.5:5555", PhoneState::Ready, None)], &[]);
+        h.claim("10.0.0.5:5555", "a").unwrap();
+        h.failed_listing();
+        h.poll(&[("10.0.0.5:5555", PhoneState::Ready, Some("HW1"))], &[]);
+        assert!(h.claim("10.0.0.5:5555", "b").is_err());
+
+        // T3: brief absence followed by unprobed return blocks duplicate claim;
+        // once a fresh probe reports HW2 (DHCP reuse), claiming HW2 succeeds.
+        let mut h = Harness::new(vec![]);
+        h.poll(&[("10.0.0.5:5555", PhoneState::Ready, Some("HW1"))], &[]);
+        h.claim("10.0.0.5:5555", "a").unwrap();
+        h.poll(&[], &[]);
+        h.poll(&[("10.0.0.5:5555", PhoneState::Ready, None)], &[]);
+        assert!(h.claim("10.0.0.5:5555", "b").is_err());
+        h.poll(&[("10.0.0.5:5555", PhoneState::Ready, Some("HW2"))], &[]);
+        assert!(h.claim("HW2", "b").is_ok());
+
+        // T4: mDNS TLS row + unprobed ip:5555 row folding together still migrates lease.
+        let mut h = Harness::new(vec![]);
+        let tls = "adb-HW1-abc._adb-tls-connect._tcp";
+        let m = [("adb-HW1-abc", "10.0.0.5:41111")];
+        h.poll(
+            &[
+                (tls, PhoneState::Ready, Some("HW1")),
+                ("10.0.0.5:5555", PhoneState::Ready, None),
+            ],
+            &m,
+        );
+        h.claim("10.0.0.5:5555", "a").unwrap();
+        h.poll(
+            &[
+                (tls, PhoneState::Ready, Some("HW1")),
+                ("10.0.0.5:5555", PhoneState::Ready, Some("HW1")),
+            ],
+            &m,
+        );
+        assert!(h.claim("HW1", "b").is_err());
     }
 }

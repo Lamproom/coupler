@@ -22,6 +22,9 @@ pub enum SubKind {
     /// The public volume JSON, one line per volume that changed
     /// (`coupler watch --json --kind volume`).
     WatchVolumes,
+    /// The public phone JSON, one line per phone that changed
+    /// (`coupler watch --json --kind phone`).
+    WatchPhones,
 }
 
 /// Which lamp a bar subscription prints.
@@ -249,6 +252,36 @@ pub enum Request {
     SaveCameraPreset {
         preset: crate::config::CameraPreset,
     },
+    /// Triggers an immediate Android phone reachability refresh.
+    PhoneRefresh,
+    /// Opens `scrcpy` for one reachable Android phone.
+    PhoneMirror {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Session>,
+    },
+    /// Kills whichever `adb` owns port 5037 and starts the preferred SDK `adb`.
+    PhoneRestartAdb,
+    /// Acquires (or renews for the same holder+pid) an exclusive lease on a phone.
+    PhoneClaim {
+        target: String,
+        holder: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
+    /// Releases an exclusive lease on a phone.
+    PhoneRelease {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<u64>,
+        #[serde(default)]
+        force: bool,
+    },
     /// Stops the daemon, for `coupler restart`.
     Quit,
 }
@@ -315,6 +348,12 @@ pub struct Reply {
     /// Canonical volume id resolved by `Request::DriveEject`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_id: Option<String>,
+    /// Phone returned by `Request::PhoneClaim` or `Request::PhoneRelease`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<crate::phones::Phone>,
+    /// True when `Request::PhoneClaim` created a new lease instead of renewing/borrowing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lease_created: bool,
 }
 
 impl Reply {
@@ -390,6 +429,10 @@ impl Request {
             Request::DriveUnlock { .. } => Duration::from_secs(125),
             Request::DriveMount { .. } | Request::DriveLock { .. } => Duration::from_secs(30),
             Request::Scene { .. } => Duration::from_secs(20),
+            Request::PhoneRefresh | Request::PhoneRestartAdb => Duration::from_secs(20),
+            Request::PhoneMirror { .. }
+            | Request::PhoneClaim { .. }
+            | Request::PhoneRelease { .. } => Duration::from_secs(12),
             Request::Mat { .. }
             | Request::Camera { .. }
             | Request::SaveScene { .. }

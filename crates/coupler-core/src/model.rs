@@ -335,6 +335,10 @@ pub struct PublicStatus {
     pub flushing_drives: usize,
     /// The drives lamp's color (added in 0.7).
     pub drives_level: Level,
+    /// Tracked Android phones (added in 0.10). Omitted when empty to keep
+    /// existing consumers' output compact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phones: Vec<crate::phones::Phone>,
 }
 
 /// The key lights in [`PublicStatus`].
@@ -501,6 +505,9 @@ pub struct Snapshot {
     /// Active follow triggers (`logbook.*`, `layover.*`, `broker.asking`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_triggers: Vec<String>,
+    /// Android phone reachability, adb server status, and active leases.
+    #[serde(default)]
+    pub phones: crate::phones::PhonesState,
 }
 
 /// Progress stage of an in-flight pairing operation.
@@ -652,6 +659,7 @@ impl Snapshot {
             drives: self.volumes.iter().map(|v| v.public()).collect(),
             flushing_drives: self.flushing_drives(),
             drives_level: self.drives_state().level(),
+            phones: self.phones.phones.clone(),
         }
     }
 
