@@ -106,8 +106,20 @@ fn read(fd: &OwnedFd, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
 /// How soon to ask again to confirm a reading that changed.
 const CONFIRM: Duration = Duration::from_millis(150);
 
-/// Follows one base station until it is unplugged (or cannot be read).
-fn follow(d: &Shared, node: &Path, name: &str, every: Duration) -> io::Result<()> {
+/// How many asks in a row may go unanswered before the last reading no
+/// longer counts.
+const SILENT_ASKS: u32 = 3;
+
+/// `[headset] enabled` and `poll_seconds`, as the config has them now.
+fn settings(d: &Shared) -> (bool, Duration) {
+    let st = d.lock();
+    let h = &st.yard.config().headset;
+    (h.enabled, Duration::from_secs(h.poll_seconds.max(1) as u64))
+}
+
+/// Follows one base station until it is unplugged (or cannot be read), or
+/// the config turns the headset off.
+fn follow(d: &Shared, node: &Path, name: &str) -> io::Result<()> {
     let fd = open(node)?;
     update(d, |y| y.base_station(Some(name)));
     eprintln!(
@@ -117,8 +129,21 @@ fn follow(d: &Shared, node: &Path, name: &str, every: Duration) -> io::Result<()
     let mut believed: Option<Reading> = None;
     let mut candidate: Option<Reading> = None;
     let mut next_ask = Instant::now();
+    let mut heard = Instant::now();
     loop {
         let now = Instant::now();
+        let (enabled, every) = settings(d);
+        if !enabled {
+            return Ok(());
+        }
+        // The base is plugged in but says nothing: whatever it said last
+        // could be hours old.
+        if believed.is_some() && now.duration_since(heard) > every * SILENT_ASKS + CONFIRM {
+            eprintln!("coupler: the {name} base station stopped answering");
+            believed = None;
+            candidate = None;
+            update(d, |y| y.headset_silent());
+        }
         if now >= next_ask {
             ask(&fd)?;
             next_ask = now + every;
@@ -132,6 +157,7 @@ fn follow(d: &Shared, node: &Path, name: &str, every: Duration) -> io::Result<()
             next_ask = Instant::now();
             continue;
         };
+        heard = Instant::now();
         // Another program's ask counts as ours.
         next_ask = next_ask.max(Instant::now() + every);
         if believed == Some(r) {
@@ -152,14 +178,6 @@ fn follow(d: &Shared, node: &Path, name: &str, every: Duration) -> io::Result<()
 }
 
 pub fn run(d: Shared) {
-    let (enabled, every) = {
-        let st = d.lock();
-        let h = &st.yard.config().headset;
-        (h.enabled, Duration::from_secs(h.poll_seconds.max(1) as u64))
-    };
-    if !enabled {
-        return;
-    }
     let sys = Path::new("/sys/class/hidraw");
     let ino = Inotify::new().ok();
     if let Some(i) = &ino {
@@ -167,10 +185,15 @@ pub fn run(d: Shared) {
     }
     let mut was_present = false;
     loop {
+        let seen = d.follow.generation();
+        if !settings(&d).0 {
+            d.follow.wait_changed(seen);
+            continue;
+        }
         match find(sys) {
             Some((node, name)) => {
                 was_present = true;
-                if let Err(e) = follow(&d, &node, name, every) {
+                if let Err(e) = follow(&d, &node, name) {
                     eprintln!("coupler: {}: {e}", node.display());
                 }
                 update(&d, |y| y.base_station(None));

@@ -115,6 +115,11 @@ address is a config key rather than a name match: the base and BlueZ may
 name it differently, and a second headset of the same model must not fold
 in.
 
+A base that stops answering (three asks in a row) says nothing about the
+headset: it is listed as not connected, without a battery, until a report
+comes. `[headset]` applies as soon as the config is saved; with
+`enabled = false` nothing is read or asked.
+
 No base station: the reader waits on inotify for `/dev` and starts when
 one appears. A read error (the base unplugged) closes the node and goes
 back to waiting. The headset is listed as `hid:1038:12e0` once a base has
