@@ -20,7 +20,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub const SYS: &str = "/sys/class/hidraw";
-const KEEPALIVE: Duration = Duration::from_secs(30);
+const KEEPALIVE: Duration = Duration::from_secs(20);
 const REPLY_WAIT: Duration = Duration::from_millis(250);
 
 pub enum Cmd {
@@ -122,44 +122,61 @@ fn response_error_byte(resp: &[u8], expected_op: u8) -> u8 {
 
 fn init_device(fd: &OwnedFd) -> io::Result<u8> {
     drain_replies(fd);
-    let mut light_ctrl = LIGHT_CTRL_PRIMARY;
+    let _ = xfer(fd, &mm700::pkt_stop_tx(0))?;
+    if let Some(resp) = xfer(fd, &mm700::pkt_set_render_mode(RENDER_MODE_SW))? {
+        let err = response_error_byte(&resp, mm700::OP_SET);
+        if err > 0 {
+            eprintln!("coupler: mm700 set software mode returned 0x{err:02x}");
+        }
+    }
+    let mut light_ctrl = LIGHT_CTRL_FALLBACK;
     if let Some(resp) = xfer(fd, &mm700::pkt_start_tx(0, light_ctrl))? {
         let err = response_error_byte(&resp, mm700::OP_START_TX);
         if err > 0 {
             eprintln!(
-                "coupler: mm700 ctrl 0x{light_ctrl:02x} returned 0x{err:02x}, falling back to 0x{LIGHT_CTRL_FALLBACK:02x}"
+                "coupler: mm700 activate ctrl 0x{light_ctrl:02x} returned 0x{err:02x}, trying 0x{LIGHT_CTRL_PRIMARY:02x}"
             );
-            light_ctrl = LIGHT_CTRL_FALLBACK;
-            let _ = xfer(fd, &mm700::pkt_start_tx(0, light_ctrl))?;
+            light_ctrl = LIGHT_CTRL_PRIMARY;
+            if let Some(resp2) = xfer(fd, &mm700::pkt_start_tx(0, light_ctrl))? {
+                let err2 = response_error_byte(&resp2, mm700::OP_START_TX);
+                if err2 > 0 {
+                    eprintln!(
+                        "coupler: mm700 activate ctrl 0x{light_ctrl:02x} returned 0x{err2:02x}"
+                    );
+                }
+            }
         }
     }
-    let _ = xfer(fd, &mm700::pkt_stop_tx(0))?;
-    let _ = xfer(fd, &mm700::pkt_set_render_mode(RENDER_MODE_SW))?;
-    let _ = xfer(fd, &mm700::pkt_get_light_ctrl())?;
     Ok(light_ctrl)
 }
 
-fn send_frame(fd: &OwnedFd, light_ctrl: u8, zones: mm700::ZoneColors) -> io::Result<()> {
-    if let Some(resp) = xfer(fd, &mm700::pkt_start_tx(1, light_ctrl))? {
-        let err = response_error_byte(&resp, mm700::OP_START_TX);
-        if err > 0 {
-            eprintln!("coupler: mm700 frame start_tx returned 0x{err:02x}");
-        }
-    }
+fn send_frame(fd: &OwnedFd, zones: mm700::ZoneColors) -> io::Result<u8> {
     if let Some(resp) = xfer(fd, &mm700::pkt_frame(zones))? {
         let err = response_error_byte(&resp, mm700::OP_BLK_W1);
         if err > 0 {
-            eprintln!("coupler: mm700 frame write returned 0x{err:02x}");
+            eprintln!(
+                "coupler: mm700 frame write returned 0x{err:02x} (reply {:02x?})",
+                &resp[..resp.len().min(8)]
+            );
+        }
+        return Ok(err);
+    }
+    Ok(0)
+}
+
+fn send_keepalive(fd: &OwnedFd) -> io::Result<()> {
+    if let Some(resp) = xfer(fd, &mm700::pkt_keepalive())? {
+        let err = response_error_byte(&resp, mm700::OP_KEEPALIVE);
+        if err > 0 {
+            eprintln!("coupler: mm700 keepalive returned 0x{err:02x}");
         }
     }
-    let _ = xfer(fd, &mm700::pkt_stop_tx(0))?;
     Ok(())
 }
 
 struct LiveMat {
     fd: OwnedFd,
     node: PathBuf,
-    light_ctrl: u8,
     last_keepalive: Instant,
     last_sent: Option<mm700::ZoneColors>,
 }
@@ -238,7 +255,6 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
                                 live = Some(LiveMat {
                                     fd,
                                     node,
-                                    light_ctrl,
                                     last_keepalive: Instant::now() - KEEPALIVE,
                                     last_sent: None,
                                 });
@@ -321,30 +337,48 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
         }
 
         if let Some(m) = live.as_mut() {
-            let need_send = m.last_sent != Some(scaled) || m.last_keepalive.elapsed() >= KEEPALIVE;
-            if need_send {
-                match send_frame(&m.fd, m.light_ctrl, scaled) {
-                    Ok(()) => {
-                        m.last_sent = Some(scaled);
-                        m.last_keepalive = Instant::now();
+            let need_frame = m.last_sent != Some(scaled);
+            let need_keepalive = m.last_keepalive.elapsed() >= KEEPALIVE;
+            if need_frame || need_keepalive {
+                let mut drop_live = false;
+                if need_keepalive && let Err(e) = send_keepalive(&m.fd) {
+                    eprintln!("coupler: mm700 {} disconnected: {e}", m.node.display());
+                    drop_live = true;
+                }
+                if !drop_live {
+                    let was_first = m.last_sent.is_none();
+                    match send_frame(&m.fd, scaled) {
+                        Ok(0) => {
+                            if was_first {
+                                eprintln!("coupler: mm700 applied initial color frame");
+                            }
+                            m.last_sent = Some(scaled);
+                            m.last_keepalive = Instant::now();
+                        }
+                        Ok(_) => {
+                            drop_live = true;
+                        }
+                        Err(e) => {
+                            eprintln!("coupler: mm700 {} disconnected: {e}", m.node.display());
+                            drop_live = true;
+                        }
                     }
-                    Err(e) => {
-                        eprintln!("coupler: mm700 {} disconnected: {e}", m.node.display());
-                        live = None;
-                        next_probe = Instant::now() + Duration::from_secs(2);
-                        scaled = publish(
-                            &d,
-                            MatContext {
-                                cfg: &cfg,
-                                triggers: &triggers,
-                                ovr,
-                                brightness,
-                                present: false,
-                                name,
-                                permission_error: None,
-                            },
-                        );
-                    }
+                }
+                if drop_live {
+                    live = None;
+                    next_probe = Instant::now() + Duration::from_secs(2);
+                    scaled = publish(
+                        &d,
+                        MatContext {
+                            cfg: &cfg,
+                            triggers: &triggers,
+                            ovr,
+                            brightness,
+                            present: false,
+                            name,
+                            permission_error: None,
+                        },
+                    );
                 }
             }
         }

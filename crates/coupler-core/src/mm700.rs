@@ -34,6 +34,7 @@ pub const OP_GET: u8 = 0x02;
 pub const OP_STOP_TX: u8 = 0x05;
 pub const OP_BLK_W1: u8 = 0x06;
 pub const OP_START_TX: u8 = 0x0d;
+pub const OP_KEEPALIVE: u8 = 0x12;
 
 pub const REG_RENDER_MODE: u8 = 0x03;
 pub const RENDER_MODE_HW: u8 = 0x01;
@@ -167,15 +168,23 @@ pub fn pkt_get_light_ctrl() -> [u8; PACKET_SIZE] {
     b
 }
 
-/// Single-block frame write containing all three MM700 zones in planar RGB order.
+/// Single-block frame write to persistent handle 0 containing all three MM700 zones in planar RGB order.
 pub fn pkt_frame(zones: ZoneColors) -> [u8; PACKET_SIZE] {
     let mut b = [0u8; PACKET_SIZE];
     b[1] = CMD_WRITE;
     b[2] = OP_BLK_W1;
-    b[3] = 0x01;
+    b[3] = 0x00;
     b[4] = 9;
     b[5] = 0x00;
     b[8..17].copy_from_slice(&zones.planar_rgb());
+    b
+}
+
+/// Keepalive packet (`0x12`) sent every 20 seconds to keep the MM700 in software mode.
+pub fn pkt_keepalive() -> [u8; PACKET_SIZE] {
+    let mut b = [0u8; PACKET_SIZE];
+    b[1] = CMD_WRITE;
+    b[2] = OP_KEEPALIVE;
     b
 }
 
@@ -388,9 +397,13 @@ mod tests {
             logo: Rgb::new(7, 8, 9),
         };
         let f = pkt_frame(zones);
-        assert_eq!(&f[..8], &[0x00, 0x08, 0x06, 0x01, 9, 0, 0, 0]);
+        assert_eq!(&f[..8], &[0x00, 0x08, 0x06, 0x00, 9, 0, 0, 0]);
         assert_eq!(&f[8..17], &[1, 4, 7, 2, 5, 8, 3, 6, 9]);
         assert!(f[17..].iter().all(|&b| b == 0));
+
+        let ka = pkt_keepalive();
+        assert_eq!(&ka[..4], &[0x00, 0x08, 0x12, 0x00]);
+        assert!(ka[4..].iter().all(|&b| b == 0));
 
         let stop = pkt_stop_tx(0);
         assert_eq!(&stop[..5], &[0x00, 0x08, 0x05, 0x01, 0x00]);
