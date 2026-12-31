@@ -357,7 +357,8 @@ mireds = 312     # 3200K
 Each light takes the level its role names in a preset (`key`, `fill` or
 `back`) and the preset's color temperature. Coupler talks to Elgato Key
 Lights over their local HTTP API on port 9123, at fixed addresses, so give
-them DHCP reservations.
+them DHCP reservations. For V4L2 cameras, `[camera] default_preset`
+optionally names a `[[camera_preset]]` entry.
 
 ## Android phones
 

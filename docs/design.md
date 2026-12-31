@@ -212,7 +212,8 @@ hardware rainbow.
 `v4l2-ctl --list-ctrls-menus` (preferring Cam Link 4K `0fd9:0066` and
 skipping metadata nodes with zero controls). Presets (`[[camera_preset]]`)
 and direct edits apply via `v4l2-ctl --set-ctrl` off the lock and re-read
-the hardware to confirm.
+the hardware to confirm. An optional `[camera] default_preset` names a
+`[[camera_preset]]` entry.
 
 `scenes.rs` runs declarative `[[scene]]` entries from `config.toml` or an
 optional sibling `rig.toml` across Coupler (`lights`, `mat`, `camera`,
