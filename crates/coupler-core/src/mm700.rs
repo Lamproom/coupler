@@ -137,13 +137,13 @@ pub fn pkt_start_tx(tx_id: u8, light_ctrl: u8) -> [u8; PACKET_SIZE] {
     b
 }
 
-/// End a lighting transaction.
-pub fn pkt_stop_tx(tx_id: u8) -> [u8; PACKET_SIZE] {
+/// End a lighting transaction (`opt` = 0).
+pub fn pkt_stop_tx(opt: u8) -> [u8; PACKET_SIZE] {
     let mut b = [0u8; PACKET_SIZE];
     b[1] = CMD_WRITE;
     b[2] = OP_STOP_TX;
-    b[3] = tx_id;
-    b[4] = 0x00;
+    b[3] = 0x01;
+    b[4] = opt;
     b
 }
 
@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(&f[8..17], &[1, 4, 7, 2, 5, 8, 3, 6, 9]);
         assert!(f[17..].iter().all(|&b| b == 0));
 
-        let stop = pkt_stop_tx(1);
+        let stop = pkt_stop_tx(0);
         assert_eq!(&stop[..5], &[0x00, 0x08, 0x05, 0x01, 0x00]);
     }
 

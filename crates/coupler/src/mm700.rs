@@ -99,11 +99,21 @@ fn xfer(fd: &OwnedFd, pkt: &[u8; PACKET_SIZE]) -> io::Result<Option<Vec<u8>>> {
     read_reply(fd, REPLY_WAIT)
 }
 
-fn response_error_byte(resp: &[u8]) -> u8 {
-    // Unnumbered hidraw responses may omit report id 0x00, shifting offsets by 1.
-    if resp.first() == Some(&0x00) && resp.len() > 3 {
+fn drain_replies(fd: &OwnedFd) {
+    for _ in 0..8 {
+        match read_reply(fd, Duration::ZERO) {
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+}
+
+fn response_error_byte(resp: &[u8], expected_op: u8) -> u8 {
+    if resp.len() >= 3 && resp[0] == 0x00 && resp[1] == expected_op {
+        resp[2]
+    } else if resp.len() >= 4 && resp[0] == 0x00 && resp[1] == 0x00 && resp[2] == expected_op {
         resp[3]
-    } else if resp.len() > 2 {
+    } else if resp.len() >= 3 {
         resp[2]
     } else {
         0
@@ -111,12 +121,17 @@ fn response_error_byte(resp: &[u8]) -> u8 {
 }
 
 fn init_device(fd: &OwnedFd) -> io::Result<u8> {
+    drain_replies(fd);
     let mut light_ctrl = LIGHT_CTRL_PRIMARY;
-    if let Some(resp) = xfer(fd, &mm700::pkt_start_tx(0, light_ctrl))?
-        && response_error_byte(&resp) > 0
-    {
-        light_ctrl = LIGHT_CTRL_FALLBACK;
-        let _ = xfer(fd, &mm700::pkt_start_tx(0, light_ctrl))?;
+    if let Some(resp) = xfer(fd, &mm700::pkt_start_tx(0, light_ctrl))? {
+        let err = response_error_byte(&resp, mm700::OP_START_TX);
+        if err > 0 {
+            eprintln!(
+                "coupler: mm700 ctrl 0x{light_ctrl:02x} returned 0x{err:02x}, falling back to 0x{LIGHT_CTRL_FALLBACK:02x}"
+            );
+            light_ctrl = LIGHT_CTRL_FALLBACK;
+            let _ = xfer(fd, &mm700::pkt_start_tx(0, light_ctrl))?;
+        }
     }
     let _ = xfer(fd, &mm700::pkt_stop_tx(0))?;
     let _ = xfer(fd, &mm700::pkt_set_render_mode(RENDER_MODE_SW))?;
@@ -125,9 +140,19 @@ fn init_device(fd: &OwnedFd) -> io::Result<u8> {
 }
 
 fn send_frame(fd: &OwnedFd, light_ctrl: u8, zones: mm700::ZoneColors) -> io::Result<()> {
-    let _ = xfer(fd, &mm700::pkt_start_tx(1, light_ctrl))?;
-    let _ = xfer(fd, &mm700::pkt_frame(zones))?;
-    let _ = xfer(fd, &mm700::pkt_stop_tx(1))?;
+    if let Some(resp) = xfer(fd, &mm700::pkt_start_tx(1, light_ctrl))? {
+        let err = response_error_byte(&resp, mm700::OP_START_TX);
+        if err > 0 {
+            eprintln!("coupler: mm700 frame start_tx returned 0x{err:02x}");
+        }
+    }
+    if let Some(resp) = xfer(fd, &mm700::pkt_frame(zones))? {
+        let err = response_error_byte(&resp, mm700::OP_BLK_W1);
+        if err > 0 {
+            eprintln!("coupler: mm700 frame write returned 0x{err:02x}");
+        }
+    }
+    let _ = xfer(fd, &mm700::pkt_stop_tx(0))?;
     Ok(())
 }
 
@@ -427,5 +452,30 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_unnumbered_and_numbered_status_bytes() {
+        // 64-byte unnumbered hidraw error reply: [0x00, opcode, status, ...]
+        let mut unnum_err = [0u8; 64];
+        unnum_err[1] = mm700::OP_START_TX;
+        unnum_err[2] = 0x05;
+        assert_eq!(response_error_byte(&unnum_err, mm700::OP_START_TX), 0x05);
+
+        // 64-byte unnumbered hidraw OK reply: [0x00, opcode, 0x00, ...]
+        let mut unnum_ok = [0u8; 64];
+        unnum_ok[1] = mm700::OP_START_TX;
+        assert_eq!(response_error_byte(&unnum_ok, mm700::OP_START_TX), 0x00);
+
+        // 65-byte numbered hidraw error reply: [0x00, 0x00, opcode, status, ...]
+        let mut num_err = [0u8; 65];
+        num_err[2] = mm700::OP_START_TX;
+        num_err[3] = 0x05;
+        assert_eq!(response_error_byte(&num_err, mm700::OP_START_TX), 0x05);
     }
 }
