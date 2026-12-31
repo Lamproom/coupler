@@ -37,7 +37,7 @@ file and the Elgato request helper, so every rule below has a test there.
 | BlueZ (`org.bluez`, system bus) | `GetManagedObjects` at start, then `InterfacesAdded`, `InterfacesRemoved` and `PropertiesChanged` under `/org/bluez` | Nothing while nothing changes |
 | UPower (`org.freedesktop.UPower`) | `EnumerateDevices` and `GetAll`, then `DeviceAdded`, `DeviceRemoved` and `PropertiesChanged` | Nothing while nothing changes |
 | Arctis Nova Pro base station | hidraw, `/dev/hidraw*` with HID id `0003:00001038:000012E0` (or `12E5`), interface `input4` | One status request every `[headset] poll_seconds` (2) |
-| Corsair MM700 RGB mat | hidraw, `/dev/hidraw*` with HID id `0003:00001B1C:00001B9B` (or `1BC9`), interface `input1` | Writes on change plus 30 s keepalive; waits on `/dev` inotify when absent |
+| Corsair MM700 RGB mat | hidraw, `/dev/hidraw*` with HID id `0003:00001B1C:00001B9B` (or `1BC9`), interface `input1` | Writes on change plus 20 s keepalive; waits on `/dev` inotify when absent |
 | Elgato Cam Link 4K (V4L2) | `v4l2-ctl` on `/dev/video*` (skips metadata nodes with 0 controls) | Read on start, change, and `/dev` hotplug |
 | Elgato Key Lights | HTTP, `GET` and `PUT /elgato/lights` on port 9123 | One request per light every `[lights] poll_seconds` (60), and right after any change Coupler makes |
 
@@ -198,9 +198,13 @@ Right, and Logo zones). Permission errors (`EACCES`) report
 When `[mat] follow = true`, trigger priority is: `[mat] off_when` (off,
 `away`), live call/mic (crimson, with amber logo when `broker.asking` also
 holds), attention (`broker.asking`, recording, screen share, or dictating ->
-amber), manual/scene override, then idle frost blue (`open`). A keepalive
-frame refreshes every 30 seconds so the pad never reverts to its hardware
-rainbow.
+amber), manual/scene override, then idle frost blue (`open`). Per-zone
+brightness trims (`left_brightness`, `right_brightness`, `logo_brightness`,
+0 to 100 each) multiply with master `brightness`, and can be adjusted live
+via `MatAction::ZoneBrightness` and `MatAction::Balance` (CLI `coupler mat
+left|right|logo N` and `coupler mat balance L R [LOGO]|reset`). A `0x12`
+keepalive refreshes every 20 seconds so the pad never reverts to its
+hardware rainbow.
 
 ### Camera presets and desk scenes
 

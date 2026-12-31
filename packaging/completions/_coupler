@@ -57,7 +57,7 @@ _coupler() {
       elif [[ $words[3] == sidetone ]]; then
         _message 'level, 0 to 128'
       fi ;;
-    mat) _arguments '1:mode:(auto off crimson frost amber brightness)' '--json[JSON]' ;;
+    mat) _arguments '1:mode:(auto off crimson frost amber brightness left right logo balance)' '--json[JSON]' ;;
     camera) _arguments '1:action:(reset set)' '--json[JSON]' ;;
     scene) _arguments '1:scene:(ls)' '--json[JSON]' ;;
     open) _arguments '--view[initial Studio view]:view:(rig scenes devices camera)' ;;

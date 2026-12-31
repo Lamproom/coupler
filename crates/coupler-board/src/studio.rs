@@ -702,7 +702,13 @@ impl StudioWindow {
         c2.append(&kit::section_kicker("DOORWAY MAT & CAMERA"));
         let (mat_tone, mat_emph) = Self::mat_status(s.mat.mode, &s.mat.reason);
         let mat_card = kit::card(mat_tone, mat_emph);
-        mat_card.append(&self.mat_preview(s.mat.zones, s.mat.brightness, s.mat.mode, 108));
+        mat_card.append(&self.mat_preview(
+            s.mat.zones,
+            s.mat.brightness,
+            s.mat.zone_brightness,
+            s.mat.mode,
+            108,
+        ));
         let mh = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let mn = kit::label(&s.mat.name, &["bright"]);
         mn.set_hexpand(true);
@@ -1340,7 +1346,13 @@ impl StudioWindow {
         mat_col.append(&kit::section_kicker("CORSAIR MM700 RGB DOORWAY MAT"));
         let (mat_tone, mat_emph) = Self::mat_status(s.mat.mode, &s.mat.reason);
         let mat_card = kit::card(mat_tone, mat_emph);
-        mat_card.append(&self.mat_preview(s.mat.zones, s.mat.brightness, s.mat.mode, 168));
+        mat_card.append(&self.mat_preview(
+            s.mat.zones,
+            s.mat.brightness,
+            s.mat.zone_brightness,
+            s.mat.mode,
+            168,
+        ));
         let mh = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let title = kit::label(&s.mat.name, &["bright", "studio-card-title"]);
         title.set_hexpand(true);
@@ -1622,6 +1634,7 @@ impl StudioWindow {
         &self,
         zones: ZoneColors,
         brightness: u8,
+        zone_brightness: mm700::ZoneBrightness,
         mode: MatMode,
         height: i32,
     ) -> gtk::DrawingArea {
@@ -1631,7 +1644,7 @@ impl StudioWindow {
         let scaled = if mode == MatMode::Off {
             ZoneColors::off()
         } else {
-            zones.scaled(brightness)
+            zones.scaled_zones(brightness, zone_brightness)
         };
         da.set_draw_func(move |w, cr, width, height| {
             let ink = Ink::of(w);

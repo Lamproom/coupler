@@ -10,7 +10,7 @@ use crate::notify::{self, Inotify};
 use coupler_core::config::MatConfig;
 use coupler_core::mm700::{
     self, LIGHT_CTRL_FALLBACK, LIGHT_CTRL_PRIMARY, MatAction, MatOverride, MatState, PACKET_SIZE,
-    RENDER_MODE_SW,
+    RENDER_MODE_SW, ZoneBrightness,
 };
 use std::collections::BTreeSet;
 use std::io;
@@ -186,6 +186,7 @@ struct MatContext<'a> {
     triggers: &'a BTreeSet<String>,
     ovr: MatOverride,
     brightness: u8,
+    zone_brightness: ZoneBrightness,
     present: bool,
     name: &'a str,
     permission_error: Option<String>,
@@ -200,13 +201,14 @@ fn publish(d: &Shared, ctx: MatContext<'_>) -> mm700::ZoneColors {
         reason,
         zones,
         brightness: ctx.brightness,
+        zone_brightness: ctx.zone_brightness,
         override_mode: ctx.ovr,
         permission_error: ctx.permission_error,
     };
     update(d, |y| {
         y.set_mat(state);
     });
-    zones.scaled(ctx.brightness)
+    zones.scaled_zones(ctx.brightness, ctx.zone_brightness)
 }
 
 pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
@@ -217,6 +219,7 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
     }
     let mut cfg = d.lock().yard.config().mat.clone();
     let mut brightness = cfg.brightness;
+    let mut zone_brightness = cfg.zone_brightness();
     let mut ovr = MatOverride::Auto;
     let mut triggers = BTreeSet::new();
     let mut live: Option<LiveMat> = None;
@@ -233,6 +236,7 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
             triggers: &triggers,
             ovr,
             brightness,
+            zone_brightness,
             present: false,
             name,
             permission_error: None,
@@ -265,6 +269,7 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
                                         triggers: &triggers,
                                         ovr,
                                         brightness,
+                                        zone_brightness,
                                         present: true,
                                         name,
                                         permission_error: None,
@@ -281,6 +286,7 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
                                         triggers: &triggers,
                                         ovr,
                                         brightness,
+                                        zone_brightness,
                                         present: false,
                                         name,
                                         permission_error: Some(format!("MM700 init failed: {e}")),
@@ -305,6 +311,7 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
                                     triggers: &triggers,
                                     ovr,
                                     brightness,
+                                    zone_brightness,
                                     present: false,
                                     name,
                                     permission_error: Some(msg),
@@ -327,6 +334,7 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
                             triggers: &triggers,
                             ovr,
                             brightness,
+                            zone_brightness,
                             present: false,
                             name,
                             permission_error: None,
@@ -374,6 +382,7 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
                             triggers: &triggers,
                             ovr,
                             brightness,
+                            zone_brightness,
                             present: false,
                             name,
                             permission_error: None,
@@ -429,6 +438,31 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
                         brightness = b.min(100);
                         format!("mat brightness {brightness}%")
                     }
+                    MatAction::ZoneBrightness {
+                        zone,
+                        brightness: b,
+                    } => {
+                        zone_brightness.set(zone, b);
+                        format!(
+                            "mat {} {}% (L {}% \u{b7} R {}% \u{b7} logo {}%)",
+                            zone.label(),
+                            b.min(100),
+                            zone_brightness.left,
+                            zone_brightness.right,
+                            zone_brightness.logo
+                        )
+                    }
+                    MatAction::Balance(zb) => {
+                        zone_brightness = ZoneBrightness {
+                            left: zb.left.min(100),
+                            right: zb.right.min(100),
+                            logo: zb.logo.min(100),
+                        };
+                        format!(
+                            "mat balance L {}% \u{b7} R {}% \u{b7} logo {}%",
+                            zone_brightness.left, zone_brightness.right, zone_brightness.logo
+                        )
+                    }
                 };
                 scaled = publish(
                     &d,
@@ -437,6 +471,7 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
                         triggers: &triggers,
                         ovr,
                         brightness,
+                        zone_brightness,
                         present: live.is_some(),
                         name,
                         permission_error: perm_error.clone(),
@@ -454,6 +489,7 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
                             triggers: &triggers,
                             ovr,
                             brightness,
+                            zone_brightness,
                             present: live.is_some(),
                             name,
                             permission_error: perm_error.clone(),
@@ -465,6 +501,7 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
                 let was_enabled = cfg.enabled;
                 cfg = *next_cfg;
                 brightness = cfg.brightness;
+                zone_brightness = cfg.zone_brightness();
                 if !cfg.enabled {
                     live = None;
                 } else if !was_enabled {
@@ -477,6 +514,7 @@ pub fn run(d: Shared, rx: mpsc::Receiver<Cmd>) {
                         triggers: &triggers,
                         ovr,
                         brightness,
+                        zone_brightness,
                         present: live.is_some(),
                         name,
                         permission_error: perm_error.clone(),

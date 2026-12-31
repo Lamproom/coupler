@@ -130,6 +130,9 @@ open_command = ["xdg-open"]
 # idle_color = "#327ca8"
 # on_air_color = "#c9323e"
 # attention_color = "#d9962b"
+# left_brightness = 100
+# right_brightness = 100
+# logo_brightness = 100
 
 # Elgato Cam Link 4K or generic V4L2 camera (requires v4l-utils).
 # [camera]

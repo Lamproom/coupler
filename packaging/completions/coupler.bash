@@ -43,7 +43,7 @@ _coupler() {
       elif [[ $prev == eq ]]; then
         COMPREPLY=($(compgen -W "flat bass focus smiley" -- "$cur"))
       fi ;;
-    mat) COMPREPLY=($(compgen -W "auto off crimson frost amber brightness --json" -- "$cur")) ;;
+    mat) COMPREPLY=($(compgen -W "auto off crimson frost amber brightness left right logo balance reset --json" -- "$cur")) ;;
     camera) COMPREPLY=($(compgen -W "reset set --json" -- "$cur")) ;;
     scene) COMPREPLY=($(compgen -W "ls --json" -- "$cur")) ;;
     open)

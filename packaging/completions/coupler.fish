@@ -37,7 +37,7 @@ complete -c coupler -n "__fish_seen_subcommand_from phone" -l ttl -x -d 'lease t
 complete -c coupler -n "__fish_seen_subcommand_from phone" -l force -d 'override another holder'
 complete -c coupler -n "__fish_seen_subcommand_from devices ls phones phone volumes drives watch status log drive" -l json -d 'JSON'
 complete -c coupler -n "__fish_seen_subcommand_from mat camera scene" -l json -d 'JSON'
-complete -c coupler -n "__fish_seen_subcommand_from mat" -xa 'auto off crimson frost amber brightness'
+complete -c coupler -n "__fish_seen_subcommand_from mat" -xa 'auto off crimson frost amber brightness left right logo balance reset'
 complete -c coupler -n "__fish_seen_subcommand_from camera" -xa 'reset set'
 complete -c coupler -n "__fish_seen_subcommand_from scene" -xa 'ls'
 complete -c coupler -n "__fish_seen_subcommand_from open" -l view -xa 'rig scenes devices camera'

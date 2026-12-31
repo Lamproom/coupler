@@ -57,9 +57,10 @@ four sidetone steps: off, low (1 to 42), medium (43 to 85) and high. With no
 value, prints what Coupler last set, because the headset cannot say. Needs
 .BR headsetcontrol (1).
 .TP
-.BR mat " [auto|off|crimson|frost|amber|#RRGGBB|brightness \fIN\fR] [" \-\-json ]
+.BR mat " [auto|off|crimson|frost|amber|#RRGGBB|brightness [\fIZONE\fR] \fIN\fR|left|right|logo \fIN\fR|balance \fIL\fR \fIR\fR [\fILOGO\fR]|reset] [" \-\-json ]
 Controls the Corsair MM700 RGB doorway mousepad (auto mode follows Logbook,
-Layover, and Signal Box asks).
+Layover, and Signal Box asks). Per-zone brightness trim scales \fBleft\fR,
+\fBright\fR, and \fBlogo\fR independently with master \fBbrightness\fR.
 .TP
 .BR camera " [\fIPRESET\fR|reset|set \fICONTROL\fR \fIVALUE\fR] [" \-\-json ]
 Reads or adjusts V4L2 controls and presets on an attached capture device such

@@ -151,7 +151,7 @@ coupler drive handles ID [--json]        list processes holding a mount open
 coupler light [on|off|toggle|PRESET]     the key lights (no argument: their state)
 coupler headset [sidetone [LEVEL]|eq [PRESET]]
                                          the headset's sidetone and EQ preset
-coupler mat [auto|off|crimson|frost|amber|#RRGGBB|brightness N] [--json]
+coupler mat [auto|off|crimson|frost|amber|#RRGGBB|brightness [ZONE] N|left|right|logo N|balance L R [LOGO]|reset] [--json]
                                          the Corsair MM700 RGB doorway mat
 coupler camera [PRESET|reset|set CONTROL VALUE] [--json]
                                          V4L2 camera presets and controls

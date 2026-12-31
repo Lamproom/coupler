@@ -112,6 +112,23 @@ impl ZoneColors {
         }
     }
 
+    pub fn scaled_zones(self, brightness: u8, trim: ZoneBrightness) -> Self {
+        let scale = |c: Rgb, zone: u8| {
+            let m = brightness.min(100) as u32;
+            let z = zone.min(100) as u32;
+            Rgb {
+                r: ((c.r as u32 * m * z + 5000) / 10_000) as u8,
+                g: ((c.g as u32 * m * z + 5000) / 10_000) as u8,
+                b: ((c.b as u32 * m * z + 5000) / 10_000) as u8,
+            }
+        };
+        Self {
+            left: scale(self.left, trim.left),
+            right: scale(self.right, trim.right),
+            logo: scale(self.logo, trim.logo),
+        }
+    }
+
     /// Planar RGB byte order expected by Corsair V2 `BLK_W1`: R0 R1 R2 G0 G1 G2 B0 B1 B2.
     pub const fn planar_rgb(self) -> [u8; 9] {
         [
@@ -253,6 +270,67 @@ pub enum MatOverride {
     Solid(Rgb),
 }
 
+/// Individual MM700 RGB zone selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MatZone {
+    Left,
+    Right,
+    Logo,
+}
+
+impl MatZone {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" | "l" | "0" => Ok(Self::Left),
+            "right" | "r" | "1" => Ok(Self::Right),
+            "logo" | "2" => Ok(Self::Logo),
+            _ => Err(format!("unknown mat zone `{s}` (use left, right, or logo)")),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Logo => "logo",
+        }
+    }
+}
+
+/// Per-zone brightness trim (0 to 100 each), multiplied with master `brightness`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneBrightness {
+    pub left: u8,
+    pub right: u8,
+    pub logo: u8,
+}
+
+impl Default for ZoneBrightness {
+    fn default() -> Self {
+        Self {
+            left: 100,
+            right: 100,
+            logo: 100,
+        }
+    }
+}
+
+impl ZoneBrightness {
+    pub fn is_flat(self) -> bool {
+        self.left == 100 && self.right == 100 && self.logo == 100
+    }
+
+    pub fn set(&mut self, zone: MatZone, pct: u8) {
+        let v = pct.min(100);
+        match zone {
+            MatZone::Left => self.left = v,
+            MatZone::Right => self.right = v,
+            MatZone::Logo => self.logo = v,
+        }
+    }
+}
+
 /// Command sent to the MM700 lighting controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -261,6 +339,8 @@ pub enum MatAction {
     Off,
     Color(Rgb),
     Brightness(u8),
+    ZoneBrightness { zone: MatZone, brightness: u8 },
+    Balance(ZoneBrightness),
 }
 
 /// Snapshot view of the MM700 RGB mousepad.
@@ -272,6 +352,8 @@ pub struct MatState {
     pub reason: String,
     pub zones: ZoneColors,
     pub brightness: u8,
+    #[serde(default)]
+    pub zone_brightness: ZoneBrightness,
     pub override_mode: MatOverride,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_error: Option<String>,
@@ -286,6 +368,7 @@ impl Default for MatState {
             reason: "idle".into(),
             zones: ZoneColors::solid(DEFAULT_IDLE),
             brightness: 65,
+            zone_brightness: ZoneBrightness::default(),
             override_mode: MatOverride::Auto,
             permission_error: None,
         }
@@ -494,5 +577,21 @@ mod tests {
         assert!(parse_color("purple-ish").is_err());
         assert_eq!(Rgb::new(200, 100, 50).scaled(50), Rgb::new(100, 50, 25));
         assert_eq!(Rgb::new(200, 100, 50).scaled(0), OFF);
+
+        assert_eq!(MatZone::parse("left"), Ok(MatZone::Left));
+        assert_eq!(MatZone::parse("R"), Ok(MatZone::Right));
+        assert_eq!(MatZone::parse("2"), Ok(MatZone::Logo));
+        assert!(MatZone::parse("top").is_err());
+
+        let base = ZoneColors::solid(Rgb::new(200, 100, 50));
+        let mut zb = ZoneBrightness::default();
+        assert!(zb.is_flat());
+        assert_eq!(base.scaled_zones(50, zb), base.scaled(50));
+        zb.set(MatZone::Right, 50);
+        assert!(!zb.is_flat());
+        let trimmed = base.scaled_zones(100, zb);
+        assert_eq!(trimmed.left, Rgb::new(200, 100, 50));
+        assert_eq!(trimmed.right, Rgb::new(100, 50, 25));
+        assert_eq!(trimmed.logo, Rgb::new(200, 100, 50));
     }
 }

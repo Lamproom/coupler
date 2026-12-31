@@ -50,7 +50,7 @@ Usage:
                                     the headset's sidetone, 0 (off) to 128, and
                                     its EQ preset: flat, bass, focus or smiley,
                                     or 0 to 3 (no value: what Coupler last set)
-  coupler mat [auto|off|crimson|frost|amber|#RRGGBB|brightness N] [--json]
+  coupler mat [auto|off|crimson|frost|amber|#RRGGBB|brightness [ZONE] N|left|right|logo N|balance L R [LOGO]|reset] [--json]
                                     the Corsair MM700 RGB doorway mat
   coupler camera [PRESET|reset|set CONTROL VALUE] [--json]
                                     V4L2 camera controls (Cam Link 4K)
@@ -1479,8 +1479,19 @@ fn open_studio(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+fn parse_pct(s: &str, what: &str) -> Result<u8> {
+    let v: u8 = s
+        .trim_end_matches('%')
+        .parse()
+        .map_err(|_| anyhow!("{what} must be 0 to 100, not `{s}`"))?;
+    if v > 100 {
+        return Err(anyhow!("{what} must be 0 to 100"));
+    }
+    Ok(v)
+}
+
 fn mat_cmd(args: &[String]) -> Result<i32> {
-    use coupler_core::mm700::{self, MatAction};
+    use coupler_core::mm700::{self, MatAction, MatZone, ZoneBrightness};
     let json = flag(args, "--json");
     let pos = words(args, &[]);
     if pos.is_empty() {
@@ -1491,11 +1502,22 @@ fn mat_cmd(args: &[String]) -> Result<i32> {
             let state = if !s.mat.present {
                 "not connected".to_string()
             } else {
+                let trim = if s.mat.zone_brightness.is_flat() {
+                    String::new()
+                } else {
+                    format!(
+                        ", L {}% R {}% logo {}%",
+                        s.mat.zone_brightness.left,
+                        s.mat.zone_brightness.right,
+                        s.mat.zone_brightness.logo
+                    )
+                };
                 format!(
-                    "{} ({}, {}%)",
+                    "{} ({}, {}%{})",
                     s.mat.zones.left.hex(),
                     s.mat.reason,
-                    s.mat.brightness
+                    s.mat.brightness,
+                    trim
                 )
             };
             println!("mat: {state}");
@@ -1508,16 +1530,29 @@ fn mat_cmd(args: &[String]) -> Result<i32> {
     let action = match pos.as_slice() {
         ["auto"] => MatAction::Auto,
         ["off"] => MatAction::Off,
-        ["brightness", n] => {
-            let b: u8 = n
-                .trim_end_matches('%')
-                .parse()
-                .map_err(|_| anyhow!("brightness must be 0 to 100, not `{n}`"))?;
-            if b > 100 {
-                return Err(anyhow!("brightness must be 0 to 100"));
-            }
-            MatAction::Brightness(b)
+        ["brightness", n] => MatAction::Brightness(parse_pct(n, "brightness")?),
+        ["brightness", z, n] => MatAction::ZoneBrightness {
+            zone: MatZone::parse(z).map_err(|e| anyhow!(e))?,
+            brightness: parse_pct(n, z)?,
+        },
+        [z @ ("left" | "l" | "right" | "r" | "logo"), n] => MatAction::ZoneBrightness {
+            zone: MatZone::parse(z).map_err(|e| anyhow!(e))?,
+            brightness: parse_pct(n, z)?,
+        },
+        ["balance", "reset"] => MatAction::Balance(ZoneBrightness::default()),
+        ["balance", l, r] => {
+            let r = parse_pct(r, "right")?;
+            MatAction::Balance(ZoneBrightness {
+                left: parse_pct(l, "left")?,
+                right: r,
+                logo: r,
+            })
         }
+        ["balance", l, r, logo] => MatAction::Balance(ZoneBrightness {
+            left: parse_pct(l, "left")?,
+            right: parse_pct(r, "right")?,
+            logo: parse_pct(logo, "logo")?,
+        }),
         [color] => {
             let rgb = mm700::parse_color(color).map_err(|e| anyhow!(e))?;
             if rgb.is_off() {
@@ -1528,7 +1563,7 @@ fn mat_cmd(args: &[String]) -> Result<i32> {
         }
         _ => {
             return Err(anyhow!(
-                "usage: coupler mat [auto|off|crimson|frost|amber|#RRGGBB|brightness N] [--json]"
+                "usage: coupler mat [auto|off|crimson|frost|amber|#RRGGBB|brightness [ZONE] N|left|right|logo N|balance L R [LOGO]|reset] [--json]"
             ));
         }
     };

@@ -115,6 +115,20 @@ pub struct MatConfig {
     pub idle_color: String,
     pub on_air_color: String,
     pub attention_color: String,
+    /// Per-zone brightness trim (0 to 100), multiplied with `brightness`.
+    pub left_brightness: u8,
+    pub right_brightness: u8,
+    pub logo_brightness: u8,
+}
+
+impl MatConfig {
+    pub fn zone_brightness(&self) -> crate::mm700::ZoneBrightness {
+        crate::mm700::ZoneBrightness {
+            left: self.left_brightness.min(100),
+            right: self.right_brightness.min(100),
+            logo: self.logo_brightness.min(100),
+        }
+    }
 }
 
 impl Default for MatConfig {
@@ -127,6 +141,9 @@ impl Default for MatConfig {
             idle_color: "#327ca8".into(),
             on_air_color: "#c9323e".into(),
             attention_color: "#d9962b".into(),
+            left_brightness: 100,
+            right_brightness: 100,
+            logo_brightness: 100,
         }
     }
 }
@@ -683,6 +700,15 @@ impl Config {
         if self.mat.brightness > 100 {
             return Err("[mat] brightness must be 0 to 100".into());
         }
+        for (label, v) in [
+            ("left_brightness", self.mat.left_brightness),
+            ("right_brightness", self.mat.right_brightness),
+            ("logo_brightness", self.mat.logo_brightness),
+        ] {
+            if v > 100 {
+                return Err(format!("[mat] {label} must be 0 to 100"));
+            }
+        }
         for (label, c) in [
             ("idle_color", &self.mat.idle_color),
             ("on_air_color", &self.mat.on_air_color),
@@ -1013,12 +1039,20 @@ mod tests {
     fn mat_camera_scene_and_rig_overlay() {
         let mut c = Config::parse(
             "[[preset]]\nname = \"camera\"\nkey = 36\n\
-             [mat]\nbrightness = 70\n\
+             [mat]\nbrightness = 70\nright_brightness = 45\n\
              [[camera_preset]]\nname = \"call\"\ncontrols = { brightness = -2, contrast = 132 }\n\
              [[scene]]\nname = \"call\"\nlights = \"camera\"\nmat = \"crimson\"\ncamera = \"call\"\nscarlett_air = \"presence\"\n",
         )
         .unwrap();
         assert_eq!(c.mat.brightness, 70);
+        assert_eq!(
+            c.mat.zone_brightness(),
+            crate::mm700::ZoneBrightness {
+                left: 100,
+                right: 45,
+                logo: 100,
+            }
+        );
         assert_eq!(c.scene("call").unwrap().camera.as_deref(), Some("call"));
         c.merge_rig_str(
             "[[scene]]\nname = \"focus\"\nlights = \"off\"\nmat = \"frost\"\nagents_mute = true\n",
