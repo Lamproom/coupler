@@ -436,6 +436,7 @@ fn follow_lock(d: &Shared, state: LockState) {
         let mut conn = None;
         loop {
             match state {
+                LockState::Compositor => std::thread::sleep(Duration::from_secs(2)),
                 LockState::Locker(pid) => wait_for_exit(pid, Duration::from_secs(60)),
                 LockState::Unknown => {
                     conn = None;

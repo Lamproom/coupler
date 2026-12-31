@@ -39,8 +39,8 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bar-anchor"
-version = "0.16.0"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.16.0#bc28ccb9430364ebb74b99babe2dd11caa92f37c"
+version = "0.17.0"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.17.0#8e208062c47022f85fd21fd03f77f61ab255d754"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "coupler"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "coupler-board"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "coupler-core"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "anyhow",
  "bar-anchor",

@@ -1,6 +1,7 @@
-//! Fail-closed 3-signal session lock detection for removable-drive auto-mount
-//! safety. Because `bar_anchor::wm::session_locked()` is unsupported on Niri,
-//! Coupler checks:
+//! Fail-closed session lock detection for removable-drive auto-mount safety.
+//! Checks `bar_anchor::wm::session_locked()` first (immediately returning locked
+//! when Roadbed or Hyprland reports `Ok(true)`). On `Err` or `Ok(false)`, falls
+//! back fail-closed to 3 local signals:
 //! 1. `$XDG_RUNTIME_DIR/layover/lock.pid` (flock + `locked` line + live PID),
 //! 2. `/proc/<pid>/status` scan for live (non-`Z`/`X`) locker binaries owned by
 //!    the current effective UID (fail-closed if `/proc` is unreadable),
@@ -18,6 +19,8 @@ const LOCKERS: [&str; 5] = ["layover-lock", "hyprlock", "swaylock", "waylock", "
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockState {
     Unlocked,
+    /// The active compositor reports the session is locked.
+    Compositor,
     /// A lock screen is running: its exit is the unlock.
     Locker(u32),
     /// Only logind says so: its `LockedHint` signal is the unlock.
@@ -144,8 +147,14 @@ fn proc_locker_state(uid: u32) -> LockState {
     LockState::Unlocked
 }
 
-/// Evaluates all 3 lock signals fail-closed.
-pub fn state(conn: Option<&zbus::Connection>, session_path: Result<Option<&str>, ()>) -> LockState {
+fn state_with(
+    compositor_locked: bar_anchor::wm::Result<bool>,
+    conn: Option<&zbus::Connection>,
+    session_path: Result<Option<&str>, ()>,
+) -> LockState {
+    if matches!(compositor_locked, Ok(true)) {
+        return LockState::Compositor;
+    }
     let uid = our_uid();
     let file = layover_lock_file_state(&layover_lock_file(), uid);
     if file.is_locked() {
@@ -166,6 +175,12 @@ pub fn state(conn: Option<&zbus::Connection>, session_path: Result<Option<&str>,
     }
 }
 
+/// Checks compositor lock state first, then falls back fail-closed to all 3
+/// local signals.
+pub fn state(conn: Option<&zbus::Connection>, session_path: Result<Option<&str>, ()>) -> LockState {
+    state_with(bar_anchor::wm::session_locked(), conn, session_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +190,19 @@ mod tests {
     fn missing_bus_or_session_lookup_error_fails_closed() {
         assert!(state(None, Ok(None)).is_locked());
         assert!(state(None, Err(())).is_locked());
+    }
+
+    #[test]
+    fn compositor_lock_short_circuits_and_false_or_err_falls_back_fail_closed() {
+        assert_eq!(state_with(Ok(true), None, Ok(None)), LockState::Compositor);
+        assert!(state_with(Ok(true), None, Ok(None)).is_locked());
+        assert_eq!(state_with(Ok(false), None, Ok(None)), LockState::Unknown);
+        assert!(state_with(Ok(false), None, Ok(None)).is_locked());
+        assert_eq!(
+            state_with(Err(bar_anchor::WmError::NoCompositor), None, Ok(None)),
+            LockState::Unknown
+        );
+        assert!(state_with(Err(bar_anchor::WmError::NoCompositor), None, Ok(None)).is_locked());
     }
 
     #[test]

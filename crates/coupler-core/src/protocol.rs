@@ -294,34 +294,48 @@ pub struct Session {
     pub hyprland: Option<String>,
     pub sway: Option<String>,
     pub niri: Option<String>,
+    #[serde(default)]
+    pub roadbed: Option<String>,
+    #[serde(default)]
+    pub roadbed_shell: Option<String>,
 }
 
 impl Session {
-    const VARS: [&'static str; 4] = [
+    const VARS: [&'static str; 6] = [
         "WAYLAND_DISPLAY",
         "HYPRLAND_INSTANCE_SIGNATURE",
         "SWAYSOCK",
         "NIRI_SOCKET",
+        "ROADBED_SOCKET",
+        "ROADBED_SHELL_SOCKET",
     ];
 
-    /// This process's session, or `None` outside a Wayland one.
-    pub fn current() -> Option<Session> {
-        let [w, h, s, n] = Self::VARS.map(|v| std::env::var(v).ok().filter(|v| !v.is_empty()));
+    fn from_lookup(mut get: impl FnMut(&str) -> Option<String>) -> Option<Session> {
+        let [w, h, s, n, r, rs] = Self::VARS.map(|v| get(v).filter(|val| !val.is_empty()));
         w.is_some().then_some(Session {
             wayland_display: w,
             hyprland: h,
             sway: s,
             niri: n,
+            roadbed: r,
+            roadbed_shell: rs,
         })
     }
 
+    /// This process's session, or `None` outside a Wayland one.
+    pub fn current() -> Option<Session> {
+        Self::from_lookup(|v| std::env::var(v).ok())
+    }
+
     /// The variables to set (or, with `None`, unset) to run something in it.
-    pub fn vars(&self) -> [(&'static str, Option<&str>); 4] {
+    pub fn vars(&self) -> [(&'static str, Option<&str>); 6] {
         let values = [
             self.wayland_display.as_deref(),
             self.hyprland.as_deref(),
             self.sway.as_deref(),
             self.niri.as_deref(),
+            self.roadbed.as_deref(),
+            self.roadbed_shell.as_deref(),
         ];
         std::array::from_fn(|i| (Self::VARS[i], values[i]))
     }
@@ -653,5 +667,61 @@ mod tests {
         .unwrap();
         assert_eq!(s, r#"{"cmd":"scene","name":"call"}"#);
         assert!(Request::Scene { name: "x".into() }.reply_within() >= Duration::from_secs(20));
+    }
+
+    #[test]
+    fn session_handles_roadbed_sockets_and_backwards_compat() {
+        let old: Session =
+            serde_json::from_str(r#"{"wayland_display":"wayland-1","niri":"/tmp/niri.sock"}"#)
+                .unwrap();
+        assert_eq!(old.wayland_display.as_deref(), Some("wayland-1"));
+        assert_eq!(old.niri.as_deref(), Some("/tmp/niri.sock"));
+        assert_eq!(old.roadbed, None);
+        assert_eq!(old.roadbed_shell, None);
+
+        assert_eq!(Session::from_lookup(|_| None), None);
+        assert_eq!(
+            Session::from_lookup(|k| (k == "WAYLAND_DISPLAY").then(|| "".into())),
+            None
+        );
+
+        let sess = Session::from_lookup(|k| match k {
+            "WAYLAND_DISPLAY" => Some("wayland-1".into()),
+            "ROADBED_SOCKET" => Some("/run/user/1000/roadbed.wayland-1.42.sock".into()),
+            "ROADBED_SHELL_SOCKET" => Some("/run/user/1000/roadbed-shell.sock".into()),
+            "NIRI_SOCKET" => Some("".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(sess.niri, None);
+        assert_eq!(
+            sess.roadbed.as_deref(),
+            Some("/run/user/1000/roadbed.wayland-1.42.sock")
+        );
+        assert_eq!(
+            sess.roadbed_shell.as_deref(),
+            Some("/run/user/1000/roadbed-shell.sock")
+        );
+        assert_eq!(
+            sess.vars(),
+            [
+                ("WAYLAND_DISPLAY", Some("wayland-1")),
+                ("HYPRLAND_INSTANCE_SIGNATURE", None),
+                ("SWAYSOCK", None),
+                ("NIRI_SOCKET", None),
+                (
+                    "ROADBED_SOCKET",
+                    Some("/run/user/1000/roadbed.wayland-1.42.sock")
+                ),
+                (
+                    "ROADBED_SHELL_SOCKET",
+                    Some("/run/user/1000/roadbed-shell.sock")
+                ),
+            ]
+        );
+
+        let json = serde_json::to_string(&sess).unwrap();
+        let back: Session = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, sess);
     }
 }
