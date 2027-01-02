@@ -19,7 +19,7 @@ Usage:
   coupler devices [--kind KIND] [--json]
                                     every device: battery, charging, connected
                                     (ls is the same); KIND is mouse, headset,
-                                    keyboard, controller, lights or other
+                                    keyboard, controller, deck, lights or other
   coupler watch [--kind volume|phone] [--json]
                                     every device, volume, or phone, then a line
                                     per change
@@ -1170,6 +1170,27 @@ fn doctor(json: bool) -> Result<i32> {
                     },
                 ));
             }
+            if cfg.deck.enabled
+                && let Some(peer) = cfg
+                    .deck
+                    .peer
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+            {
+                let id = coupler_core::deck::device_id(peer);
+                checks.push(match s.device(&id).filter(|d| d.connected) {
+                    Some(d) => {
+                        let batt = match (d.battery_percent, d.charging) {
+                            (Some(p), Some(true)) => format!(" {p}% charging"),
+                            (Some(p), _) => format!(" {p}%"),
+                            (None, _) => String::new(),
+                        };
+                        ("deck", "ok", format!("{}{batt}", d.name))
+                    }
+                    None => ("deck", "info", format!("{peer} offline")),
+                });
+            }
         }
         Err(_) if !coupler_core::transport::daemon_alive() => {
             checks.push(("daemon", "fail", "not running".into()));
@@ -2198,6 +2219,7 @@ mod tests {
             "--ttl",
             "--lights",
             "--drives",
+            "deck",
         ] {
             assert!(HELP.contains(word), "help lacks {word}");
             for (name, text) in [("man", man), ("bash", bash), ("zsh", zsh), ("fish", fish)] {

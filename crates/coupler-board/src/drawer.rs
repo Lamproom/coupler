@@ -131,6 +131,7 @@ fn via(d: &Device) -> &'static str {
         Via::BaseStation => "base station",
         Via::Upower => "receiver",
         Via::Network => "network",
+        Via::Switchyard => "Switchyard",
         Via::Unknown => "",
     }
 }
@@ -146,6 +147,8 @@ fn since(d: &Device, now: u64) -> String {
         }
     } else if d.via == Via::BaseStation {
         "headset off".into()
+    } else if d.via == Via::Switchyard {
+        "offline".into()
     } else {
         "not connected".into()
     }

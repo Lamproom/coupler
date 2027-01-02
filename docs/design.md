@@ -40,6 +40,7 @@ file and the Elgato request helper, so every rule below has a test there.
 | Corsair MM700 RGB mat | hidraw, `/dev/hidraw*` with HID id `0003:00001B1C:00001B9B` (or `1BC9`), interface `input1` | Writes on change plus 20 s keepalive; waits on `/dev` inotify when absent |
 | Elgato Cam Link 4K (V4L2) | `v4l2-ctl` on `/dev/video*` (skips metadata nodes with 0 controls) | Read on start, change, and `/dev` hotplug |
 | Elgato Key Lights | HTTP, `GET` and `PUT /elgato/lights` on port 9123 | One request per light every `[lights] poll_seconds` (60), and right after any change Coupler makes |
+| Switchyard peer (Steam Deck) | `[deck] command` (`yard peers --json`) | One command every `[deck] poll_seconds` (60) when `[deck] peer` is set; idle otherwise |
 
 Signals are matched by the sender's unique name, and `NameOwnerChanged`
 for `org.bluez` or `org.freedesktop.UPower` reloads that source, so a
@@ -88,7 +89,7 @@ does not come back as a UPower row; its last public line has
 `"removed": true`.
 
 The list is ordered connected first, then by kind (mouse, keyboard,
-headset, controller, other, lights), then by name. Each device carries
+headset, controller, deck, other, lights), then by name. Each device carries
 `since`: when it last connected or disconnected.
 
 ### The headset
@@ -169,6 +170,21 @@ and **Put back**, which applies the preset again. Writing the config
 (`config_edit.rs`) uses `toml_edit`, so comments and order stay; a
 symlinked config has the file it points at rewritten, and a result that
 would not load is refused.
+
+### Steam Deck (Switchyard peer)
+
+When `[deck] peer` is configured (and `enabled = true`), Coupler runs
+`[deck] command` (`yard peers --json`, 10 second timeout) every
+`[deck] poll_seconds` (60) and on drawer open. `yard peers --json` exits 1
+whenever any peer is down while still printing the JSON array, so exit 1 with
+non-empty stdout is parsed like exit 0.
+
+The peer appears as `yard:<peer>` with `kind: "deck"` and `via: "switchyard"`.
+Only `state: "up"` counts as connected, reading `summary.health.battery` (or
+top-level `health.battery` as fallback) with percent clamped to 0..100.
+Switchyard keeps the last battery summary after a peer drops, so any other
+state is listed disconnected with no battery or charging value. Without
+`[deck] peer` set, Coupler does not spawn `yard`.
 
 ### Following Logbook, Layover, and Signal Box
 
@@ -590,7 +606,7 @@ last 14 days, at most 200 rows.
 0.1 recorded the history; 0.4 reads it (time left, alerts, wear) and
 brings the lights, the calendar and pairing in.
 
-- **Next:** the Steam Deck's battery over its Switchyard peer link, once
-  Switchyard's peer health carries a host battery (kind `deck`, an
-  addition to the public JSON). Controllers already come through UPower,
-  which reads the kernel's `power_supply` class.
+- **0.12:** the Steam Deck's battery over its Switchyard peer link
+  (`kind: "deck"`, id `yard:<peer>`, configured via `[deck] peer`).
+  Controllers already come through UPower, which reads the kernel's
+  `power_supply` class.

@@ -6,6 +6,7 @@ mod camera;
 mod cli;
 mod daemon;
 mod dbus;
+mod deck;
 mod drives;
 mod flush;
 mod follow;

@@ -170,3 +170,12 @@ open_command = ["xdg-open"]
 # name = "Pixel"
 # serial = "00000000000000"
 # wireless = true
+
+# Steam Deck (or other Switchyard peer reporting summary.health.battery).
+# May also live in ~/.config/coupler/rig.toml.
+# [deck]
+# enabled = true
+# peer = "deck"
+# name = "Steam Deck"
+# command = ["yard", "peers", "--json"]
+# poll_seconds = 60

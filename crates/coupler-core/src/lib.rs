@@ -9,6 +9,7 @@ pub mod calls;
 pub mod camera;
 pub mod config;
 pub mod config_edit;
+pub mod deck;
 pub mod drives;
 pub mod elgato;
 pub mod follow;

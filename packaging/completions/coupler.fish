@@ -27,7 +27,7 @@ complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a hide -d 'close
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a bar -d 'a waybar module'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a daemon -d 'run the daemon'
 complete -c coupler -n "not __fish_seen_subcommand_from $cmds" -a restart -d 'restart the daemon and the drawer'
-complete -c coupler -n "__fish_seen_subcommand_from devices ls" -l kind -xa 'mouse headset keyboard controller lights other'
+complete -c coupler -n "__fish_seen_subcommand_from devices ls" -l kind -xa 'mouse headset keyboard controller deck lights other'
 complete -c coupler -n "__fish_seen_subcommand_from watch" -l kind -xa 'device volume phone'
 complete -c coupler -n "__fish_seen_subcommand_from phones" -l refresh -d 'probe phones now'
 complete -c coupler -n "__fish_seen_subcommand_from phone" -a 'mirror claim release run restart-adb'

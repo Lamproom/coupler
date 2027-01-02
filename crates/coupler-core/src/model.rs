@@ -14,17 +14,19 @@ pub enum Kind {
     Headset,
     Keyboard,
     Controller,
+    Deck,
     Lights,
     #[default]
     Other,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 7] = [
         Kind::Mouse,
         Kind::Headset,
         Kind::Keyboard,
         Kind::Controller,
+        Kind::Deck,
         Kind::Lights,
         Kind::Other,
     ];
@@ -35,6 +37,7 @@ impl Kind {
             Kind::Headset => "headset",
             Kind::Keyboard => "keyboard",
             Kind::Controller => "controller",
+            Kind::Deck => "deck",
             Kind::Lights => "lights",
             Kind::Other => "other",
         }
@@ -51,6 +54,7 @@ impl Kind {
             Kind::Headset => "\u{f02ce}",
             Kind::Keyboard => "\u{f030c}",
             Kind::Controller => "\u{f0eb5}",
+            Kind::Deck => "\u{f04d3}",
             Kind::Lights => "\u{f0335}",
             Kind::Other => "\u{f00af}",
         }
@@ -69,6 +73,8 @@ pub enum Via {
     Upower,
     /// A key light on the network.
     Network,
+    /// A Switchyard peer reporting its host battery (for example a Steam Deck).
+    Switchyard,
     #[default]
     Unknown,
 }
@@ -80,6 +86,7 @@ impl Via {
             Via::BaseStation => "base-station",
             Via::Upower => "upower",
             Via::Network => "network",
+            Via::Switchyard => "switchyard",
             Via::Unknown => "unknown",
         }
     }
@@ -167,7 +174,7 @@ pub struct LightState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Device {
     /// Stable across reconnects: `bt:<address>`, `hid:<vendor>:<product>`,
-    /// `upower:<serial or path>` or `light:<name>`.
+    /// `upower:<serial or path>`, `yard:<peer>` or `light:<name>`.
     pub id: String,
     pub kind: Kind,
     pub name: String,

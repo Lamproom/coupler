@@ -39,6 +39,7 @@ pub struct Config {
     pub scene: Vec<Scene>,
     pub phones: PhonesConfig,
     pub phone: Vec<PhoneConfig>,
+    pub deck: DeckConfig,
 }
 
 /// Optional sibling `rig.toml` holding desk scenes, camera presets, or mat/camera settings.
@@ -51,6 +52,32 @@ pub struct RigFile {
     pub scene: Vec<Scene>,
     pub phones: Option<PhonesConfig>,
     pub phone: Vec<PhoneConfig>,
+    pub deck: Option<DeckConfig>,
+}
+
+/// Steam Deck (or other Switchyard peer) host battery read from `yard peers --json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeckConfig {
+    pub enabled: bool,
+    /// Switchyard peer name (for example `"deck"`). Unset disables polling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    pub name: String,
+    pub command: Vec<String>,
+    pub poll_seconds: u32,
+}
+
+impl Default for DeckConfig {
+    fn default() -> Self {
+        DeckConfig {
+            enabled: true,
+            peer: None,
+            name: "Steam Deck".into(),
+            command: vec!["yard".into(), "peers".into(), "--json".into()],
+            poll_seconds: 60,
+        }
+    }
 }
 
 /// Android phone reachability, `adb` guard, and `scrcpy` launcher settings.
@@ -841,6 +868,20 @@ impl Config {
                 return Err(format!("two phones share serial {s}"));
             }
         }
+        if self.deck.poll_seconds == 0 {
+            return Err("[deck] poll_seconds must be at least 1".into());
+        }
+        if self
+            .deck
+            .peer
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            return Err("[deck] peer cannot be empty".into());
+        }
+        if self.deck.enabled && self.deck.peer.is_some() && self.deck.command.is_empty() {
+            return Err("[deck] command cannot be empty".into());
+        }
         Ok(())
     }
 
@@ -880,6 +921,9 @@ impl Config {
             } else {
                 self.phone.push(p);
             }
+        }
+        if let Some(deck) = rig.deck {
+            self.deck = deck;
         }
         self.validate()
     }
@@ -1109,5 +1153,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn deck_config_and_rig_merge() {
+        let mut c = Config::parse("").unwrap();
+        assert!(c.deck.enabled);
+        assert!(c.deck.peer.is_none());
+        assert_eq!(c.deck.name, "Steam Deck");
+        assert_eq!(c.deck.command, vec!["yard", "peers", "--json"]);
+        assert_eq!(c.deck.poll_seconds, 60);
+
+        let parsed =
+            Config::parse("[deck]\npeer = \"deck\"\nname = \"Deck OLED\"\npoll_seconds = 30\n")
+                .unwrap();
+        assert_eq!(parsed.deck.peer.as_deref(), Some("deck"));
+        assert_eq!(parsed.deck.name, "Deck OLED");
+        assert_eq!(parsed.deck.poll_seconds, 30);
+
+        c.merge_rig_str("[deck]\npeer = \"deck\"\ncommand = [\"custom-yard\", \"peers\"]\n")
+            .unwrap();
+        assert_eq!(c.deck.peer.as_deref(), Some("deck"));
+        assert_eq!(c.deck.command, vec!["custom-yard", "peers"]);
+
+        assert!(Config::parse("[deck]\npoll_seconds = 0").is_err());
+        assert!(Config::parse("[deck]\npeer = \"  \"").is_err());
+        assert!(Config::parse("[deck]\npeer = \"deck\"\ncommand = []").is_err());
     }
 }

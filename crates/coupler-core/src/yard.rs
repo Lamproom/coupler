@@ -66,6 +66,8 @@ pub struct Yard {
     tuning: Tuning,
     /// `headsetcontrol` is there to set them with.
     can_tune: bool,
+    /// Latest reading for the configured Switchyard peer (for example a Steam Deck).
+    deck: Option<crate::deck::DeckReading>,
     lights: Vec<(LightConfig, Option<LightState>)>,
     cfg: Config,
     bluetooth: Option<bool>,
@@ -136,6 +138,9 @@ impl Yard {
     /// A new config: the light list follows it, keeping what is known about
     /// lights that stay.
     pub fn set_config(&mut self, cfg: Config) {
+        if !cfg.deck.enabled || cfg.deck.peer != self.cfg.deck.peer {
+            self.deck = None;
+        }
         let old = std::mem::take(&mut self.lights);
         self.lights = cfg
             .light
@@ -338,6 +343,12 @@ impl Yard {
 
     pub fn set_can_tune(&mut self, yes: bool) {
         self.can_tune = yes;
+    }
+
+    // ---- Steam Deck (Switchyard peer)
+
+    pub fn set_deck(&mut self, reading: Option<crate::deck::DeckReading>) {
+        self.deck = reading;
     }
 
     // ---- the lights
@@ -1236,6 +1247,33 @@ impl Yard {
                 ..Default::default()
             });
         }
+        if self.cfg.deck.enabled
+            && let Some(peer) = self
+                .cfg
+                .deck
+                .peer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let r = self.deck.filter(|r| r.connected);
+            let cleaned = crate::sources::clean(&self.cfg.deck.name);
+            let name = if cleaned.is_empty() {
+                "Steam Deck".to_string()
+            } else {
+                cleaned
+            };
+            out.push(Device {
+                id: crate::deck::device_id(peer),
+                kind: Kind::Deck,
+                name,
+                connected: r.is_some(),
+                battery_percent: r.and_then(|r| r.battery_percent),
+                charging: r.and_then(|r| r.charging),
+                via: Via::Switchyard,
+                ..Default::default()
+            });
+        }
         out.sort_by(|a, b| {
             b.connected
                 .cmp(&a.connected)
@@ -1476,8 +1514,9 @@ fn kind_rank(k: Kind) -> u8 {
         Kind::Keyboard => 1,
         Kind::Headset => 2,
         Kind::Controller => 3,
-        Kind::Other => 4,
-        Kind::Lights => 5,
+        Kind::Deck => 4,
+        Kind::Other => 5,
+        Kind::Lights => 6,
     }
 }
 
@@ -2934,5 +2973,74 @@ mod tests {
             &m,
         );
         assert!(h.claim("HW1", "b").is_err());
+    }
+
+    #[test]
+    fn deck_merges_and_drives_lamp_until_removed() {
+        let mut y = Yard::new(Config::default());
+        y.refresh(1);
+        assert!(!y.devices().iter().any(|d| d.kind == Kind::Deck));
+
+        let deck_cfg = Config::parse("[deck]\npeer = \"deck\"\n").unwrap();
+        y.set_config(deck_cfg);
+        y.refresh(2);
+        let d = y.snapshot().device("yard:deck").unwrap().clone();
+        assert_eq!(d.kind, Kind::Deck);
+        assert_eq!(d.via, Via::Switchyard);
+        assert_eq!(d.name, "Steam Deck");
+        assert!(!d.connected);
+        assert_eq!(d.battery_percent, None);
+        assert_eq!(d.charging, None);
+
+        y.set_deck(Some(crate::deck::DeckReading {
+            connected: true,
+            battery_percent: Some(18),
+            charging: Some(false),
+        }));
+        y.refresh(3);
+        let s = y.snapshot();
+        let d = s.device("yard:deck").unwrap();
+        assert!(d.connected);
+        assert_eq!(d.battery_percent, Some(18));
+        assert_eq!(d.charging, Some(false));
+        assert_eq!(s.lamp.as_deref(), Some("yard:deck"));
+        assert_eq!(s.level, Level::Amber);
+
+        y.set_deck(Some(crate::deck::DeckReading {
+            connected: true,
+            battery_percent: Some(8),
+            charging: Some(false),
+        }));
+        y.refresh(4);
+        assert_eq!(y.snapshot().level, Level::Red);
+
+        y.set_deck(Some(crate::deck::DeckReading {
+            connected: true,
+            battery_percent: Some(8),
+            charging: Some(true),
+        }));
+        y.refresh(5);
+        assert_eq!(y.snapshot().level, Level::Frost);
+
+        y.set_deck(Some(crate::deck::DeckReading {
+            connected: false,
+            battery_percent: Some(99),
+            charging: Some(true),
+        }));
+        y.refresh(6);
+        let d = y.snapshot().device("yard:deck").unwrap().clone();
+        assert!(!d.connected);
+        assert_eq!(d.battery_percent, None);
+        assert_eq!(d.charging, None);
+
+        y.set_config(Config::default());
+        let changes = y.refresh(7);
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.device.id == "yard:deck" && c.removed),
+            "{changes:?}"
+        );
+        assert!(y.snapshot().device("yard:deck").is_none());
     }
 }

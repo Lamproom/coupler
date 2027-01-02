@@ -53,7 +53,7 @@ fn wait_with_pidfd(
     pidfd: OwnedFd,
     stdout: &mut std::process::ChildStdout,
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<(std::process::ExitStatus, String), String> {
     let deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
     let mut stdout_open = true;
@@ -101,16 +101,17 @@ fn wait_with_pidfd(
                 let _ = drain_stdout(stdout, &mut buf);
             }
             let status = child.wait().map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err(format!("{cmd} exited with {status}"));
-            }
-            return String::from_utf8(buf).map_err(|e| e.to_string());
+            let text = String::from_utf8(buf).map_err(|e| e.to_string())?;
+            return Ok((status, text));
         }
     }
 }
 
-/// Runs `argv` and returns its output, giving up after `timeout`.
-pub fn output(argv: &[String], timeout: Duration) -> Result<String, String> {
+/// Runs `argv` and returns its exit status and stdout, giving up after `timeout`.
+pub fn output_status(
+    argv: &[String],
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, String), String> {
     let (cmd, args) = argv.split_first().ok_or("the command is empty")?;
     let mut child = std::process::Command::new(cmd)
         .args(args)
@@ -134,10 +135,8 @@ pub fn output(argv: &[String], timeout: Duration) -> Result<String, String> {
     match rx.recv_timeout(timeout) {
         Ok(res) => {
             let status = child.wait().map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err(format!("{cmd} exited with {status}"));
-            }
-            res.map_err(|e| e.to_string())
+            let text = res.map_err(|e| e.to_string())?;
+            Ok((status, text))
         }
         Err(_) => {
             let _ = child.kill();
@@ -145,6 +144,16 @@ pub fn output(argv: &[String], timeout: Duration) -> Result<String, String> {
             Err(format!("{cmd} took longer than {}s", timeout.as_secs()))
         }
     }
+}
+
+/// Runs `argv` and returns its output, giving up after `timeout`.
+pub fn output(argv: &[String], timeout: Duration) -> Result<String, String> {
+    let (status, text) = output_status(argv, timeout)?;
+    if !status.success() {
+        let cmd = argv.first().map(String::as_str).unwrap_or("command");
+        return Err(format!("{cmd} exited with {status}"));
+    }
+    Ok(text)
 }
 
 pub fn run(d: Shared) {

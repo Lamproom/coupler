@@ -11,7 +11,7 @@ _coupler() {
   case "${COMP_WORDS[1]}" in
     devices|ls)
       if [[ $prev == --kind ]]; then
-        COMPREPLY=($(compgen -W "mouse headset keyboard controller lights other" -- "$cur"))
+        COMPREPLY=($(compgen -W "mouse headset keyboard controller deck lights other" -- "$cur"))
       else
         COMPREPLY=($(compgen -W "--kind --json" -- "$cur"))
       fi ;;

@@ -339,6 +339,50 @@ sed -i 's/^key = 36/key = 40/' "$COUPLER_CONFIG_DIR/config.toml"
 until_ok sh -c "'$bin' light | grep -q 'key 40'" || fail "$("$bin" light)"
 ok
 
+check "deck peer reads battery and drops stale state when down"
+cat > "$root/fake-yard.sh" <<SH
+#!/bin/sh
+cat "$root/peers.json"
+exit "\$(cat "$root/peers.rc")"
+SH
+chmod +x "$root/fake-yard.sh"
+cat > "$root/peers.json" <<JSON
+[{"name":"deck","state":"up","health":null,"summary":{"health":{"battery":{"percent":42,"charging":true}}}}]
+JSON
+echo 0 > "$root/peers.rc"
+cat >> "$COUPLER_CONFIG_DIR/config.toml" <<CONF
+
+[deck]
+peer = "deck"
+command = ["$root/fake-yard.sh"]
+poll_seconds = 1
+CONF
+until_ok sh -c "'$bin' ls --kind controller,deck --json | grep -q '\"battery_percent\": 42'" \
+    || fail "$("$bin" ls --kind controller,deck --json)"
+"$bin" ls --kind controller,deck --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+keys = {"id", "kind", "name", "connected", "battery_percent", "charging", "hours_left"}
+assert all(set(x) == keys for x in d), d
+deck = next(x for x in d if x["id"] == "yard:deck")
+assert deck == {"id": "yard:deck", "kind": "deck", "name": "Steam Deck",
+                "connected": True, "battery_percent": 42, "charging": True, "hours_left": None}, deck
+' || fail "deck up json"
+cat > "$root/peers.json" <<JSON
+[{"name":"deck","state":"down","health":null,"summary":{"health":{"battery":{"percent":99,"charging":true}}}}]
+JSON
+echo 1 > "$root/peers.rc"
+until_ok sh -c "'$bin' devices --kind deck --json | grep -q '\"connected\": false'" \
+    || fail "$("$bin" devices --kind deck --json)"
+"$bin" devices --kind deck --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert len(d) == 1, d
+assert d[0] == {"id": "yard:deck", "kind": "deck", "name": "Steam Deck",
+                "connected": False, "battery_percent": None, "charging": None, "hours_left": None}, d[0]
+' || fail "deck down json"
+ok
+
 check "phones disabled reports enabled=false"
 "$bin" phones --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["enabled"] is False, d' || fail "phones json"
 ok

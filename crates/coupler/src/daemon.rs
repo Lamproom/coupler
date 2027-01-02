@@ -131,6 +131,7 @@ pub struct Daemon {
     mat: mpsc::Sender<crate::mm700::Cmd>,
     camera: mpsc::Sender<crate::camera::Cmd>,
     phones: mpsc::Sender<crate::phones::Cmd>,
+    deck: mpsc::Sender<crate::deck::Cmd>,
     pub follow: FollowSignal,
     /// Starts `coupler-board`; off in tests (`COUPLER_NO_BOARD=1`).
     board: bool,
@@ -962,6 +963,7 @@ fn handle(d: Shared, stream: Stream) {
                     crate::drives::refresh_usage(&d);
                     let _ = d.tuning.send(crate::tuning::Cmd::Look);
                     let _ = d.phones.send(crate::phones::Cmd::Refresh(None));
+                    let _ = d.deck.send(crate::deck::Cmd::Refresh);
                 }
                 Reply::ok()
             }
@@ -1548,6 +1550,7 @@ fn watch_config(d: Shared) {
                 let _ = d
                     .phones
                     .send(crate::phones::Cmd::Config(Box::new(cfg.clone())));
+                let _ = d.deck.send(crate::deck::Cmd::Config(Box::new(cfg.clone())));
                 update(&d, |y| y.set_config(cfg));
                 crate::drives::reload_config(&d);
                 d.follow.notify();
@@ -1626,6 +1629,7 @@ pub fn run() -> Result<i32> {
     let (mat_tx, mat_rx) = mpsc::channel();
     let (camera_tx, camera_rx) = mpsc::channel();
     let (phones_tx, phones_rx) = mpsc::channel();
+    let (deck_tx, deck_rx) = mpsc::channel();
     let board = std::env::var_os("COUPLER_NO_BOARD").is_none_or(|v| v.is_empty() || v == "0");
     let mut yard = Yard::new(cfg);
     match store.tuning(&headset::device_id()) {
@@ -1669,6 +1673,7 @@ pub fn run() -> Result<i32> {
         mat: mat_tx,
         camera: camera_tx,
         phones: phones_tx,
+        deck: deck_tx,
         follow: FollowSignal::new(),
         board,
     });
@@ -1705,6 +1710,10 @@ pub fn run() -> Result<i32> {
     {
         let d = d.clone();
         std::thread::spawn(move || crate::phones::run(d, phones_rx));
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || crate::deck::run(d, deck_rx));
     }
     if std::env::var_os("COUPLER_NO_SYSTEM").is_none_or(|v| v.is_empty() || v == "0") {
         let d1 = d.clone();
@@ -1757,6 +1766,7 @@ mod tests {
         let (mat_tx, _mat_rx) = mpsc::channel();
         let (camera_tx, _camera_rx) = mpsc::channel();
         let (phones_tx, _phones_rx) = mpsc::channel();
+        let (deck_tx, _deck_rx) = mpsc::channel();
         Arc::new(Daemon {
             state: Mutex::new(tests::test_state()),
             store: store_tx,
@@ -1765,6 +1775,7 @@ mod tests {
             mat: mat_tx,
             camera: camera_tx,
             phones: phones_tx,
+            deck: deck_tx,
             follow: FollowSignal::new(),
             board: false,
         })

@@ -36,7 +36,7 @@ _coupler() {
     return
   fi
   case $words[2] in
-    devices|ls) _arguments '--kind[only these kinds]:kind:(mouse headset keyboard controller lights other)' '--json[the public JSON]' ;;
+    devices|ls) _arguments '--kind[only these kinds]:kind:(mouse headset keyboard controller deck lights other)' '--json[the public JSON]' ;;
     volumes|drives) _arguments '--json[JSON]' ;;
     phones) _arguments '--refresh[probe phones now]' '--json[JSON]' ;;
     phone)

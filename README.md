@@ -100,6 +100,10 @@ away. Coupler replaces all of that with one daemon.
   or a sibling `rig.toml` to coordinate key lights, MM700 RGB, headset
   sidetone/EQ, Cam Link 4K, and Points (output/input, Scarlett 48V, Direct
   Monitor, Air, Yeti X mute, and workspace-10 `agents_mute`) in one command.
+- **Controllers and Steam Deck.** Wired and Bluetooth controllers come in
+  through UPower (no duplicate reader), and an optional `[deck]` section
+  reads a Steam Deck's battery from Switchyard (`yard peers --json`) as
+  `kind: "deck"`.
 - **Wear, from the same history.** When a battery drains a fifth faster
   and charges a fifth slower than it did months ago, the drawer says so and
   `[battery] wear_command` can file a task about it.
@@ -187,7 +191,8 @@ itself doesn't show.
 
 `coupler devices --json` and `coupler watch --json` are a contract: other
 apps (Points routes audio by them) read these fields and nothing else, and
-they only ever gain fields.
+they only ever gain fields. `coupler ls --kind controller,deck` lists
+controllers (via UPower) and a configured Steam Deck peer.
 
 ```sh
 $ coupler devices --json
@@ -197,8 +202,8 @@ $ coupler devices --json
 
 | Field | |
 | --- | --- |
-| `id` | Stable across restarts and reconnects: `bt:<address>` (lower case) for Bluetooth, `upower:<serial>` for a device only UPower knows, `hid:<vendor>:<product>` for the headset's base station, `light:<name>` for a key light. |
-| `kind` | `mouse`, `headset`, `keyboard`, `controller`, `lights` or `other`. |
+| `id` | Stable across restarts and reconnects: `bt:<address>` (lower case) for Bluetooth, `upower:<serial>` for a device only UPower knows, `hid:<vendor>:<product>` for the headset's base station, `yard:<peer>` for a Switchyard peer such as a Steam Deck (since 0.12), `light:<name>` for a key light. |
+| `kind` | `mouse`, `headset`, `keyboard`, `controller`, `deck` (since 0.12), `lights` or `other`. |
 | `name` | What to show a person. |
 | `connected` | Paired and connected; for the headset, switched on and linked to its base; for a light, answering. |
 | `battery_percent` | 0 to 100, or `null` when the device has no battery or is not connected. |
