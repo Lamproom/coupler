@@ -335,7 +335,7 @@ button.escape-link:hover { color: @ba_bright; }
 }
 
 /* ---- Tier 5 Desk Rig Studio ---- */
-button.open-mode-btn { padding: 1px 7px; font-size: 0.88em; }
+button.open-mode-btn { padding: 0.14em 0.55em 0.10em 0.55em; font-size: 0.88em; }
 window.coupler.studio-window { background: @ba_menu; color: @ba_fg; }
 .studio-topbar {
   padding: 10px 16px;

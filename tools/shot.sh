@@ -25,6 +25,9 @@ if [[ -n "${THEME_CSS:-}" ]]; then
   cp "$THEME_CSS" "$root/config/bar-anchor/style.css"
   cp "$THEME_CSS" "$root/state/lamproom/palette.css"
 fi
+if [[ -n "${BAR_ANCHOR_STYLE:-}" ]]; then
+  cp "$BAR_ANCHOR_STYLE" "$root/config/bar-anchor/style.css"
+fi
 export XDG_RUNTIME_DIR=$root/rt XDG_CONFIG_HOME=$root/config XDG_STATE_HOME=$root/state
 export COUPLER_RUNTIME_DIR=$root/rt/coupler COUPLER_CONFIG_DIR=$root/config/coupler COUPLER_STATE_DIR=$root/state
 env -u WAYLAND_DISPLAY -u DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE gtk4-broadwayd --unixsocket "$root/rt/http.sock" :9 > /dev/null 2>&1 &

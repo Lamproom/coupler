@@ -2,30 +2,15 @@
 //! the session bus (Telegraph on this desk). When to send one is
 //! `coupler_core::alert`'s; this only delivers it.
 
-use anyhow::Result;
-use std::collections::HashMap;
-use std::time::Duration;
-use zbus::{Connection, Variant};
+use anyhow::{Result, anyhow};
+use bar_anchor::notify::{self, Notification, Urgency};
 
 #[derive(Default)]
-pub struct Notifier {
-    conn: Option<Connection>,
-}
+pub struct Notifier;
 
 impl Notifier {
     pub fn new() -> Notifier {
-        Notifier::default()
-    }
-
-    fn conn(&mut self) -> Result<&Connection> {
-        if self.conn.is_none() {
-            self.conn = Some(zbus::block_on(
-                zbus::connection::Builder::session()
-                    .method_timeout(Duration::from_secs(5))
-                    .build(),
-            )?);
-        }
-        Ok(self.conn.as_ref().expect("connected above"))
+        Notifier
     }
 
     /// Sends one notification using the default battery icon.
@@ -61,80 +46,29 @@ impl Notifier {
         actions: &[(&str, &str)],
         replaces_id: u32,
     ) -> Result<u32> {
-        let r = (|| -> Result<u32> {
-            let conn = self.conn()?;
-            let mut hints: HashMap<&str, Variant> = HashMap::new();
-            hints.insert("urgency", Variant::U8(urgency));
-            hints.insert("category", Variant::from("device"));
-            hints.insert("desktop-entry", Variant::from("coupler"));
-            let mut flat: Vec<&str> = Vec::with_capacity(actions.len() * 2);
-            for (k, label) in actions {
-                flat.push(k);
-                flat.push(label);
-            }
-            let reply = zbus::block_on(conn.call_method(
-                Some("org.freedesktop.Notifications"),
-                "/org/freedesktop/Notifications",
-                Some("org.freedesktop.Notifications"),
-                "Notify",
-                &(
-                    "Coupler",
-                    replaces_id,
-                    icon,
-                    summary,
-                    body,
-                    flat,
-                    hints,
-                    -1i32,
-                ),
-            ))?;
-            Ok(reply.body().deserialize::<u32>().unwrap_or(0))
-        })();
-        if r.is_err() {
-            self.conn = None;
+        let urg = match urgency {
+            0 => Urgency::Low,
+            2.. => Urgency::Critical,
+            _ => Urgency::Normal,
+        };
+        let mut notif = Notification::new("Coupler", summary, body)
+            .replaces(replaces_id)
+            .icon(icon)
+            .urgency(urg)
+            .category("device")
+            .desktop_entry("coupler")
+            .raw_body();
+        for &(k, label) in actions {
+            notif = notif.action(k, label);
         }
-        r
+        notify::send(&notif)
+            .map(|sent| sent.id)
+            .map_err(|e| anyhow!("{e}"))
     }
 }
 
 /// Spawns a listener on the session bus for `ActionInvoked` signals from
 /// Telegraph (`org.freedesktop.Notifications`), forwarding `(notif_id, action_key)`.
 pub fn spawn_action_listener(on_action: impl Fn(u32, String) + Send + 'static) {
-    use futures_core::Stream;
-    use std::num::NonZeroUsize;
-    use std::pin::Pin;
-    use zbus::{MatchRule, MessageStream};
-
-    std::thread::spawn(move || {
-        loop {
-            let res = zbus::block_on(async {
-                let conn = zbus::connection::Builder::session().build().await?;
-                let rule = MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .sender("org.freedesktop.Notifications")
-                    .interface("org.freedesktop.Notifications")
-                    .member("ActionInvoked")
-                    .path("/org/freedesktop/Notifications")
-                    .build()?;
-                let mut stream =
-                    MessageStream::for_match_rule(rule, &conn, NonZeroUsize::new(64)).await?;
-                loop {
-                    let next = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await;
-                    match next {
-                        Some(Ok(msg)) => {
-                            if let Ok((id, key)) = msg.body().deserialize::<(u32, String)>() {
-                                on_action(id, key);
-                            }
-                        }
-                        Some(Err(_)) => continue,
-                        None => break,
-                    }
-                }
-                Ok::<(), anyhow::Error>(())
-            });
-            if res.is_err() {
-                std::thread::sleep(Duration::from_secs(5));
-            }
-        }
-    });
+    let _ = notify::watch_actions(None, move |_sender, id, key| on_action(id, key));
 }

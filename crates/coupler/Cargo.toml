@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 coupler-core = { path = "../coupler-core" }
-bar-anchor.workspace = true
+bar-anchor = { workspace = true, features = ["notify"] }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
