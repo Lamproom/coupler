@@ -149,18 +149,19 @@ fn proc_locker_state(uid: u32) -> LockState {
 
 fn state_with(
     compositor_locked: bar_anchor::wm::Result<bool>,
+    lock_file: impl FnOnce() -> LockState,
+    proc_locker: impl FnOnce() -> LockState,
     conn: Option<&zbus::Connection>,
     session_path: Result<Option<&str>, ()>,
 ) -> LockState {
     if matches!(compositor_locked, Ok(true)) {
         return LockState::Compositor;
     }
-    let uid = our_uid();
-    let file = layover_lock_file_state(&layover_lock_file(), uid);
+    let file = lock_file();
     if file.is_locked() {
         return file;
     }
-    let process = proc_locker_state(uid);
+    let process = proc_locker();
     if process.is_locked() {
         return process;
     }
@@ -178,7 +179,14 @@ fn state_with(
 /// Checks compositor lock state first, then falls back fail-closed to all 3
 /// local signals.
 pub fn state(conn: Option<&zbus::Connection>, session_path: Result<Option<&str>, ()>) -> LockState {
-    state_with(bar_anchor::wm::session_locked(), conn, session_path)
+    let uid = our_uid();
+    state_with(
+        bar_anchor::wm::session_locked(),
+        || layover_lock_file_state(&layover_lock_file(), uid),
+        || proc_locker_state(uid),
+        conn,
+        session_path,
+    )
 }
 
 #[cfg(test)]
@@ -190,19 +198,100 @@ mod tests {
     fn missing_bus_or_session_lookup_error_fails_closed() {
         assert!(state(None, Ok(None)).is_locked());
         assert!(state(None, Err(())).is_locked());
+        assert_eq!(
+            state_with(
+                Ok(false),
+                || LockState::Unlocked,
+                || LockState::Unlocked,
+                None,
+                Err(())
+            ),
+            LockState::Unknown
+        );
     }
 
     #[test]
     fn compositor_lock_short_circuits_and_false_or_err_falls_back_fail_closed() {
-        assert_eq!(state_with(Ok(true), None, Ok(None)), LockState::Compositor);
-        assert!(state_with(Ok(true), None, Ok(None)).is_locked());
-        assert_eq!(state_with(Ok(false), None, Ok(None)), LockState::Unknown);
-        assert!(state_with(Ok(false), None, Ok(None)).is_locked());
         assert_eq!(
-            state_with(Err(bar_anchor::WmError::NoCompositor), None, Ok(None)),
+            state_with(
+                Ok(true),
+                || LockState::Locker(1),
+                || LockState::Locker(2),
+                None,
+                Ok(None)
+            ),
+            LockState::Compositor
+        );
+        assert!(
+            state_with(
+                Ok(true),
+                || LockState::Unlocked,
+                || LockState::Unlocked,
+                None,
+                Ok(None)
+            )
+            .is_locked()
+        );
+        assert_eq!(
+            state_with(
+                Ok(false),
+                || LockState::Locker(42),
+                || LockState::Unlocked,
+                None,
+                Ok(None)
+            ),
+            LockState::Locker(42)
+        );
+        assert_eq!(
+            state_with(
+                Ok(false),
+                || LockState::Unlocked,
+                || LockState::Locker(99),
+                None,
+                Ok(None)
+            ),
+            LockState::Locker(99)
+        );
+        assert_eq!(
+            state_with(
+                Ok(false),
+                || LockState::Unlocked,
+                || LockState::Unlocked,
+                None,
+                Ok(None)
+            ),
             LockState::Unknown
         );
-        assert!(state_with(Err(bar_anchor::WmError::NoCompositor), None, Ok(None)).is_locked());
+        assert!(
+            state_with(
+                Ok(false),
+                || LockState::Unlocked,
+                || LockState::Unlocked,
+                None,
+                Ok(None)
+            )
+            .is_locked()
+        );
+        assert_eq!(
+            state_with(
+                Err(bar_anchor::WmError::NoCompositor),
+                || LockState::Unlocked,
+                || LockState::Unlocked,
+                None,
+                Ok(None)
+            ),
+            LockState::Unknown
+        );
+        assert!(
+            state_with(
+                Err(bar_anchor::WmError::NoCompositor),
+                || LockState::Unlocked,
+                || LockState::Unlocked,
+                None,
+                Ok(None)
+            )
+            .is_locked()
+        );
     }
 
     #[test]

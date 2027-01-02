@@ -138,6 +138,7 @@ open_command = ["xdg-open"]
 # [camera]
 # enabled = true
 # # device = "/dev/video0"
+# # default_preset = "call"
 #
 # [[camera_preset]]
 # name = "call"
